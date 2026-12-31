@@ -2266,6 +2266,15 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::SemanticClear => with_vault_json(shared, |vault| {
             limnium_core::semantic::clear_semantic_index(vault).map_err(|e| e.to_string())
         }),
+        Request::ClassifyScan { options } => with_vault_json(shared, |vault| {
+            limnium_core::classify::scan_vault(vault, options).map_err(|e| e.to_string())
+        }),
+        Request::ClassifyStatus => with_vault_json(shared, |vault| {
+            Ok(limnium_core::classify::status(vault.dir()))
+        }),
+        Request::ClassifyReport => with_vault_json(shared, |vault| {
+            limnium_core::classify::build_report(vault.dir()).map_err(|e| e.to_string())
+        }),
         Request::Restore {
             seq,
             path,

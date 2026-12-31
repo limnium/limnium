@@ -15,6 +15,7 @@ pub mod azure;
 pub mod borg;
 pub mod catalog_anchor;
 pub mod civil_time;
+pub mod classify;
 pub mod cloud;
 pub mod cnsa2;
 pub mod coldbudget;
@@ -158,6 +159,20 @@ pub use catalog_anchor::{
     CatalogHead, CATALOG_ANCHOR_FILE, CATALOG_ANCHOR_VERSION,
 };
 pub use civil_time::{civil_from_ms, compact_utc, iso8601_utc, CivilTime};
+pub use classify::{
+    build_report as build_classification_report, classify_bytes, enforce_bytes,
+    export_decision as classification_export_decision, load_index as load_classification_index,
+    redact_bytes, redact_text as redact_classified_text, save_index as save_classification_index,
+    scan_text as classify_scan_text, scan_vault as classify_scan_vault, status as classify_status,
+    Category as ClassificationCategory, ClassificationEntry, ClassificationIndex,
+    ClassificationReport, ClassificationTags, ClassifyConfig, ClassifyIndexState, ClassifyStatus,
+    Detection as ClassificationDetection, EntryFinding, EntryOrigin, ExposureRef, InventoryRow,
+    PathSummary, PolicyView as ClassificationPolicyView, RedactedText, RuleHit,
+    ScanOptions as ClassifyScanOptions, ScanReport as ClassifyScanReport,
+    ScanSummary as ClassificationScanSummary, CLASSIFICATION_INDEX_KIND,
+    CLASSIFICATION_INDEX_VERSION, CLASSIFICATION_REPORT_SCHEMA, CLASSIFY_CONFIG_FILE,
+    CLASSIFY_DIR, CLASSIFY_INDEX_FILE,
+};
 pub use coldbudget::ColdRestoreBudgetRow;
 pub use compact::{
     CompactJournal, CompactJournalEntry, CompactReport, CompactSkip, CompactSlab,
@@ -242,11 +257,11 @@ pub use nbd::{
     NbdInfo, NbdListen, NbdOptions, NbdServer, NBD_DEFAULT_EXPORT_NAME, NBD_MAX_READ_BYTES,
 };
 pub use notify::{
-    deliver_record, is_low_space_error, load_alerts, push_alert, redact_webhook_url, save_alerts,
-    summarize_webhooks, validate_webhook_url, webhook_body, webhook_payload, AlertEvent, AlertKind,
-    AlertRecord, DeliveryOutcome, HttpWebhookTransport, NotificationConfig, WebhookConfig,
-    WebhookSummary, WebhookTransport, ALERTS_FILE, ALERTS_SCHEMA, MAX_ALERT_HISTORY,
-    WEBHOOK_SCHEMA,
+    deliver_record, is_low_space_error, load_alerts, push_alert, record_alert_event,
+    redact_webhook_url, save_alerts, summarize_webhooks, validate_webhook_url, webhook_body,
+    webhook_payload, AlertEvent, AlertKind, AlertRecord, DeliveryOutcome, HttpWebhookTransport,
+    NotificationConfig, WebhookConfig, WebhookSummary, WebhookTransport, ALERTS_FILE,
+    ALERTS_SCHEMA, MAX_ALERT_HISTORY, WEBHOOK_SCHEMA,
 };
 pub use oauth::{
     AuthorizedHttp, DeviceAuthorization, LoopbackOptions, OAuthEndpoints, OAuthError,
@@ -270,8 +285,9 @@ pub use photos::{
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use policy::{
     available_space_bytes, check_min_free_space, dedup_reclaimed_bytes, enforce_min_free_space,
-    migrate_from_vault, resolve_policy, GuardrailEvaluation, PlanOptions, Policy,
-    PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy, TierBytes,
+    migrate_from_vault, resolve_policy, ClassificationPolicy, DlpAction, GuardrailEvaluation,
+    PlanOptions, Policy, PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy,
+    TierBytes,
 };
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use por_protocol::{

@@ -768,6 +768,145 @@ impl Guardrails {
     }
 }
 
+/// What a classification-aware surface does when sensitive data matches
+/// the configured classification scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DlpAction {
+    /// Pass data through unchanged.
+    #[default]
+    Allow,
+    /// Deterministically redact detected sensitive spans.
+    Redact,
+    /// Refuse the operation.
+    Block,
+}
+
+impl DlpAction {
+    /// Canonical wire name (`allow`, `redact`, `block`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DlpAction::Allow => "allow",
+            DlpAction::Redact => "redact",
+            DlpAction::Block => "block",
+        }
+    }
+
+    /// Parse a wire name (case-insensitive; also accepts `reject`,
+    /// `deny`, `refuse` for `block`, and `mask` for `redact`).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "allow" | "off" | "none" => Some(DlpAction::Allow),
+            "redact" | "mask" | "redacting" => Some(DlpAction::Redact),
+            "block" | "deny" | "refuse" | "reject" => Some(DlpAction::Block),
+            _ => None,
+        }
+    }
+}
+
+fn default_stale_after_days() -> u32 {
+    crate::classify::DEFAULT_STALE_AFTER_DAYS
+}
+
+/// Sensitive-data classification and DLP policy (#299).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // independent alert toggle
+pub struct ClassificationPolicy {
+    /// Enable classification policy enforcement (the scan command itself
+    /// is always opt-in and never runs implicitly).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Categories or rules in scope (empty = every category/rule).
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// `find`/search-time action (redact snippets or block classified hits).
+    #[serde(default)]
+    pub search: DlpAction,
+    /// Display-time action (`classify report`/human output).
+    #[serde(default)]
+    pub display: DlpAction,
+    /// Air-gap export action (raw vault exports cannot redact, so
+    /// `redact` is treated as `block`).
+    #[serde(default)]
+    pub export: DlpAction,
+    /// Share tokens and browser portal download action.
+    #[serde(default)]
+    pub share: DlpAction,
+    /// Agent workspace/checkpoint read action.
+    #[serde(default)]
+    pub agent: DlpAction,
+    /// MCP tool read/search action.
+    #[serde(default)]
+    pub mcp: DlpAction,
+    /// Path patterns where sensitive data is unexpected and raises an
+    /// alert (prefix or glob).
+    #[serde(default)]
+    pub unexpected_paths: Vec<String>,
+    /// Age in days after which a sensitive file is reported stale.
+    #[serde(default = "default_stale_after_days")]
+    pub stale_after_days: u32,
+    /// Raise exfiltration alerts when a surface blocks classified data.
+    #[serde(default = "default_true")]
+    pub alert_on_exfiltration: bool,
+}
+
+impl Default for ClassificationPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            categories: Vec::new(),
+            search: DlpAction::Allow,
+            display: DlpAction::Allow,
+            export: DlpAction::Allow,
+            share: DlpAction::Allow,
+            agent: DlpAction::Allow,
+            mcp: DlpAction::Allow,
+            unexpected_paths: Vec::new(),
+            stale_after_days: default_stale_after_days(),
+            alert_on_exfiltration: true,
+        }
+    }
+}
+
+impl ClassificationPolicy {
+    /// Whether every field equals the default (used to omit the section
+    /// from canonical default JSON).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Validate categories, unexpected-path patterns, and bounds.
+    pub fn validate(&self) -> Result<()> {
+        for (index, entry) in self.categories.iter().enumerate() {
+            if entry.trim().is_empty() {
+                return Err(VaultError::Corrupt(format!(
+                    "classification: categories[{index}] must not be empty"
+                )));
+            }
+            crate::classify::Category::parse_list(entry).map_err(|error| {
+                VaultError::Corrupt(format!("classification: categories[{index}]: {error}"))
+            })?;
+        }
+        for (index, pattern) in self.unexpected_paths.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(VaultError::Corrupt(format!(
+                    "classification: unexpected_paths[{index}] must not be empty"
+                )));
+            }
+        }
+        if self.stale_after_days == 0 {
+            return Err(VaultError::Corrupt(
+                "classification: stale_after_days must be > 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The complete declarative policy (`<vault>/policy.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -802,6 +941,10 @@ pub struct Policy {
     pub worm: WormPolicy,
     #[serde(default)]
     pub anomaly: AnomalyThresholds,
+    /// Sensitive-data classification and DLP policy (#299). Omitted from
+    /// canonical JSON when default (disabled).
+    #[serde(default, skip_serializing_if = "ClassificationPolicy::is_default")]
+    pub classification: ClassificationPolicy,
 }
 
 impl Default for Policy {
@@ -822,6 +965,7 @@ impl Default for Policy {
             guardrails: Guardrails::default(),
             worm: WormPolicy::default(),
             anomaly: AnomalyThresholds::default(),
+            classification: ClassificationPolicy::default(),
         }
     }
 }
@@ -951,6 +1095,7 @@ impl Policy {
         self.worm.validate()?;
         self.worm.validate_against(&self.placement.providers)?;
         self.anomaly.validate()?;
+        self.classification.validate()?;
 
         let book = self.price_book();
         for (tier, provider_id) in &self.placement.tier_providers {
@@ -1324,6 +1469,29 @@ impl Policy {
                     self.anomaly.entropy_bits_threshold,
                     self.anomaly.max_snapshots_per_window,
                     self.anomaly.churn_window_ms,
+                ),
+            },
+            SectionExplanation {
+                section: "classification".to_string(),
+                summary: format!(
+                    "enabled={} · categories={} · search={} · display={} · export={} · \
+                     share={} · agent={} · mcp={} · unexpected_paths={} · stale_after_days={} · \
+                     alert_on_exfiltration={}",
+                    self.classification.enabled,
+                    if self.classification.categories.is_empty() {
+                        "all".to_string()
+                    } else {
+                        self.classification.categories.join(",")
+                    },
+                    self.classification.search.as_str(),
+                    self.classification.display.as_str(),
+                    self.classification.export.as_str(),
+                    self.classification.share.as_str(),
+                    self.classification.agent.as_str(),
+                    self.classification.mcp.as_str(),
+                    self.classification.unexpected_paths.len(),
+                    self.classification.stale_after_days,
+                    self.classification.alert_on_exfiltration,
                 ),
             },
         ];

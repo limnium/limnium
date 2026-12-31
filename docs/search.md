@@ -34,6 +34,11 @@ limnium find phrase --content --content-budget 16MiB --content-max-file-bytes 51
 # Exclusions and machine-readable output (deterministic JSON)
 limnium find draft --exclude '*.tmp' --exclude node_modules --json
 
+# Classification filter (#299): match hits classified by `limnium classify scan`
+limnium find invoice --classification financial --json
+limnium find recipients --classification pii
+limnium find any --classification credential,secret_key --content --json
+
 # Version history for one path (grouped content versions + change info)
 limnium versions docs/thesis.ch                  # every snapshot revision (array)
 limnium versions docs/thesis.ch --history --json

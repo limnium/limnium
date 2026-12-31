@@ -2915,6 +2915,70 @@ enum IndexAction {
     },
 }
 
+/// Actions for the on-device sensitive-data classification engine (#299).
+#[derive(Clone, Subcommand)]
+enum ClassifyAction {
+    /// Scan snapshots and/or live source directories for sensitive data
+    /// (PII, financial, health, credentials, keys), optionally using the
+    /// extracted-text index, and write the encrypted redacted inventory
+    /// to `<vault>/classification/index.lmc`. Never stores or prints
+    /// matched secret values. Local only; no network, no telemetry.
+    Scan {
+        /// Snapshot source path prefix or glob to scan (repeatable;
+        /// default: the latest snapshot of every source).
+        #[arg(long = "source")]
+        source: Vec<String>,
+        /// Scan these specific snapshot sequence numbers instead of the
+        /// latest snapshot per source (repeatable).
+        #[arg(long = "seq")]
+        seqs: Vec<u64>,
+        /// Live source directory to scan in addition to snapshots
+        /// (repeatable; symlinks are never followed).
+        #[arg(long = "path", value_name = "DIR")]
+        paths: Vec<PathBuf>,
+        /// Maximum payload bytes read per file (default 4MiB).
+        #[arg(long = "max-file-bytes")]
+        max_file_bytes: Option<String>,
+        /// Total payload read budget for this scan (default 128MiB).
+        #[arg(long)]
+        budget: Option<String>,
+        /// Ignore the previous index/history and start a new baseline.
+        #[arg(long)]
+        rebuild: bool,
+        /// Do not consult indexed OCR/PDF extracted text.
+        #[arg(long = "no-search-index")]
+        no_search_index: bool,
+        /// Override the scan timestamp (unix ms; deterministic tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+        /// Age in days after which sensitive files are reported stale.
+        #[arg(long = "stale-after-days")]
+        stale_after_days: Option<u32>,
+    },
+    /// Show the classification index state (fresh/stale/missing) and
+    /// findings counts by category. Read-only.
+    Status,
+    /// Build the deterministic sensitive-data inventory report: findings
+    /// by path/category/volume, growth over time, newly exposed data,
+    /// stale or over-permissioned files, and unexpected paths. Contains
+    /// no secret values (redacted samples only).
+    Report {
+        /// Write the redacted JSON report to this file as well.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Deterministically redact sensitive spans from text read from
+    /// stdin (default), `--text`, or `--file`. Prints only redacted text.
+    Redact {
+        /// Literal text to redact.
+        #[arg(long)]
+        text: Option<String>,
+        /// Read text from this file instead of stdin.
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+}
+
 /// Actions for the opt-in on-device semantic search index (#212).
 #[derive(Clone, Subcommand)]
 enum SemanticAction {
@@ -3651,10 +3715,15 @@ enum Cmd {
         /// default 0.25).
         #[arg(long, value_name = "SCORE")]
         semantic_threshold: Option<f32>,
-        /// Include paths matching the default secret exclusions in
-        /// content search (keys, `.env`, credential stores, …).
+        /// Disable the default secret-path content exclusion.
         #[arg(long)]
         include_secrets: bool,
+        /// Filter hits by sensitive-data classification category or rule
+        /// (`pii`, `financial`, `health`, `credential`, `secret_key`, or
+        /// a detector rule such as `email`, `credit_card`);
+        /// requires `limnium classify scan` first. Repeatable/comma-separated.
+        #[arg(long = "classification", value_delimiter = ',')]
+        classification: Vec<String>,
         /// Exclude paths matching this prefix or glob (repeatable).
         #[arg(long = "exclude")]
         exclude: Vec<String>,
@@ -3673,6 +3742,13 @@ enum Cmd {
     Index {
         #[command(subcommand)]
         action: IndexAction,
+    },
+    /// On-device DSPM sensitive-data classification (#299): scan
+    /// snapshots/sources into an encrypted, redacted inventory, inspect
+    /// status, build a reproducible report, or redact text.
+    Classify {
+        #[command(subcommand)]
+        action: ClassifyAction,
     },
     /// Vault status: counts, bytes on disk, the reduction figure.
     Status,
@@ -5386,6 +5462,11 @@ fn run_cli() -> ExitCode {
                     snapshot: Some(_),
                     ..
                 }
+                | Cmd::Classify {
+                    action:
+                        ClassifyAction::Redact { .. }
+                        | ClassifyAction::Report { out: Some(_) },
+                }
                 | Cmd::Restore { from: Some(_), .. }
         )
     {
@@ -5767,6 +5848,113 @@ fn semantic_cmd(vault: &mut limnium_core::Vault, action: SemanticAction) -> CmdR
     }
 }
 
+fn classify_scan_options(
+    source: &[String],
+    seqs: &[u64],
+    paths: &[PathBuf],
+    max_file_bytes: Option<&str>,
+    budget: Option<&str>,
+    rebuild: bool,
+    no_search_index: bool,
+    now_ms: Option<u64>,
+    stale_after_days: Option<u32>,
+) -> Result<limnium_core::classify::ScanOptions, limnium_core::VaultError> {
+    let max_file_bytes = max_file_bytes
+        .map(|text| parse_search_size("--max-file-bytes", text))
+        .transpose()?;
+    let budget_bytes = budget
+        .map(|text| parse_search_size("--budget", text))
+        .transpose()?;
+    Ok(limnium_core::classify::ScanOptions {
+        sources: source.to_vec(),
+        snapshot_seqs: seqs.to_vec(),
+        paths: paths.to_vec(),
+        max_file_bytes,
+        budget_bytes,
+        rebuild,
+        include_search_index: Some(!no_search_index),
+        now_ms,
+        stale_after_days,
+    })
+}
+
+fn classify_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    action: ClassifyAction,
+) -> CmdResult {
+    match action {
+        ClassifyAction::Scan {
+            source,
+            seqs,
+            paths,
+            max_file_bytes,
+            budget,
+            rebuild,
+            no_search_index,
+            now_ms,
+            stale_after_days,
+        } => {
+            let options = classify_scan_options(
+                &source,
+                &seqs,
+                &paths,
+                max_file_bytes.as_deref(),
+                budget.as_deref(),
+                rebuild,
+                no_search_index,
+                now_ms,
+                stale_after_days,
+            )?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                to_json(limnium_core::classify::scan_vault(vault, &options)?)
+            })
+        }
+        ClassifyAction::Status => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::classify::status(vault_dir))
+        }
+        ClassifyAction::Report { out } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = limnium_core::classify::build_report(vault_dir)?;
+            let value = to_json(&report)?;
+            if let Some(path) = out {
+                write_json_atomic(&path, &value)?;
+            }
+            Ok(value)
+        }
+        ClassifyAction::Redact { text, file } => {
+            let source = match (text, file) {
+                (Some(text), None) => text,
+                (None, Some(path)) => std::fs::read_to_string(&path).map_err(|error| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "cannot read {}: {error}",
+                        path.display()
+                    ))
+                })?,
+                (None, None) => {
+                    let mut buffer = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)?;
+                    buffer
+                }
+                (Some(_), Some(_)) => {
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "classify redact accepts either --text or --file, not both".to_string(),
+                    ));
+                }
+            };
+            let config = limnium_core::classify::ClassifyConfig::load(vault_dir)?;
+            let redacted = limnium_core::classify::redact_text(&source, &config)?;
+            Ok(serde_json::json!({
+                "redacted": redacted.redacted,
+                "by_rule": redacted.by_rule,
+                "text": redacted.text,
+            }))
+        }
+    }
+}
+
 #[allow(clippy::fn_params_excessive_bools)] // mirrors the CLI flag groups
 fn extract_options(
     source: &[String],
@@ -5853,6 +6041,7 @@ fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_co
         semantic,
         semantic_threshold,
         include_secrets,
+        classification,
         exclude,
         limit,
         content_max_file_bytes,
@@ -5908,6 +6097,7 @@ fn find_query(cmd: &Cmd) -> Result<limnium_core::search::SearchQuery, limnium_co
         semantic: *semantic,
         semantic_threshold: *semantic_threshold,
         include_secrets: *include_secrets,
+        classification: classification.clone(),
         exclude: exclude.clone(),
         limit: *limit,
         content_max_file_bytes,
@@ -6044,7 +6234,7 @@ fn print_find(value: &serde_json::Value) {
             format!(", Δ {delta:+} B")
         };
         println!(
-            "  [{}] {} ({}, {}) · source {} · {}{} · seq #{}-#{} ({} snapshot(s): {}) · matched {}",
+            "  [{}] {} ({}, {}) · source {} · {}{} · seq #{}-#{} ({} snapshot(s): {}) · matched {}{}",
             hit["score"],
             hit["path"].as_str().unwrap_or("?"),
             if hit["kind"] == "Dir" { "dir" } else { "file" },
@@ -6057,6 +6247,19 @@ fn print_find(value: &serde_json::Value) {
             hit["snapshot_count"],
             seqs.join(" "),
             matched.join(","),
+            hit["classification"]
+                .as_array()
+                .filter(|tags| !tags.is_empty())
+                .map(|tags| {
+                    format!(
+                        " · class {}",
+                        tags.iter()
+                            .filter_map(|tag| tag.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                })
+                .unwrap_or_default(),
         );
         if let Some(snippet) = hit["snippet"].as_str() {
             let suffix = match (
@@ -6123,6 +6326,117 @@ fn print_index(value: &serde_json::Value) {
     }
     if let Some(notice) = value["notice"].as_str() {
         eprintln!("notice: {notice}");
+    }
+}
+
+fn print_classify_scan(value: &serde_json::Value) {
+    println!(
+        "classification scan: {} file(s), {} read · {} finding(s) in {} file(s) · {} snapshot(s) · {} live root(s)",
+        value["scanned_files"],
+        fmt_bytes(value["scanned_bytes"].as_u64().unwrap_or(0)),
+        value["findings"],
+        value["files_with_findings"],
+        value["scanned_snapshots"].as_array().map_or(0, Vec::len),
+        value["scanned_live_roots"].as_array().map_or(0, Vec::len),
+    );
+    println!(
+        "  index encrypted at rest: {} · {}",
+        value["index_encrypted"].as_bool().unwrap_or(false),
+        value["index_path"].as_str().unwrap_or("?")
+    );
+    if let Some(counts) = value["counts_by_category"].as_object() {
+        for (category, count) in counts {
+            println!("  {category}: {count}");
+        }
+    }
+    if let Some(newly) = value["newly_exposed"].as_array() {
+        if !newly.is_empty() {
+            println!("  newly exposed: {} finding(s)", newly.len());
+        }
+    }
+    if let Some(unexpected) = value["unexpected"].as_array() {
+        if !unexpected.is_empty() {
+            println!("  unexpected paths: {} finding(s)", unexpected.len());
+        }
+    }
+    for row in value["inventory"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(20)
+    {
+        println!(
+            "  {} · {} · {} · ×{} · {}",
+            row["path"].as_str().unwrap_or("?"),
+            row["category"].as_str().unwrap_or("?"),
+            row["rule"].as_str().unwrap_or("?"),
+            row["count"],
+            row["redacted_sample"].as_str().unwrap_or("[REDACTED]"),
+        );
+    }
+}
+
+fn print_classify_status(value: &serde_json::Value) {
+    println!(
+        "classification: {} · {} finding(s) in {} file(s) · {} scan(s) · encrypted={} · policy={}",
+        value["state"].as_str().unwrap_or("?"),
+        value["findings"],
+        value["files_with_findings"],
+        value["scans"],
+        value["encrypted"].as_bool().unwrap_or(false),
+        value["enabled_in_policy"].as_bool().unwrap_or(false),
+    );
+    if let Some(counts) = value["counts_by_category"].as_object() {
+        for (category, count) in counts {
+            println!("  {category}: {count}");
+        }
+    }
+    if let Some(notice) = value["notice"].as_str() {
+        println!("  notice: {notice}");
+    }
+}
+
+fn print_classify_report(value: &serde_json::Value) {
+    println!(
+        "classification report: {} finding(s) in {} file(s) · {} by path · generated {} · encrypted={}",
+        value["findings"],
+        value["files_with_findings"],
+        value["by_path"].as_array().map_or(0, Vec::len),
+        limnium_cli::fmtutil::fmt_time(value["generated_ms"].as_u64().unwrap_or(0)),
+        value["encrypted"].as_bool().unwrap_or(false),
+    );
+    let growth = &value["growth"];
+    println!(
+        "  growth: {} -> {} finding(s) (Δ {:+})",
+        growth["previous_findings"],
+        value["findings"],
+        growth["delta_findings"].as_i64().unwrap_or(0),
+    );
+    if let Some(counts) = value["counts_by_category"].as_object() {
+        for (category, count) in counts {
+            println!("  {category}: {count}");
+        }
+    }
+    for key in ["newly_exposed", "unexpected", "over_permissioned", "stale"] {
+        let count = value[key].as_array().map_or(0, Vec::len);
+        if count > 0 {
+            println!("  {key}: {count}");
+        }
+    }
+    for row in value["inventory"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(20)
+    {
+        println!(
+            "  {} · {} · {} · ×{} · {}",
+            row["path"].as_str().unwrap_or("?"),
+            row["category"].as_str().unwrap_or("?"),
+            row["rule"].as_str().unwrap_or("?"),
+            row["count"],
+            row["redacted_sample"].as_str().unwrap_or("[REDACTED]"),
+        );
     }
 }
 
@@ -7041,6 +7355,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             "internal: find is dispatched directly from main".to_string(),
         )),
         Cmd::Index { action } => index_cmd(vault_dir, identity, action),
+        Cmd::Classify { action } => classify_cmd(vault_dir, identity, action),
         Cmd::Status => status_cmd(vault_dir, identity),
 
         Cmd::Cancel => cancel_cmd(),
@@ -7526,6 +7841,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             })
             .map_err(|error| error_line(&error.to_string())),
         Cmd::Index { action } => index_daemon_request(action),
+        Cmd::Classify { action } => classify_daemon_request(action),
         Cmd::Verify {
             seq: None,
             sample,
@@ -8240,6 +8556,44 @@ fn index_daemon_request(action: &IndexAction) -> Result<Request, String> {
             Ok(Request::IndexExtract { options })
         }
         IndexAction::Semantic { action } => semantic_daemon_request(action),
+    }
+}
+
+/// Map `limnium classify ...` onto daemon IPC requests (#299).
+fn classify_daemon_request(action: &ClassifyAction) -> Result<Request, String> {
+    match action {
+        ClassifyAction::Scan {
+            source,
+            seqs,
+            paths,
+            max_file_bytes,
+            budget,
+            rebuild,
+            no_search_index,
+            now_ms,
+            stale_after_days,
+        } => {
+            let options = classify_scan_options(
+                source,
+                seqs,
+                paths,
+                max_file_bytes.as_deref(),
+                budget.as_deref(),
+                *rebuild,
+                *no_search_index,
+                *now_ms,
+                *stale_after_days,
+            )
+            .map_err(|error| error_line(&error.to_string()))?;
+            Ok(Request::ClassifyScan {
+                options: Box::new(options),
+            })
+        }
+        ClassifyAction::Status => Ok(Request::ClassifyStatus),
+        ClassifyAction::Report { .. } => Ok(Request::ClassifyReport),
+        ClassifyAction::Redact { .. } => Err(error_line(
+            "classify redact runs locally and does not use the daemon",
+        )),
     }
 }
 
@@ -17037,6 +17391,10 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "index-semantic-build" => print_semantic_build(value),
         "index-semantic-status" => print_semantic_status(value),
         "index-semantic-clear" => print_semantic_clear(value),
+        "classify-scan" => print_classify_scan(value),
+        "classify-status" => print_classify_status(value),
+        "classify-report" => print_classify_report(value),
+        "classify-redact" => println!("{}", value["text"].as_str().unwrap_or("")),
         "import" => print_import(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
@@ -23334,6 +23692,12 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
                 SemanticAction::Status => "index-semantic-status",
                 SemanticAction::Clear => "index-semantic-clear",
             },
+        },
+        Cmd::Classify { action } => match action {
+            ClassifyAction::Scan { .. } => "classify-scan",
+            ClassifyAction::Status => "classify-status",
+            ClassifyAction::Report { .. } => "classify-report",
+            ClassifyAction::Redact { .. } => "classify-redact",
         },
         Cmd::Import { .. } => "import",
         Cmd::Status => "status",
