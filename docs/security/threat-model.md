@@ -705,7 +705,7 @@ Threat-model limits of erasure (mirrored from the engine):
 ### Current controls
 
 - `Cargo.lock` pins the full dependency graph; the engine crates are
-  consumed from crates.io at a pinned version (`limnifs-* = 0.4.11`) and
+  consumed from crates.io at a pinned version (`limnifs-* = 0.4.13`) and
   are never modified in this repository.
 - `cargo-deny` enforces the license boundary (permissive licenses only;
   no GPL anywhere in the tree, with a small documented exception list

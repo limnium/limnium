@@ -47,7 +47,7 @@ the two-Mac recovery workflow (`consolidate analyze` / `reconstruct` /
 applies the configured retention policy after each one, and serves the
 CLI and GUI over local IPC — the GUI's timeline, explorer, restore
 browser, duplicate-review, and policy screens are live over IPC. Builds on
-engine v0.4.11 (crates.io) — the 2027-roadmap 0.4 line adding HTTPS
+engine v0.4.13 (crates.io) — the 2027-roadmap 0.4 line adding HTTPS
 network-first manifest reads (`http-tls`), verifiable storage (per-drop
 key envelopes, erase/verify-erasure, PoR, selective disclosure, anchor
 timestamp proofs, opt-in ML-DSA manifest signatures, `verify --deep
@@ -74,7 +74,13 @@ warm-start encoded pass on prefix similarity, adds shuffle+xz
 item_size 2/8 per-group probing for f16/bf16 and int64 weights,
 extends `precomp-deflate` predictors and PNG IDAT coverage, adds
 progressive JPEG to `precomp-jpeg`, and improves balanced solid-group
-compression at balanced speed (8 MiB solid windows at ZSTD quality 6)
+compression at balanced speed (8 MiB solid windows at ZSTD quality 6);
+0.4.12 scopes the writer's compressed-chunk cache to one top-level write
+(so consecutive writes with different profiles in one process no longer
+reuse another profile's compressed bytes), moves the unified `omnizip`
+to 0.21.155 (adding the `LIMNIFS_WARM_FAST` xz warm-start env knob), and
+registers the opt-in `brotli-lw` codec (0x38, in no built-in profile);
+0.4.13 moves `omnizip` to 0.21.158 (brotli-lw block-switch fix)
 — plus the 0.3.70–0.3.86 releases that add platform
 metadata capture (macOS ACLs, Linux POSIX ACLs + capabilities + inode
 flags, Windows ADS + security descriptors), the max-ratio archive create

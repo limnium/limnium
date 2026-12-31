@@ -1757,14 +1757,12 @@ impl Vault {
         let owned = std::mem::take(&mut self.store.index);
         let shared = Arc::new(owned);
         let registry: Arc<dyn limnifs_core::drop_registry::DropRegistry> = Arc::clone(&shared) as _;
-        let write_result = write_with_fresh_pool(|| {
-            limnifs_write::write_against_registry(
-                source,
-                registry,
-                prev_bytes.map(|bytes| (bytes, anchor.as_path())),
-                config,
-            )
-        });
+        let write_result = limnifs_write::write_against_registry(
+            source,
+            registry,
+            prev_bytes.map(|bytes| (bytes, anchor.as_path())),
+            config,
+        );
         self.store.index = Arc::try_unwrap(shared).map_err(|_| {
             VaultError::Corrupt(
                 "internal: snapshot registry clones leaked the vault index".to_string(),
@@ -2089,7 +2087,7 @@ impl Vault {
         let before: std::collections::BTreeSet<SlabId> =
             self.store.index.slab_ids().into_iter().collect();
         let store = &mut self.store;
-        let snapshot = write_with_fresh_pool(|| match seal {
+        let snapshot = match seal {
             SnapshotSeal::Master(key) => limnifs_write::commit_vault_snapshot_with_key(
                 store, source, prev_bytes, config, key,
             ),
@@ -2103,7 +2101,7 @@ impl Vault {
                     store, source, prev_bytes, config, recipients,
                 )
             }
-        })?;
+        }?;
         if matches!(
             seal,
             SnapshotSeal::PerDrop(_) | SnapshotSeal::PerDropHybrid(_)
@@ -5204,21 +5202,6 @@ pub(crate) fn write_staged(staging_dir: &Path, final_path: &Path, bytes: &[u8]) 
 /// the tier default (#273): `balanced` on the active tier, `archive`
 /// (the engine's ratio-tier preset with bounded 4 MiB decode frames)
 /// for archive-tier / cold snapshots.
-/// Run an engine writer call in a fresh Rayon thread pool.
-///
-/// The engine writer keeps a thread-local compressed-chunk cache keyed
-/// by drop id alone (limnifs#646). Reusing Rayon's global workers
-/// across snapshots would let a later snapshot with a different
-/// profile or tunables hit an earlier write's cached bytes. A fresh
-/// pool per write gives every snapshot empty worker caches, keeping
-/// the image bytes a pure function of (source, profile, registry).
-fn write_with_fresh_pool<T: Send>(op: impl FnOnce() -> T + Send) -> T {
-    match rayon::ThreadPoolBuilder::new().build() {
-        Ok(pool) => pool.install(op),
-        Err(_) => op(),
-    }
-}
-
 fn snapshot_config(opts: &SnapshotOptions, tier: &TierConfig) -> Result<WriteConfig> {
     let name = opts
         .profile
