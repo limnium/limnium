@@ -962,7 +962,7 @@ impl RecipientIdentity {
         let doc: IdentityDocument = serde_json::from_str(&text)?;
         let algorithm = RecipientAlgorithm::from_name(&doc.algorithm).ok_or_else(|| {
             corrupt(format!(
-                "identity file {} is not an x25519, mlkem768-x25519, or ml-kem-1024 identity (algorithm {:?})",
+                "identity file {} is not an x25519 identity, an mlkem768-x25519 identity, or an ml-kem-1024 identity (algorithm {:?})",
                 path.display(),
                 doc.algorithm
             ))
