@@ -927,6 +927,8 @@ pub mod keys {
         "completions",
         "man",
         "alerts",
+        "admin",
+        "authz",
         "companion",
         "plugin",
     ];

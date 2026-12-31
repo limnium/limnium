@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "sentinel-cef",
+      "kind": "cef",
+      "endpoint": "tcp://sentinel-syslog.example.com:514",
+      "enabled": true,
+      "min_severity": "informational",
+      "events": ["*"]
+    },
+    {
+      "name": "sentinel-dcr",
+      "kind": "webhook",
+      "endpoint": "https://sentinel-dcr.example.com/api/logs",
+      "enabled": true,
+      "min_severity": "warning",
+      "events": ["auth.*", "tenant.*"],
+      "token_ref": "env:SENTINEL_DCR_TOKEN"
+    }
+  ]
+}

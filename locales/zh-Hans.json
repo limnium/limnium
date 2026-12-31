@@ -264,6 +264,8 @@
     "cli.cmd.residency.about": "数据驻留与主权策略：应用、查看、检查、报告、验证 (#295)。",
     "cli.cmd.dsr.about": "数据主体请求 / eDiscovery：跨快照搜索、导出、删除、验证，附审计账本 (#295)。",
     "cli.cmd.companion.about": "移动伴侣：配对、告警中心与待处理操作审批 (#305)",
-    "cli.cmd.plugin.about": "插件/钩子 SDK：校验清单、列出插件并通过 JSON-RPC 调用插件 (#305)"
+    "cli.cmd.plugin.about": "插件/钩子 SDK：校验清单、列出插件并通过 JSON-RPC 调用插件 (#305)",
+    "cli.cmd.admin.about": "企业管理和 MSP 多租户控制平面 (#303)：SSO/SCIM、RBAC、审计、审批/紧急访问、SIEM/ITSM、租户、计量计费、OpenAPI 和管理 REST API 服务器",
+    "cli.cmd.authz.about": "权限检查与模拟（`authz check` / `authz simulate`）"
   }
 }

@@ -264,6 +264,8 @@
     "cli.cmd.residency.about": "Política de residencia y soberanía de datos: aplicar, mostrar, comprobar, informar, verificar (#295).",
     "cli.cmd.dsr.about": "Solicitudes de interesados / eDiscovery: buscar, exportar, eliminar, verificar en instantáneas con registro de auditoría (#295).",
     "cli.cmd.companion.about": "Aplicación móvil complementaria: emparejamiento, centro de alertas y aprobaciones de acciones pendientes (#305)",
-    "cli.cmd.plugin.about": "SDK de plugins y hooks: validar manifiestos, listar plugins e invocar plugins por JSON-RPC (#305)"
+    "cli.cmd.plugin.about": "SDK de plugins y hooks: validar manifiestos, listar plugins e invocar plugins por JSON-RPC (#305)",
+    "cli.cmd.admin.about": "Administración empresarial y plano de control multiinquilino MSP (#303): SSO/SCIM, RBAC, auditoría, aprobaciones/break-glass, SIEM/ITSM, inquilinos, facturación y servidor de API REST de administración",
+    "cli.cmd.authz.about": "Verificación y simulación de permisos (`authz check` / `authz simulate`)"
   }
 }

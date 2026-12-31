@@ -264,6 +264,8 @@
     "cli.cmd.residency.about": "Data residency and sovereignty policy: apply, show, check, report, verify (#295)",
     "cli.cmd.dsr.about": "Data-subject requests / eDiscovery: search, export, delete, verify across snapshots with an audit ledger (#295)",
     "cli.cmd.companion.about": "Mobile companion pairing, alert center, and action approvals (#305)",
-    "cli.cmd.plugin.about": "Plugin/hook SDK: validate manifests and invoke plugins over JSON-RPC (#305)"
+    "cli.cmd.plugin.about": "Plugin/hook SDK: validate manifests and invoke plugins over JSON-RPC (#305)",
+    "cli.cmd.admin.about": "Enterprise administration and MSP multi-tenant control plane (#303): SSO/SCIM, RBAC, audit, approvals/break-glass, SIEM/ITSM, tenants, metering/billing, `OpenAPI`, and the admin REST API server",
+    "cli.cmd.authz.about": "Permission check and simulation (`authz check` / `authz simulate`)"
   }
 }

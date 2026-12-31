@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "elastic-otel",
+      "kind": "otel",
+      "endpoint": "http://elastic-otel-collector.example.com:4318",
+      "enabled": true,
+      "min_severity": "informational",
+      "events": ["*"],
+      "token_ref": "env:ELASTIC_OTLP_TOKEN"
+    },
+    {
+      "name": "elastic-syslog",
+      "kind": "syslog",
+      "endpoint": "udp://logstash.example.com:5140",
+      "enabled": true,
+      "min_severity": "warning",
+      "events": ["auth.*", "tenant.*"]
+    }
+  ]
+}

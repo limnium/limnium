@@ -264,6 +264,8 @@
     "cli.cmd.residency.about": "資料駐留與主權策略：套用、檢視、檢查、報告、驗證 (#295)。",
     "cli.cmd.dsr.about": "資料主體請求 / eDiscovery：跨快照搜尋、匯出、刪除、驗證，附稽核帳本 (#295)。",
     "cli.cmd.companion.about": "行動伴侶：配對、警示中心與待處理操作審批 (#305)",
-    "cli.cmd.plugin.about": "外掛/鉤子 SDK：驗證清單、列出外掛並透過 JSON-RPC 呼叫外掛 (#305)"
+    "cli.cmd.plugin.about": "外掛/鉤子 SDK：驗證清單、列出外掛並透過 JSON-RPC 呼叫外掛 (#305)",
+    "cli.cmd.admin.about": "企業管理與 MSP 多租戶控制平面 (#303)：SSO/SCIM、RBAC、稽核、審批/緊急存取、SIEM/ITSM、租戶、計量計費、OpenAPI 與管理 REST API 伺服器",
+    "cli.cmd.authz.about": "權限檢查與模擬（`authz check` / `authz simulate`）"
   }
 }

@@ -35,6 +35,7 @@ pub mod dsr;
 pub mod duplicates;
 pub mod duplicates_monitor;
 pub mod embedding;
+pub mod enterprise;
 pub mod erase;
 pub mod error;
 pub mod exclusions;

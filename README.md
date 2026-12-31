@@ -1045,6 +1045,18 @@ the data in your own encrypted vault — no cloud account required. See
 [`docs/icloud.md`](docs/icloud.md) for the scope/privacy model and the
 exceed-iCloud checklist.
 
+### Enterprise administration and MSP control plane (#303)
+
+OIDC/SAML SSO, SCIM 2.0 provisioning, fine-grained RBAC (`limnium authz
+check|simulate`), TOTP MFA enforcement, dual-control approvals and
+break-glass sessions, a hash-chained audit log, SIEM forwarding
+(syslog/CEF/webhook/OTLP/file with retry queues), ServiceNow/Jira/
+Slack/Teams/PagerDuty integrations, and a multi-tenant MSP control plane
+(quotas, metering, billing reports, white-label portals, legal hold,
+tenant export/delete) with an OpenAPI 3.1 REST API
+(`limnium admin serve`, `docs/openapi/limnium-admin-api.json`). See
+[`docs/enterprise-admin.md`](docs/enterprise-admin.md).
+
 ### Distribution, restore targets, and developer ecosystem (#305)
 
 Signed-artifact packaging across macOS, Windows (MSI/MSIX/winget/Scoop/

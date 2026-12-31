@@ -4536,6 +4536,18 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Enterprise administration and MSP multi-tenant control plane (#303):
+    /// SSO/SCIM, RBAC, audit, approvals/break-glass, SIEM/ITSM, tenants,
+    /// metering/billing, `OpenAPI`, and the admin REST API server.
+    Admin {
+        #[command(subcommand)]
+        action: limnium_cli::admin::AdminAction,
+    },
+    /// Permission check and simulation (`authz check` / `authz simulate`).
+    Authz {
+        #[command(subcommand)]
+        action: limnium_cli::admin::AuthzAction,
+    },
     /// Mobile companion pairing, alert center, and action approvals (#305).
     Companion {
         #[command(subcommand)]
@@ -5211,6 +5223,8 @@ fn run_cli() -> ExitCode {
                 | Cmd::Companion { .. }
                 | Cmd::Plugin { .. }
                 | Cmd::Workload { .. }
+                | Cmd::Admin { .. }
+                | Cmd::Authz { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -7300,6 +7314,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Recovery { action } => recovery_cmd(vault_dir, action),
         Cmd::Target { action } => target_cmd(vault_dir, action),
         Cmd::Secret { action } => secret_cmd(action),
+        Cmd::Admin { action } => limnium_cli::admin::run(vault_dir, &action),
+        Cmd::Authz { action } => limnium_cli::admin::run_authz(vault_dir, &action),
         Cmd::Companion { action } => limnium_cli::ecosystem::run_companion(vault_dir, &action),
         Cmd::Plugin { action } => limnium_cli::ecosystem::run_plugin(&action),
         Cmd::Setup {
@@ -16643,7 +16659,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "target" => print_target(value),
         "setup" => print_setup(value),
         "source" | "source-verify" | "source-export" | "source-cost" => print_source(value),
-        "companion" | "plugin" => print_admin_report(value),
+        "admin" | "authz" | "companion" | "plugin" => print_admin_report(value),
         "workload" | "workload-backup" | "workload-restore" | "workload-export"
         | "workload-inventory" | "workload-preview" | "workload-verify" => print_workload(value),
         "cleanroom" => print_cleanroom(value),
@@ -23136,6 +23152,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Setup { .. } => "setup",
         Cmd::Completions { .. } => "completions",
         Cmd::Man { .. } => "man",
+        Cmd::Admin { .. } => "admin",
+        Cmd::Authz { .. } => "authz",
         Cmd::Companion { .. } => "companion",
         Cmd::Plugin { .. } => "plugin",
     }
