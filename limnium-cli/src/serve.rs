@@ -44,6 +44,10 @@ pub struct ServeCli<'a> {
     /// Explicitly require a client certificate (implied when
     /// `tls_client_ca` is set).
     pub tls_require_client_cert: bool,
+    /// TLS key-exchange negotiation policy (#292): `compat`,
+    /// `hybrid-preferred`, or `hybrid-required`; `None` keeps the
+    /// config value (or the `LIMNIUM_TLS_KX` environment variable).
+    pub tls_kx: Option<&'a str>,
     /// X25519 recipient identity file for sealed-metadata vaults (#253);
     /// overrides `serve.json` `identity`.
     pub identity: Option<&'a Path>,
@@ -127,6 +131,13 @@ fn print_tls_startup(tls_info: &TlsInfo) {
     if !tls_info.cipher_suites.is_empty() {
         println!("tls cipher suites: {}", tls_info.cipher_suites.join(", "));
     }
+    if !tls_info.kx_groups.is_empty() {
+        println!(
+            "tls key exchange: policy {} · groups {}",
+            tls_info.kx_policy,
+            tls_info.kx_groups.join(", ")
+        );
+    }
 }
 
 /// Load config, bind the server, print its address, and block until
@@ -165,6 +176,11 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     }
     if args.tls_require_client_cert {
         config.require_client_cert = true;
+    }
+    if let Some(kx) = args.tls_kx {
+        // Validate eagerly so a typo fails before binding the listener.
+        let policy = limnium_core::tls_pq::TlsKxPolicy::parse(kx)?;
+        config.tls_kx = Some(policy.as_str().to_string());
     }
     if let Some(identity) = args.identity {
         config.identity = Some(identity.to_path_buf());
@@ -221,6 +237,8 @@ pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
                 "companion_url": if config.companion { Some(format!("{}/companion", server.url())) } else { None },
                 "tls": server.is_tls(),
                 "mtls": tls_info.mtls,
+                "tls_kx_policy": tls_info.kx_policy,
+                "tls_kx_groups": tls_info.kx_groups,
                 "tls_info": &tls_info,
                 "dav_url": if config.webdav { Some(format!("{}/dav/", server.url())) } else { None },
                 "limits": config.limits,

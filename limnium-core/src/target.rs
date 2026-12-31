@@ -152,6 +152,7 @@ impl TargetEntry {
                 ca_file: ca_file.clone(),
                 client_cert: client_cert.clone(),
                 client_key: client_key.clone(),
+                kx_policy: None,
             },
         }
     }
@@ -284,6 +285,7 @@ impl TargetConfig {
                         ca_file: ca_file.clone(),
                         client_cert: client_cert.clone(),
                         client_key: client_key.clone(),
+                        kx_policy: None,
                     };
                     if !tls.is_empty() {
                         if !url.starts_with("https://") {
@@ -1022,6 +1024,7 @@ mod tests {
             ca_file: Some(ca_pem.clone()),
             client_cert: Some(client_cert.clone()),
             client_key: Some(client_key.clone()),
+            kx_policy: None,
         };
 
         let mut hosts = BTreeMap::new();
@@ -1046,6 +1049,7 @@ mod tests {
                 tls_key: Some(server_key),
                 tls_client_ca: Some(client_ca),
                 require_client_cert: true,
+                tls_kx: None,
                 tokens: BTreeMap::new(),
                 identity: None,
             },
@@ -1140,6 +1144,7 @@ mod tests {
             ca_file: Some(root.join("missing-ca.pem")),
             client_cert: Some(client_cert.clone()),
             client_key: Some(client_key.clone()),
+            kx_policy: None,
         };
         let error = add_serve_target_with_tls(
             &vault,
@@ -1160,6 +1165,7 @@ mod tests {
             ca_file: Some(ca_pem.clone()),
             client_cert: Some(client_cert),
             client_key: Some(other_key),
+            kx_policy: None,
         };
         let error = add_serve_target_with_tls(
             &vault,
@@ -1399,6 +1405,7 @@ mod tests {
             tls_key: None,
             tls_client_ca: None,
             require_client_cert: false,
+            tls_kx: None,
             tokens: BTreeMap::new(),
             identity: None,
         };

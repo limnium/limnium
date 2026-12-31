@@ -75,6 +75,18 @@ pub struct TlsInfo {
     /// ALPN protocols advertised by the server.
     #[serde(default)]
     pub alpn: Vec<String>,
+    /// Key-exchange negotiation policy (`compat`, `hybrid-preferred`,
+    /// `hybrid-required`); #292.
+    #[serde(default)]
+    pub kx_policy: String,
+    /// Key-exchange groups offered by the TLS provider, in preference
+    /// order (e.g. `X25519MLKEM768`, `X25519`).
+    #[serde(default)]
+    pub kx_groups: Vec<String>,
+    /// Negotiated key-exchange group counts observed on accepted TLS
+    /// connections, keyed by group name (deterministic sorted map).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub negotiated_kx: std::collections::BTreeMap<String, u64>,
     /// Successful live certificate reloads since startup.
     #[serde(default)]
     pub reloads: u64,
@@ -116,11 +128,33 @@ struct PemBlock {
 ///
 /// Returns [`VaultError::Corrupt`] for unreadable, malformed, encrypted,
 /// or mismatched certificate/key files, or an invalid client CA file.
+#[cfg(test)]
 pub(crate) fn load_server_config(
     cert_path: &Path,
     key_path: &Path,
     client_ca_path: Option<&Path>,
     require_client_cert: bool,
+) -> Result<LoadedServerTls> {
+    load_server_config_with_policy(
+        cert_path,
+        key_path,
+        client_ca_path,
+        require_client_cert,
+        crate::tls_pq::TlsKxPolicy::Compat,
+    )
+}
+
+/// Build the `rustls` server configuration for `kx_policy` (#292).
+///
+/// # Errors
+///
+/// Same as [`load_server_config`].
+pub(crate) fn load_server_config_with_policy(
+    cert_path: &Path,
+    key_path: &Path,
+    client_ca_path: Option<&Path>,
+    require_client_cert: bool,
+    kx_policy: crate::tls_pq::TlsKxPolicy,
 ) -> Result<LoadedServerTls> {
     let cert_pem = read_pem_file(cert_path, "TLS certificate")?;
     let key_pem = read_pem_file(key_path, "TLS private key")?;
@@ -128,7 +162,7 @@ pub(crate) fn load_server_config(
     let key = parse_private_key_pem(&key_pem, key_path)?;
     let cert_chain_len = cert_chain.len();
 
-    let provider = Arc::new(rustls_rustcrypto::provider());
+    let provider = Arc::new(crate::tls_pq::provider_for_policy(kx_policy));
     let (client_verifier, client_ca_count) = match client_ca_path {
         Some(path) => {
             let (verifier, count) =
@@ -151,7 +185,7 @@ pub(crate) fn load_server_config(
         .with_no_client_auth()
         .with_single_cert(cert_chain.clone(), key.clone_key())
         .map_err(|error| map_cert_key_error(error, cert_path, key_path, "TLS"))?;
-    if let Err(error) = verify_certificate_key_pair(Arc::new(check_config)) {
+    if let Err(error) = verify_certificate_key_pair(Arc::new(check_config), kx_policy) {
         return Err(map_self_check_error(&error, cert_path, key_path, "TLS"));
     }
 
@@ -173,6 +207,8 @@ pub(crate) fn load_server_config(
         protocols,
         cipher_suites,
         alpn: vec![String::from_utf8_lossy(ALPN_HTTP11).into_owned()],
+        kx_policy: kx_policy.as_str().to_string(),
+        kx_groups: crate::tls_pq::kx_group_names(&provider),
         ..TlsInfo::default()
     };
     Ok(LoadedServerTls {
@@ -235,7 +271,9 @@ pub(crate) fn load_client_auth(
         .with_no_client_auth()
         .with_single_cert(cert_chain.clone(), key.clone_key())
         .map_err(|error| map_cert_key_error(error, cert_path, key_path, "TLS client"))?;
-    if let Err(error) = verify_certificate_key_pair(Arc::new(check_config)) {
+    if let Err(error) =
+        verify_certificate_key_pair(Arc::new(check_config), crate::tls_pq::TlsKxPolicy::Compat)
+    {
         return Err(map_self_check_error(
             &error,
             cert_path,
@@ -416,8 +454,9 @@ impl std::fmt::Display for SelfCheckError {
 
 fn verify_certificate_key_pair(
     config: Arc<ServerConfig>,
+    kx_policy: crate::tls_pq::TlsKxPolicy,
 ) -> std::result::Result<(), SelfCheckError> {
-    let provider = rustls_rustcrypto::provider();
+    let provider = crate::tls_pq::provider_for_policy(kx_policy);
     let verifier = SignatureOnlyVerifier {
         algorithms: provider.signature_verification_algorithms,
     };

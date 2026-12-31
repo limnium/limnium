@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "Create the vault if it does not exist",
     "cli.cmd.backup.about": "Snapshot a source tree into the vault (incremental; unchanged files are carried forward without being read)",
     "cli.cmd.key.about": "Vault encryption keys: recipients, envelopes, rotation, custody",
+    "cli.cmd.crypto.about": "Crypto-agility: algorithm inventory, migration plan, and CNSA 2.0 profile management",
     "cli.cmd.rewrap.about": "Rotate the vault master key: rewrap the tiny recipient envelopes only (never slab bytes)",
     "cli.cmd.snapshots.about": "List snapshots",
     "cli.cmd.source.about": "Back up `SaaS` data as vault sources (#219, #300): Google Workspace (Drive/Gmail/Calendar/Contacts/Chat/Admin), Microsoft 365 (OneDrive/Outlook/Exchange/SharePoint/Teams/Entra), Nextcloud, Salesforce, `ServiceNow`, Slack, Box, Dropbox, Jira, Confluence, GitHub, and GitLab",

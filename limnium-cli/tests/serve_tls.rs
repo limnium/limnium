@@ -1037,3 +1037,152 @@ fn cli_serve_loads_mtls_fields_from_serve_json() {
         "serve.json mTLS config accepts trusted client cert"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_serve_hybrid_x25519mlkem768_negotiation_and_downgrade_policy() {
+    use limnium_core::http::ClientTlsOptions;
+    use limnium_core::tls_pq::TlsKxPolicy;
+
+    install_test_root_certificate(TEST_TLS_CA_DER).expect("install test root CA");
+    let work = workdir("pq-kx");
+    let (cert, key) = write_pem_fixtures(&work.0);
+    let cert_s = cert.to_str().expect("cert path");
+    let key_s = key.to_str().expect("key path");
+
+    // Hybrid-preferred server + hybrid-preferred client negotiate
+    // X25519MLKEM768 and report the negotiated group.
+    let vault = work.0.join("vault");
+    let server = start_serve(
+        &vault,
+        &[
+            "--token",
+            "laptop=tok-laptop",
+            "--tls-cert",
+            cert_s,
+            "--tls-key",
+            key_s,
+            "--tls-kx",
+            "hybrid-preferred",
+        ],
+    );
+    assert!(server.tls);
+    assert_eq!(
+        server.json["tls_kx_policy"].as_str(),
+        Some("hybrid-preferred")
+    );
+    let groups: Vec<&str> = server.json["tls_kx_groups"]
+        .as_array()
+        .expect("kx groups")
+        .iter()
+        .filter_map(|g| g.as_str())
+        .collect();
+    assert_eq!(
+        groups.first().copied(),
+        Some("X25519MLKEM768"),
+        "{groups:?}"
+    );
+    let client = HttpClient::new_with_tls(
+        &server.url,
+        Some("tok-laptop".to_string()),
+        &ClientTlsOptions {
+            kx_policy: Some(TlsKxPolicy::HybridPreferred),
+            ..ClientTlsOptions::default()
+        },
+    )
+    .expect("hybrid HTTPS client");
+    assert_eq!(client.get("/health").expect("health").status, 200);
+    assert_eq!(client.negotiated_kx().as_deref(), Some("X25519MLKEM768"));
+
+    // Hybrid-preferred client against a classical-only server falls
+    // back to X25519 (compatible opt-in).
+    let vault_plain = work.0.join("vault-plain");
+    let server_plain = start_serve(
+        &vault_plain,
+        &[
+            "--token",
+            "laptop=tok-laptop",
+            "--tls-cert",
+            cert_s,
+            "--tls-key",
+            key_s,
+        ],
+    );
+    assert_eq!(server_plain.json["tls_kx_policy"].as_str(), Some("compat"));
+    let client_plain = HttpClient::new_with_tls(
+        &server_plain.url,
+        Some("tok-laptop".to_string()),
+        &ClientTlsOptions {
+            kx_policy: Some(TlsKxPolicy::HybridPreferred),
+            ..ClientTlsOptions::default()
+        },
+    )
+    .expect("fallback client");
+    assert_eq!(client_plain.get("/health").expect("health").status, 200);
+    let fallback = client_plain.negotiated_kx().expect("negotiated group");
+    assert_ne!(fallback, "X25519MLKEM768");
+    assert!(
+        matches!(fallback.as_str(), "X25519" | "secp256r1" | "secp384r1"),
+        "{fallback}"
+    );
+
+    // hybrid-required refuses the classical-only server (fail closed).
+    let required = HttpClient::new_with_tls(
+        &server_plain.url,
+        Some("tok-laptop".to_string()),
+        &ClientTlsOptions {
+            kx_policy: Some(TlsKxPolicy::HybridRequired),
+            ..ClientTlsOptions::default()
+        },
+    )
+    .expect("config builds");
+    let error = required.get("/health").expect_err("downgrade refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("TLS") || text.contains("handshake") || text.contains("key"),
+        "{text}"
+    );
+
+    // Server hybrid-required + hybrid client negotiates the hybrid group.
+    let vault_req = work.0.join("vault-req");
+    let server_req = start_serve(
+        &vault_req,
+        &[
+            "--token",
+            "laptop=tok-laptop",
+            "--tls-cert",
+            cert_s,
+            "--tls-key",
+            key_s,
+            "--tls-kx",
+            "hybrid-required",
+        ],
+    );
+    assert_eq!(
+        server_req.json["tls_kx_policy"].as_str(),
+        Some("hybrid-required")
+    );
+    let client_req = HttpClient::new_with_tls(
+        &server_req.url,
+        Some("tok-laptop".to_string()),
+        &ClientTlsOptions {
+            kx_policy: Some(TlsKxPolicy::HybridPreferred),
+            ..ClientTlsOptions::default()
+        },
+    )
+    .expect("required client");
+    assert_eq!(client_req.get("/health").expect("health").status, 200);
+    assert_eq!(
+        client_req.negotiated_kx().as_deref(),
+        Some("X25519MLKEM768")
+    );
+
+    // A classical-only client is refused by the hybrid-required server.
+    let classical = HttpClient::new(&server_req.url, Some("tok-laptop".to_string()))
+        .expect("classical client config");
+    assert!(
+        classical.get("/health").is_err(),
+        "downgrade must fail closed"
+    );
+    let _ = vault;
+}

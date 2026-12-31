@@ -216,6 +216,7 @@ impl ProviderConfig {
                         ca_file: ca_file.clone(),
                         client_cert: client_cert.clone(),
                         client_key: client_key.clone(),
+                        kx_policy: None,
                     };
                     validate_http_transport(&endpoint.id, base_url, &tls)?;
                 }
@@ -1290,6 +1291,7 @@ impl ProviderRouter {
                         ca_file: ca_file.clone(),
                         client_cert: client_cert.clone(),
                         client_key: client_key.clone(),
+                        kx_policy: None,
                     },
                 }),
                 ProviderTransport::S3(transport) => Backend::S3(S3Backend {

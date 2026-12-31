@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "Cria o cofre se ele não existir",
     "cli.cmd.backup.about": "Cria um instantâneo de uma árvore de origem no cofre (incremental; arquivos inalterados são reaproveitados sem serem lidos)",
     "cli.cmd.key.about": "Chaves de criptografia do cofre: destinatários, envelopes, rotação",
+    "cli.cmd.crypto.about": "Criptoagilidade: inventário de algoritmos, plano de migração e gestão do perfil CNSA 2.0",
     "cli.cmd.rewrap.about": "Rotaciona a chave mestra do cofre: reenvolve apenas os pequenos envelopes dos destinatários (nunca os bytes dos slabs)",
     "cli.cmd.snapshots.about": "Lista os instantâneos",
     "cli.cmd.source.about": "Faça backup de dados SaaS como fontes do cofre (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) e Nextcloud (WebDAV com leituras em blocos)",

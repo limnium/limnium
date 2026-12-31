@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "ボールトが存在しない場合は作成します",
     "cli.cmd.backup.about": "ソースツリーをボールトにスナップショットします (増分。変更のないファイルは読み込まずに引き継ぎます)",
     "cli.cmd.key.about": "ボールトの暗号化鍵: 受信者、エンベロープ、ローテーション",
+    "cli.cmd.crypto.about": "暗号アジリティ: アルゴリズム目録、移行計画、CNSA 2.0 プロファイル管理",
     "cli.cmd.rewrap.about": "ボールトのマスターキーをローテーションします: 小さな受信者エンベロープのみ再ラップします (スラブのバイト列は対象外)",
     "cli.cmd.snapshots.about": "スナップショットを一覧表示します",
     "cli.cmd.source.about": "SaaS データをボールトのソースとしてバックアップします (#219): Google Workspace (Drive/Gmail/Calendar)、Microsoft 365 (OneDrive/Outlook)、Nextcloud (WebDAV のチャンク読み取り)",

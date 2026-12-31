@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "Crea il caveau se non esiste",
     "cli.cmd.backup.about": "Crea un'istantanea di un albero sorgente nel caveau (incrementale; i file non modificati vengono riportati senza essere letti)",
     "cli.cmd.key.about": "Chiavi di cifratura del caveau: destinatari, buste, rotazione",
+    "cli.cmd.crypto.about": "Cripto-agilità: inventario degli algoritmi, piano di migrazione e gestione del profilo CNSA 2.0",
     "cli.cmd.rewrap.about": "Ruota la chiave master del caveau: ri-incapsula solo le piccole buste dei destinatari (mai i byte dei slab)",
     "cli.cmd.snapshots.about": "Elenca le istantanee",
     "cli.cmd.source.about": "Esegui il backup di dati SaaS come sorgenti del caveau (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) e Nextcloud (WebDAV con letture a blocchi)",

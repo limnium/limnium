@@ -193,6 +193,10 @@ pub struct SnapshotOptions {
     /// `.limsig` sidecar carrying the non-secret key reference. The
     /// private key never enters Limnium and verification works offline.
     pub external_signing: Option<crate::externalkeys::ExternalSignerRecord>,
+    /// Optional second identity for a dual-signature transition window
+    /// (#292): the manifest sidecar carries both `.limsig` blobs so old
+    /// and new verification keys accept the same manifest.
+    pub transition_signing: Option<crate::vaultkeys::SigningIdentity>,
     /// Exclusion rules applied to this snapshot (#157): matching paths
     /// and oversized/undersized files never enter the snapshot. Empty
     /// by default (the snapshot path is unchanged).
@@ -218,6 +222,7 @@ impl Default for SnapshotOptions {
             slab_storage_class: None,
             signing: None,
             external_signing: None,
+            transition_signing: None,
             exclusions: crate::exclusions::ExclusionRules::default(),
             snapshot_policy: None,
             windows_vss: None,
@@ -1914,13 +1919,18 @@ impl Vault {
         let Some(identity) = &opts.signing else {
             return Ok(None);
         };
-        let bundle = crate::vaultkeys::sign_manifest(identity, thin_manifest)?;
         let sig_name = format!("{manifest_name}.sig");
-        atomic_write(
-            &self.dir.join(SNAPSHOTS_DIR).join(&sig_name),
-            &bundle.to_limsig(),
-        )?;
+        let sig_bytes = match &opts.transition_signing {
+            Some(transition) => {
+                crate::vaultkeys::sign_manifest_dual(identity, transition, thin_manifest)?
+            }
+            None => crate::vaultkeys::sign_manifest(identity, thin_manifest)?.to_limsig(),
+        };
+        atomic_write(&self.dir.join(SNAPSHOTS_DIR).join(&sig_name), &sig_bytes)?;
         crate::vaultkeys::register_signer(self.dir(), &identity.signer_key())?;
+        if let Some(transition) = &opts.transition_signing {
+            crate::vaultkeys::register_signer(self.dir(), &transition.signer_key())?;
+        }
         Ok(Some(sig_name))
     }
 
@@ -2073,6 +2083,12 @@ impl Vault {
                     crate::vaultkeys::RecipientKey::X25519(public) => classical.push(public),
                     crate::vaultkeys::RecipientKey::MlKem768X25519(public) => {
                         hybrid.push(*public);
+                    }
+                    crate::vaultkeys::RecipientKey::MlKem1024(_) => {
+                        return Err(VaultError::InvalidInput(
+                            "per-drop key mode is not supported with CNSA 2.0 ML-KEM-1024 envelopes; disable it with `limnium key per-drop --disable`"
+                                .to_string(),
+                        ));
                     }
                 }
             }

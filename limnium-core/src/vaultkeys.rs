@@ -56,6 +56,7 @@ use limnifs_core::signing::{
 use limnifs_core::vault_crypto::{self, VaultKey};
 use serde::{Deserialize, Serialize};
 
+use crate::cnsa2::{self, Cnsa2Record, MlKem1024KeyPair};
 use crate::error::{Result, VaultError};
 use crate::externalkeys::ExternalSignerRecord;
 use crate::keycustody::{
@@ -102,6 +103,8 @@ const ENVELOPE_VERSION_V1: u8 = 1;
 const ENVELOPE_VERSION_HYBRID: u8 = 2;
 /// Envelope-file version byte: mixed-algorithm (v3) envelopes.
 const ENVELOPE_VERSION_MIXED: u8 = 3;
+/// Envelope-file version byte: CNSA 2.0 ML-KEM-1024 (v4) envelopes.
+const ENVELOPE_VERSION_CNSA2: u8 = cnsa2::CNSA2_ENVELOPE_VERSION;
 const ENVELOPE_HEADER_LEN: usize = 4 + 1 + 1 + 4;
 const ENVELOPE_RECORD_FIXED: usize = 32 + 32 + 4;
 /// Recipient key-wrap algorithm.
@@ -112,6 +115,9 @@ pub enum RecipientAlgorithm {
     /// Hybrid `MLKEM768-X25519` (v2 envelopes; FIPS 203 ML-KEM-768 +
     /// X25519 under the `MLKEM768-X25519` combiner).
     MlKem768X25519,
+    /// CNSA 2.0 `ML-KEM-1024` (v4 envelopes; FIPS 203 category 5 with
+    /// HKDF-SHA-384 and AES-256-GCM).
+    MlKem1024,
 }
 
 impl RecipientAlgorithm {
@@ -121,6 +127,7 @@ impl RecipientAlgorithm {
         match self {
             Self::X25519 => IDENTITY_ALGORITHM_X25519,
             Self::MlKem768X25519 => IDENTITY_ALGORITHM_HYBRID,
+            Self::MlKem1024 => cnsa2::CNSA2_IDENTITY_ALGORITHM,
         }
     }
 
@@ -130,6 +137,7 @@ impl RecipientAlgorithm {
         match self {
             Self::X25519 => WRAP_ALGORITHM,
             Self::MlKem768X25519 => PQ_WRAP_ALGORITHM,
+            Self::MlKem1024 => cnsa2::CNSA2_WRAP_ALGORITHM,
         }
     }
 
@@ -137,6 +145,7 @@ impl RecipientAlgorithm {
         match name {
             IDENTITY_ALGORITHM_X25519 => Some(Self::X25519),
             IDENTITY_ALGORITHM_HYBRID => Some(Self::MlKem768X25519),
+            cnsa2::CNSA2_IDENTITY_ALGORITHM => Some(Self::MlKem1024),
             _ => None,
         }
     }
@@ -150,6 +159,8 @@ pub enum RecipientKey {
     X25519([u8; 32]),
     /// Hybrid `MLKEM768-X25519` encapsulation key.
     MlKem768X25519(Box<HybridPublicKey>),
+    /// CNSA 2.0 ML-KEM-1024 encapsulation key (1568 bytes).
+    MlKem1024(Box<[u8; cnsa2::MLKEM1024_ENCAPS_KEY_LEN]>),
 }
 
 impl RecipientKey {
@@ -167,6 +178,8 @@ impl RecipientKey {
             (Some(RecipientAlgorithm::X25519), rest)
         } else if let Some(rest) = trimmed.strip_prefix("mlkem768-x25519:") {
             (Some(RecipientAlgorithm::MlKem768X25519), rest)
+        } else if let Some(rest) = trimmed.strip_prefix("ml-kem-1024:") {
+            (Some(RecipientAlgorithm::MlKem1024), rest)
         } else {
             (None, trimmed)
         };
@@ -182,9 +195,15 @@ impl RecipientKey {
                     .map_err(|e| corrupt(format!("hybrid recipient public key: {e}")))?;
                 Ok(Self::MlKem768X25519(Box::new(key)))
             }
+            (Some(RecipientAlgorithm::MlKem1024) | None, cnsa2::MLKEM1024_ENCAPS_KEY_LEN) => {
+                let key = cnsa2::validate_public_key(&bytes)?;
+                Ok(Self::MlKem1024(Box::new(key)))
+            }
             (_, len) => Err(corrupt(format!(
-                "recipient public key must be {PUBLIC_KEY_LEN} bytes (x25519) or \
-                 {HYBRID_PUBLIC_KEY_LEN} bytes (mlkem768-x25519), got {len} bytes"
+                "recipient public key must be {PUBLIC_KEY_LEN} bytes (x25519), \
+                 {HYBRID_PUBLIC_KEY_LEN} bytes (mlkem768-x25519), or \
+                 {} bytes (ml-kem-1024), got {len} bytes",
+                cnsa2::MLKEM1024_ENCAPS_KEY_LEN
             ))),
         }
     }
@@ -195,6 +214,7 @@ impl RecipientKey {
         match self {
             Self::X25519(_) => RecipientAlgorithm::X25519,
             Self::MlKem768X25519(_) => RecipientAlgorithm::MlKem768X25519,
+            Self::MlKem1024(_) => RecipientAlgorithm::MlKem1024,
         }
     }
 
@@ -204,6 +224,7 @@ impl RecipientKey {
         match self {
             Self::X25519(key) => key.to_vec(),
             Self::MlKem768X25519(key) => key.to_bytes().to_vec(),
+            Self::MlKem1024(key) => key.as_slice().to_vec(),
         }
     }
 
@@ -224,7 +245,7 @@ impl RecipientKey {
     pub fn x25519_bytes(&self) -> Option<[u8; 32]> {
         match self {
             Self::X25519(key) => Some(*key),
-            Self::MlKem768X25519(_) => None,
+            Self::MlKem768X25519(_) | Self::MlKem1024(_) => None,
         }
     }
 
@@ -232,7 +253,7 @@ impl RecipientKey {
     #[must_use]
     pub fn hybrid(&self) -> Option<&HybridPublicKey> {
         match self {
-            Self::X25519(_) => None,
+            Self::X25519(_) | Self::MlKem1024(_) => None,
             Self::MlKem768X25519(key) => Some(key.as_ref()),
         }
     }
@@ -247,6 +268,8 @@ impl RecipientKey {
 enum EngineWrap {
     X25519(WrappedKey),
     Hybrid(HybridWrappedKey),
+    /// CNSA 2.0 ML-KEM-1024 record (version 4 envelopes, #292).
+    Cnsa2(Cnsa2Record),
 }
 
 /// One recipient envelope parsed from the engine `vault.key` file (any
@@ -296,6 +319,9 @@ impl EngineEnvelope {
                 wrapped.ciphertext.len(),
                 4,
             ),
+            EngineWrap::Cnsa2(record) => {
+                return record.record_len();
+            }
         };
         let ref_len = self.key_reference.as_ref().map_or(0, String::len);
         if self.mixed {
@@ -322,6 +348,7 @@ fn read_le_u16(bytes: &[u8]) -> u16 {
 /// checksum verified with BLAKE3). Kept in the product so recipient
 /// listing, `key unwrap` hex output, and clean version errors do not
 /// need key material; envelope writes go through the engine helpers.
+#[allow(clippy::too_many_lines)]
 fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, u8, Vec<EngineEnvelope>)> {
     if bytes.len() < ENVELOPE_HEADER_LEN + 32 || &bytes[..4] != ENVELOPE_MAGIC {
         return Err(corrupt("vault.key: bad magic or truncated header"));
@@ -329,12 +356,35 @@ fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, u8, Vec<EngineEnvelope>)>
     let version = bytes[4];
     if !matches!(
         version,
-        ENVELOPE_VERSION_V1 | ENVELOPE_VERSION_HYBRID | ENVELOPE_VERSION_MIXED
+        ENVELOPE_VERSION_V1
+            | ENVELOPE_VERSION_HYBRID
+            | ENVELOPE_VERSION_MIXED
+            | ENVELOPE_VERSION_CNSA2
     ) {
         return Err(corrupt(format!(
             "vault.key: unsupported envelope version {version} (supported: 1 X25519, \
-             2 hybrid X25519 + ML-KEM-768, 3 mixed)"
+             2 hybrid X25519 + ML-KEM-768, 3 mixed, 4 CNSA 2.0 ML-KEM-1024)"
         )));
+    }
+    if version == ENVELOPE_VERSION_CNSA2 {
+        let (aead_id, records) = cnsa2::parse_vault_key_v4(bytes)?;
+        let envelopes = records
+            .into_iter()
+            .map(|record| {
+                let public: [u8; cnsa2::MLKEM1024_ENCAPS_KEY_LEN] = record
+                    .public_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| corrupt("vault.key: malformed ML-KEM-1024 recipient key"))?;
+                Ok(EngineEnvelope {
+                    recipient: RecipientKey::MlKem1024(Box::new(public)),
+                    key_reference: record.key_reference.clone(),
+                    wrapped: EngineWrap::Cnsa2(record),
+                    mixed: true,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((version, aead_id, envelopes));
     }
     let body_len = bytes.len() - 32;
     let actual = limnifs_core::hash_section(&bytes[..body_len]);
@@ -530,15 +580,6 @@ fn parse_mixed_record(bytes: &[u8], pos: &mut usize, body_len: usize) -> Result<
     }
 }
 
-fn generate_vault_key() -> Result<VaultKey> {
-    VaultKey::generate(|buf| {
-        getrandom::getrandom(buf).map_err(|e| limnifs_core::CoreError::Corrupt {
-            reason: format!("csprng: {e}"),
-        })
-    })
-    .map_err(VaultError::from)
-}
-
 fn random_32() -> Result<[u8; 32]> {
     let mut bytes = [0u8; 32];
     getrandom::getrandom(&mut bytes).map_err(|e| corrupt(format!("csprng: {e}")))?;
@@ -608,9 +649,9 @@ fn hex_nibble(byte: u8) -> Result<u8> {
 pub fn parse_public_key(text: &str) -> Result<[u8; 32]> {
     match RecipientKey::parse(text)? {
         RecipientKey::X25519(key) => Ok(key),
-        RecipientKey::MlKem768X25519(_) => Err(corrupt(format!(
+        RecipientKey::MlKem768X25519(_) | RecipientKey::MlKem1024(_) => Err(corrupt(format!(
             "recipient public key must be {PUBLIC_KEY_LEN} bytes ({} hex chars); \
-             this is a hybrid mlkem768-x25519 key — use `parse_recipient_key`",
+             this is a post-quantum recipient key — use `parse_recipient_key`",
             PUBLIC_KEY_LEN * 2
         ))),
     }
@@ -680,6 +721,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 enum RecipientIdentityInner {
     X25519([u8; 32]),
     MlKem768X25519(Box<HybridKeyPair>),
+    MlKem1024(Box<MlKem1024KeyPair>),
 }
 
 /// Recipient identity: X25519 (default) or hybrid `MLKEM768-X25519`.
@@ -728,6 +770,30 @@ impl RecipientIdentity {
         Self::from_pq_seed(random_32()?)
     }
 
+    /// Generate a fresh CNSA 2.0 ML-KEM-1024 identity from the OS
+    /// CSPRNG (`key generate --cnsa2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS random source or key generation fails.
+    pub fn generate_cnsa2() -> Result<Self> {
+        Ok(Self {
+            inner: RecipientIdentityInner::MlKem1024(Box::new(MlKem1024KeyPair::generate()?)),
+        })
+    }
+
+    /// Construct an ML-KEM-1024 identity from its 64-byte FIPS 203 seed
+    /// (`d || z`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the seed is malformed.
+    pub fn from_cnsa2_seed(seed: &[u8]) -> Result<Self> {
+        Ok(Self {
+            inner: RecipientIdentityInner::MlKem1024(Box::new(MlKem1024KeyPair::from_seed(seed)?)),
+        })
+    }
+
     /// Construct an X25519 identity from raw secret bytes.
     #[must_use]
     pub fn from_secret_bytes(secret: [u8; 32]) -> Self {
@@ -760,13 +826,23 @@ impl RecipientIdentity {
         match self.inner {
             RecipientIdentityInner::X25519(_) => RecipientAlgorithm::X25519,
             RecipientIdentityInner::MlKem768X25519(_) => RecipientAlgorithm::MlKem768X25519,
+            RecipientIdentityInner::MlKem1024(_) => RecipientAlgorithm::MlKem1024,
         }
     }
 
     /// Whether this is a post-quantum hybrid identity.
     #[must_use]
     pub const fn is_pq(&self) -> bool {
-        matches!(self.inner, RecipientIdentityInner::MlKem768X25519(_))
+        matches!(
+            self.inner,
+            RecipientIdentityInner::MlKem768X25519(_) | RecipientIdentityInner::MlKem1024(_)
+        )
+    }
+
+    /// Whether this is a CNSA 2.0 ML-KEM-1024 identity.
+    #[must_use]
+    pub const fn is_cnsa2(&self) -> bool {
+        matches!(self.inner, RecipientIdentityInner::MlKem1024(_))
     }
 
     /// Raw secret bytes: the X25519 secret or the hybrid 32-byte seed.
@@ -775,6 +851,31 @@ impl RecipientIdentity {
         match &self.inner {
             RecipientIdentityInner::X25519(secret) => *secret,
             RecipientIdentityInner::MlKem768X25519(keypair) => keypair.seed(),
+            RecipientIdentityInner::MlKem1024(keypair) => {
+                let seed = keypair.seed_bytes();
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&seed[..32]);
+                out
+            }
+        }
+    }
+
+    /// Raw serialized secret bytes for the identity document: 32 bytes
+    /// for X25519 / hybrid seeds, 64 bytes (`d || z`) for ML-KEM-1024.
+    #[must_use]
+    pub fn secret_key_bytes(&self) -> Vec<u8> {
+        match &self.inner {
+            RecipientIdentityInner::X25519(secret) => secret.to_vec(),
+            RecipientIdentityInner::MlKem768X25519(keypair) => keypair.seed().to_vec(),
+            RecipientIdentityInner::MlKem1024(keypair) => keypair.seed_bytes().to_vec(),
+        }
+    }
+
+    /// The ML-KEM-1024 key pair, when this is a CNSA 2.0 identity.
+    pub(crate) fn cnsa2_keypair(&self) -> Option<&MlKem1024KeyPair> {
+        match &self.inner {
+            RecipientIdentityInner::MlKem1024(keypair) => Some(keypair.as_ref()),
+            _ => None,
         }
     }
 
@@ -789,6 +890,9 @@ impl RecipientIdentity {
             }
             RecipientIdentityInner::MlKem768X25519(keypair) => {
                 RecipientKey::MlKem768X25519(Box::new(keypair.public_key()))
+            }
+            RecipientIdentityInner::MlKem1024(keypair) => {
+                RecipientKey::MlKem1024(Box::new(keypair.public_key_bytes()))
             }
         }
     }
@@ -810,13 +914,16 @@ impl RecipientIdentity {
             RecipientIdentityInner::MlKem768X25519(keypair) => {
                 KeyPair::from_secret_bytes(keypair.x25519_secret_bytes())
             }
+            // CNSA 2.0 identities never use the engine X25519 path;
+            // callers dispatch on `algorithm()` first.
+            RecipientIdentityInner::MlKem1024(_) => KeyPair::from_secret_bytes([0u8; 32]),
         }
     }
 
     /// The engine hybrid key pair, when this is a hybrid identity.
     fn hybrid_keypair(&self) -> Option<&HybridKeyPair> {
         match &self.inner {
-            RecipientIdentityInner::X25519(_) => None,
+            RecipientIdentityInner::X25519(_) | RecipientIdentityInner::MlKem1024(_) => None,
             RecipientIdentityInner::MlKem768X25519(keypair) => Some(keypair.as_ref()),
         }
     }
@@ -828,7 +935,7 @@ impl RecipientIdentity {
             version: KEY_SCHEMA_VERSION,
             algorithm: self.algorithm().as_str().to_string(),
             public_key: self.public_key_hex(),
-            secret_key: hex_encode(&self.secret_bytes()),
+            secret_key: hex_encode(&self.secret_key_bytes()),
         }
     }
 
@@ -855,24 +962,35 @@ impl RecipientIdentity {
         let doc: IdentityDocument = serde_json::from_str(&text)?;
         let algorithm = RecipientAlgorithm::from_name(&doc.algorithm).ok_or_else(|| {
             corrupt(format!(
-                "identity file {} is not an x25519 identity or an mlkem768-x25519 identity (algorithm {:?})",
+                "identity file {} is not an x25519 identity, an mlkem768-x25519 identity, or an ml-kem-1024 identity (algorithm {:?})",
                 path.display(),
                 doc.algorithm
             ))
         })?;
         let secret = hex_decode(&doc.secret_key)?;
-        if secret.len() != 32 {
+        let expected_len = match algorithm {
+            RecipientAlgorithm::MlKem1024 => cnsa2::MLKEM1024_SEED_LEN,
+            RecipientAlgorithm::X25519 | RecipientAlgorithm::MlKem768X25519 => 32,
+        };
+        if secret.len() != expected_len {
             return Err(corrupt(format!(
-                "identity file {}: secret key must be 32 bytes, got {}",
+                "identity file {}: secret key must be {expected_len} bytes, got {}",
                 path.display(),
                 secret.len()
             )));
         }
-        let mut raw = [0u8; 32];
-        raw.copy_from_slice(&secret);
         let identity = match algorithm {
-            RecipientAlgorithm::X25519 => Self::from_secret_bytes(raw),
-            RecipientAlgorithm::MlKem768X25519 => Self::from_pq_seed(raw)?,
+            RecipientAlgorithm::X25519 => {
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&secret);
+                Self::from_secret_bytes(raw)
+            }
+            RecipientAlgorithm::MlKem768X25519 => {
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&secret);
+                Self::from_pq_seed(raw)?
+            }
+            RecipientAlgorithm::MlKem1024 => Self::from_cnsa2_seed(&secret)?,
         };
         if !doc.public_key.is_empty() && identity.public_key_hex() != doc.public_key.to_lowercase()
         {
@@ -1080,6 +1198,31 @@ impl SigningIdentity {
         Self::from_mldsa_seed(&seed)
     }
 
+    /// Generate a fresh CNSA 2.0 **ML-DSA-87** (FIPS 204, security
+    /// category 5) signing identity from the OS CSPRNG
+    /// (`key generate-signing --ml-dsa-87`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS random source or key generation fails.
+    pub fn generate_cnsa2() -> Result<Self> {
+        let seed = random_32()?;
+        Self::from_mldsa87_seed(&seed)
+    }
+
+    /// Construct an ML-DSA-87 identity from a 32-byte FIPS 204 seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine key derivation fails.
+    pub fn from_mldsa87_seed(seed: &[u8; 32]) -> Result<Self> {
+        let keypair = signing::MlDsaKeyPair::from_seed(SignScheme::MlDsa87, seed)
+            .map_err(|e| corrupt(format!("ML-DSA-87 signing key: {e}")))?;
+        Ok(Self {
+            inner: SigningKeyMaterial::MlDsa(Box::new(keypair)),
+        })
+    }
+
     /// Construct from a 32-byte Ed25519 seed.
     #[must_use]
     pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
@@ -1278,17 +1421,120 @@ pub fn verify_limsig(sig_bytes: &[u8]) -> Result<ManifestSignature> {
     Ok(signature)
 }
 
-/// Verify a `.limsig` sidecar against `manifest_bytes` and the pinned
-/// trusted signer keys. Accepts legacy Ed25519 v1 sidecars and
-/// scheme-tagged ML-DSA sidecars (transition compatibility). Returns
-/// the verified signer key on success.
+/// Length in bytes of the `.limsig` blob starting at `bytes`, based on
+/// its version and scheme framing (used to split dual-signature
+/// sidecars, which are concatenated `.limsig` blobs).
 ///
 /// # Errors
 ///
-/// Returns an error if the sidecar is malformed, the signature is
-/// invalid, the signed digest does not cover `manifest_bytes`, or the
-/// signer is not in `trusted`.
+/// Returns an error for a truncated or unknown header.
+pub fn limsig_blob_len(bytes: &[u8]) -> Result<usize> {
+    if bytes.len() < 6 || bytes[..4] != signing::LIMSIG_MAGIC {
+        return Err(corrupt("signature: bad .limsig magic or truncated header"));
+    }
+    match bytes[4] {
+        signing::LIMSIG_VERSION_V1 => Ok(signing::LIMSIG_LEN),
+        signing::LIMSIG_VERSION_V2 | signing::LIMSIG_VERSION_V3 => {
+            let scheme =
+                SignScheme::from_id(bytes[5]).map_err(|e| corrupt(format!("signature: {e}")))?;
+            let base = 4 + 1 + 1 + 1 + 32 + scheme.public_key_len() + scheme.signature_len();
+            if bytes[4] == signing::LIMSIG_VERSION_V2 {
+                Ok(base)
+            } else {
+                let len_end = base + 2;
+                if bytes.len() < len_end {
+                    return Err(corrupt("signature: truncated v3 key-reference length"));
+                }
+                let ref_len = u16::from_le_bytes([bytes[base], bytes[base + 1]]) as usize;
+                Ok(len_end + ref_len)
+            }
+        }
+        other => Err(corrupt(format!(
+            "signature: unknown .limsig version {other}"
+        ))),
+    }
+}
+
+/// Split a sidecar into one or more concatenated `.limsig` blobs
+/// (dual-signature transition sidecars carry both an old Ed25519 and a
+/// new ML-DSA signature over the same manifest bytes).
+///
+/// # Errors
+///
+/// Returns an error for a malformed or truncated sidecar.
+pub fn split_limsig_blobs(bytes: &[u8]) -> Result<Vec<&[u8]>> {
+    if bytes.is_empty() {
+        return Err(corrupt("signature: empty signature sidecar"));
+    }
+    let mut blobs = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let rest = &bytes[offset..];
+        let len = limsig_blob_len(rest)?;
+        if offset + len > bytes.len() {
+            return Err(corrupt("signature: truncated .limsig blob"));
+        }
+        blobs.push(&bytes[offset..offset + len]);
+        offset += len;
+    }
+    Ok(blobs)
+}
+
+/// Sign `manifest_bytes` with `primary` and optionally a second
+/// transition identity, returning concatenated `.limsig` sidecar bytes
+/// (dual-signature transition window, #292: e.g. existing Ed25519 plus
+/// new ML-DSA-87 over the same manifest).
+///
+/// # Errors
+///
+/// Returns an error if signing fails or the two identities use the
+/// same scheme (a dual signature must span schemes).
+pub fn sign_manifest_dual(
+    primary: &SigningIdentity,
+    transition: &SigningIdentity,
+    manifest_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    if primary.scheme() == transition.scheme() {
+        return Err(corrupt(format!(
+            "dual signature requires two different schemes, both are {}",
+            primary.scheme().as_str()
+        )));
+    }
+    let first = sign_manifest(primary, manifest_bytes)?;
+    let second = sign_manifest(transition, manifest_bytes)?;
+    let mut out = first.to_limsig();
+    out.extend_from_slice(&second.to_limsig());
+    Ok(out)
+}
+
+/// Verify a `.limsig` sidecar against `manifest_bytes` and the pinned
+/// trusted signer keys. Accepts single legacy Ed25519 v1 / ML-DSA
+/// sidecars and dual-signature sidecars (concatenated `.limsig` blobs
+/// over the same manifest bytes: verification succeeds when at least one
+/// blob is valid and signed by a trusted key, so the old and new
+/// signers both verify during the transition window, #292).
+///
+/// # Errors
+///
+/// Returns an error if every blob is malformed, invalid, does not
+/// cover `manifest_bytes`, or is signed by an untrusted key.
 pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    trusted: &[SignerKey],
+) -> Result<SignerKey> {
+    let blobs = split_limsig_blobs(sig_bytes)?;
+    let mut last_error: Option<VaultError> = None;
+    for blob in blobs {
+        match verify_single_manifest_signature(manifest_bytes, blob, trusted) {
+            Ok(signer) => return Ok(signer),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| corrupt("signature: no signatures in sidecar")))
+}
+
+fn verify_single_manifest_signature(
     manifest_bytes: &[u8],
     sig_bytes: &[u8],
     trusted: &[SignerKey],
@@ -1418,6 +1664,12 @@ pub struct KeyState {
     /// stored. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_signer: Option<ExternalSignerRecord>,
+    /// Crypto-agility profile policy (#292): `classical`, `transition`,
+    /// or `cnsa2`. When set, envelope writes that would weaken the
+    /// profile (for example a classical v1 envelope on a `cnsa2` vault)
+    /// are rejected fail-closed. Omitted for legacy state files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto_profile: Option<String>,
 }
 
 /// Custody policy (#293): fail-closed requirements for external custody.
@@ -1670,6 +1922,19 @@ pub struct KeyUnbindReport {
     pub envelope_bytes: u64,
     /// Whether the backend confirmed deletion of the hardware key.
     pub hardware_key_deleted: bool,
+}
+
+/// Report from setting the crypto-agility profile (#292).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KeyProfileReport {
+    /// Profile name now recorded.
+    pub profile: String,
+    /// Current key generation.
+    pub generation: u64,
+    /// Update timestamp (unix ms).
+    pub updated_ms: u64,
+    /// Bytes written to key state.
+    pub bytes_written: u64,
 }
 
 /// Outcome of `limnium keys status`: current custody and exportability.
@@ -2131,22 +2396,66 @@ enum EnvelopeFormat {
     HybridV2,
     /// Version 3: mixed X25519 + hybrid records in one file.
     MixedV3,
+    /// Version 4: CNSA 2.0 ML-KEM-1024 records (#292).
+    CnsaV4,
 }
 
 impl EnvelopeFormat {
+    fn version(self) -> u8 {
+        match self {
+            Self::V1 => ENVELOPE_VERSION_V1,
+            Self::HybridV2 => ENVELOPE_VERSION_HYBRID,
+            Self::MixedV3 => ENVELOPE_VERSION_MIXED,
+            Self::CnsaV4 => ENVELOPE_VERSION_CNSA2,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "x25519",
+            Self::HybridV2 => "hybrid x25519 + ml-kem-768",
+            Self::MixedV3 => "mixed x25519 + ml-kem-768",
+            Self::CnsaV4 => "cnsa2 ml-kem-1024",
+        }
+    }
+
     fn wrap_algorithm(self) -> &'static str {
         match self {
             Self::V1 => WRAP_ALGORITHM,
             Self::HybridV2 => PQ_WRAP_ALGORITHM,
             Self::MixedV3 => MIXED_WRAP_ALGORITHM,
+            Self::CnsaV4 => cnsa2::CNSA2_WRAP_ALGORITHM,
         }
     }
+}
+
+/// Read the crypto profile policy from `<dir>/keys/state.json`, when
+/// present and valid.
+fn stored_crypto_profile(dir: &Path) -> Result<Option<crate::crypto_agility::CryptoProfile>> {
+    let path = dir.join(KEYS_DIR).join(STATE_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path)?;
+    let state: KeyState = serde_json::from_str(&text)?;
+    state
+        .crypto_profile
+        .as_deref()
+        .map(crate::crypto_agility::CryptoProfile::parse)
+        .transpose()
 }
 
 /// Choose the envelope format from the recipient algorithms: all X25519
 /// stays v1 (default paths unchanged), all hybrid is v2, and a mix of
 /// classical + hybrid readers uses the version-3 mixed format.
 fn choose_envelope_format(keys: &[RecipientKey]) -> EnvelopeFormat {
+    if !keys.is_empty()
+        && keys
+            .iter()
+            .all(|key| key.algorithm() == RecipientAlgorithm::MlKem1024)
+    {
+        return EnvelopeFormat::CnsaV4;
+    }
     let has_pq = keys
         .iter()
         .any(|key| key.algorithm() == RecipientAlgorithm::MlKem768X25519);
@@ -2173,22 +2482,273 @@ fn sort_entries(entries: &mut Vec<RecipientEntry>) {
     entries.dedup_by(|a, b| a.key == b.key);
 }
 
+/// Recursively list every `.lkey` per-drop envelope file under
+/// `<vault>/drop-keys/`, in deterministic sorted order.
+fn list_drop_envelope_files(vault_dir: &Path) -> Result<Vec<PathBuf>> {
+    let root = vault_dir.join(vault_crypto::DROP_KEYS_DIR);
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return Ok(out);
+    }
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("lkey") {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Parse a per-drop `.lkey` envelope of any version (1 X25519, 2 hybrid,
+/// 3 mixed, 4 CNSA 2.0 ML-KEM-1024) into `(version, aead_id, drop_id,
+/// records)` using the same record codecs as `vault.key`.
+fn parse_drop_envelope(bytes: &[u8]) -> Result<(u8, u8, [u8; 32], Vec<EngineEnvelope>)> {
+    const HEADER: usize = 4 + 1 + 1 + 32 + 4;
+    if bytes.len() < HEADER + 32 || &bytes[..4] != cnsa2::DROP_ENVELOPE_MAGIC {
+        return Err(corrupt("drop key envelope: bad magic or truncated header"));
+    }
+    let version = bytes[4];
+    match version {
+        ENVELOPE_VERSION_V1 | ENVELOPE_VERSION_HYBRID | ENVELOPE_VERSION_MIXED => {
+            let body_len = bytes.len() - 32;
+            let actual = limnifs_core::hash_section(&bytes[..body_len]);
+            if actual.as_slice() != &bytes[body_len..] {
+                return Err(corrupt("drop key envelope: checksum mismatch"));
+            }
+            let aead_id = bytes[5];
+            let mut drop_id = [0u8; 32];
+            drop_id.copy_from_slice(&bytes[6..38]);
+            let count = read_le_u32(&bytes[38..42]) as usize;
+            let min_record = if version == ENVELOPE_VERSION_V1 {
+                ENVELOPE_RECORD_FIXED
+            } else if version == ENVELOPE_VERSION_HYBRID {
+                HYBRID_ENCAPS_KEY_LEN + HYBRID_KEM_CIPHERTEXT_LEN + 4
+            } else {
+                1 + 2
+            };
+            if count > (body_len - HEADER) / min_record {
+                return Err(corrupt(
+                    "drop key envelope: recipient count exceeds file length",
+                ));
+            }
+            let mut pos = HEADER;
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let envelope = match version {
+                    ENVELOPE_VERSION_V1 => parse_v1_record(bytes, &mut pos, body_len)?,
+                    ENVELOPE_VERSION_HYBRID => parse_hybrid_record(bytes, &mut pos, body_len)?,
+                    _ => parse_mixed_record(bytes, &mut pos, body_len)?,
+                };
+                out.push(envelope);
+            }
+            if pos != body_len {
+                return Err(corrupt("drop key envelope: trailing bytes after envelopes"));
+            }
+            Ok((version, aead_id, drop_id, out))
+        }
+        ENVELOPE_VERSION_CNSA2 => {
+            let (aead_id, drop_id, records) = cnsa2::parse_drop_envelope_v4(bytes)?;
+            let envelopes = records
+                .into_iter()
+                .map(|record| {
+                    let public: [u8; cnsa2::MLKEM1024_ENCAPS_KEY_LEN] =
+                        record.public_key.as_slice().try_into().map_err(|_| {
+                            corrupt("drop key envelope: malformed ML-KEM-1024 recipient key")
+                        })?;
+                    Ok(EngineEnvelope {
+                        recipient: RecipientKey::MlKem1024(Box::new(public)),
+                        key_reference: record.key_reference.clone(),
+                        wrapped: EngineWrap::Cnsa2(record),
+                        mixed: true,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((version, aead_id, drop_id, envelopes))
+        }
+        other => Err(corrupt(format!(
+            "drop key envelope: unsupported envelope version {other} (supported: 1 X25519, \
+             2 hybrid X25519 + ML-KEM-768, 3 mixed, 4 CNSA 2.0 ML-KEM-1024)"
+        ))),
+    }
+}
+
+/// Open one parsed per-drop envelope with `identity`, returning the
+/// 32-byte drop key.
+fn open_drop_envelopes_with_identity(
+    version: u8,
+    aead_id: u8,
+    envelopes: &[EngineEnvelope],
+    identity: &RecipientIdentity,
+) -> Result<[u8; MASTER_KEY_LEN]> {
+    let identity_x25519 = *identity.keypair().public().as_bytes();
+    let mut tried = false;
+    for envelope in envelopes {
+        match (&envelope.recipient, &envelope.wrapped) {
+            (RecipientKey::X25519(recipient), EngineWrap::X25519(wrapped)) => {
+                if *recipient != identity_x25519 {
+                    continue;
+                }
+                tried = true;
+                if let Ok(plain) = unwrap_key(&identity.keypair().secret_bytes(), wrapped) {
+                    return drop_key_from_plain(&plain, aead_id);
+                }
+            }
+            (RecipientKey::MlKem768X25519(recipient), EngineWrap::Hybrid(wrapped)) => {
+                let Some(hybrid) = identity.hybrid_keypair() else {
+                    continue;
+                };
+                if hybrid.public_key() != **recipient {
+                    continue;
+                }
+                tried = true;
+                if let Ok(plain) = unwrap_key_hybrid(hybrid, wrapped) {
+                    return drop_key_from_plain(&plain, aead_id);
+                }
+            }
+            (RecipientKey::MlKem1024(recipient), EngineWrap::Cnsa2(record)) => {
+                let Some(keypair) = identity.cnsa2_keypair() else {
+                    continue;
+                };
+                if keypair.public_key_bytes().as_slice() != recipient.as_slice() {
+                    continue;
+                }
+                tried = true;
+                if let Ok(plain) = cnsa2::open_record(keypair, record, recipient.as_slice()) {
+                    return drop_key_from_plain(&plain, aead_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if tried {
+        return Err(corrupt(format!(
+            "drop key envelope: unwrap failed for {}",
+            identity.public_key_hex()
+        )));
+    }
+    if version == ENVELOPE_VERSION_CNSA2 && !identity.is_cnsa2() {
+        return Err(corrupt(format!(
+            "drop key envelope: version {ENVELOPE_VERSION_CNSA2} (CNSA 2.0 ML-KEM-1024) \
+             requires an ml-kem-1024 recipient identity; this identity is {}",
+            identity.algorithm().as_str()
+        )));
+    }
+    Err(corrupt(format!(
+        "drop key envelope: identity {} is not a recipient of this drop key envelope",
+        identity.public_key_hex()
+    )))
+}
+
+fn drop_key_from_plain(plain: &[u8], aead_id: u8) -> Result<[u8; MASTER_KEY_LEN]> {
+    if plain.len() != MASTER_KEY_LEN {
+        return Err(corrupt(format!(
+            "drop key must be {MASTER_KEY_LEN} bytes, got {}",
+            plain.len()
+        )));
+    }
+    let mut key = [0u8; MASTER_KEY_LEN];
+    key.copy_from_slice(plain);
+    let _ = VaultKey::from_master(key, aead_id)?;
+    Ok(key)
+}
+
+/// Rewrap every per-drop `.lkey` envelope to CNSA 2.0 ML-KEM-1024
+/// records in place (version 4), using `identity` to open the existing
+/// envelopes.
+fn rewrap_drop_envelopes_cnsa2(
+    vault_dir: &Path,
+    identity: &RecipientIdentity,
+    recipients: &[RecipientKey],
+) -> Result<(u64, u64)> {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    for path in list_drop_envelope_files(vault_dir)? {
+        let raw = fs::read(&path)?;
+        let (version, aead_id, drop_id, envelopes) = parse_drop_envelope(&raw)?;
+        let master = open_drop_envelopes_with_identity(version, aead_id, &envelopes, identity)?;
+        let mut rng = rand_core::OsRng;
+        let records = recipients
+            .iter()
+            .map(|recipient| {
+                let RecipientKey::MlKem1024(public) = recipient else {
+                    return Err(corrupt(
+                        "CNSA 2.0 drop envelope requires ml-kem-1024 recipients",
+                    ));
+                };
+                cnsa2::seal_to_recipient(public.as_slice(), None, &master, &mut rng)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let out = cnsa2::encode_drop_envelope_v4(aead_id, &drop_id, &records);
+        atomic_write_private(&path, &out)?;
+        count += 1;
+        bytes += out.len() as u64;
+    }
+    Ok((count, bytes))
+}
+
 /// Write `vault.key` in the format the recipient set requires, through
 /// the engine helpers. Returns the chosen format and bytes written.
+#[allow(clippy::too_many_lines)]
 fn write_engine_envelopes(
     dir: &Path,
     key: &VaultKey,
+    master: &[u8; MASTER_KEY_LEN],
     entries: &[RecipientEntry],
 ) -> Result<(EnvelopeFormat, u64)> {
     if entries.is_empty() {
         return Err(corrupt("vault.key: at least one recipient is required"));
     }
     let keys: Vec<RecipientKey> = entries.iter().map(|entry| entry.key.clone()).collect();
+    let has_cnsa = keys
+        .iter()
+        .any(|key| key.algorithm() == RecipientAlgorithm::MlKem1024);
+    if has_cnsa
+        && !keys
+            .iter()
+            .all(|key| key.algorithm() == RecipientAlgorithm::MlKem1024)
+    {
+        if let Some(profile) = stored_crypto_profile(dir)? {
+            if !profile.allows_envelope_version(ENVELOPE_VERSION_MIXED) {
+                return Err(corrupt(format!(
+                    "crypto profile `{}` refuses downgrade to {} envelope version {ENVELOPE_VERSION_MIXED} (mixed x25519 + ml-kem-768); \
+                     CNSA 2.0 ML-KEM-1024 recipients cannot be mixed with X25519 or MLKEM768-X25519 recipients",
+                    profile.as_str(),
+                    MIXED_WRAP_ALGORITHM
+                )));
+            }
+        }
+        return Err(corrupt(
+            "CNSA 2.0 ML-KEM-1024 recipients cannot be mixed with X25519 or MLKEM768-X25519 \
+             recipients in one vault.key; rotate the vault to CNSA 2.0 exclusively or keep a \
+             separate vault",
+        ));
+    }
     let mut format = choose_envelope_format(&keys);
     // Preserve external-key reference metadata by keeping the mixed
     // layout whenever a record carries one.
     if entries.iter().any(|entry| entry.key_reference.is_some()) {
         format = EnvelopeFormat::MixedV3;
+    }
+    // Fail closed on a downgrade relative to the vault's crypto
+    // profile (#292): a `cnsa2` vault refuses classical / hybrid
+    // envelopes, a `transition` vault refuses v1 X25519 envelopes.
+    if let Some(profile) = stored_crypto_profile(dir)? {
+        if !profile.allows_envelope_version(format.version()) {
+            return Err(corrupt(format!(
+                "crypto profile `{}` refuses downgrade to {} envelope version {} ({});                  rotate to a profile-compliant algorithm instead",
+                profile.as_str(),
+                format.wrap_algorithm(),
+                format.version(),
+                format.name()
+            )));
+        }
     }
     let len = match format {
         EnvelopeFormat::V1 => {
@@ -2213,6 +2773,28 @@ fn write_engine_envelopes(
                 .collect::<Result<Vec<_>>>()?;
             vault_crypto::write_vault_key_envelopes_hybrid(dir, key, &recipients)?
         }
+        EnvelopeFormat::CnsaV4 => {
+            let mut rng = rand_core::OsRng;
+            let records = entries
+                .iter()
+                .map(|entry| {
+                    let RecipientKey::MlKem1024(public) = &entry.key else {
+                        return Err(corrupt(
+                            "vault.key: CNSA 2.0 envelope requires ml-kem-1024 recipients",
+                        ));
+                    };
+                    cnsa2::seal_to_recipient(
+                        public.as_slice(),
+                        entry.key_reference.as_deref(),
+                        master,
+                        &mut rng,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let bytes = cnsa2::encode_vault_key_v4(key.aead_id(), &records);
+            atomic_write_private(&dir.join(vault_crypto::VAULT_KEY_FILE), &bytes)?;
+            bytes.len()
+        }
         EnvelopeFormat::MixedV3 => {
             let recipients = entries
                 .iter()
@@ -2220,6 +2802,11 @@ fn write_engine_envelopes(
                     let algorithm = match entry.key.algorithm() {
                         RecipientAlgorithm::X25519 => ExternalKeyAlgorithm::X25519,
                         RecipientAlgorithm::MlKem768X25519 => ExternalKeyAlgorithm::MlKem768X25519,
+                        RecipientAlgorithm::MlKem1024 => {
+                            return Err(corrupt(
+                                "vault.key: ML-KEM-1024 recipients use the CNSA 2.0 v4 format",
+                            ));
+                        }
                     };
                     ExternalKeyRecipient::new(
                         algorithm,
@@ -2265,6 +2852,7 @@ fn finish_unwrapped(
 /// cross-version rule) an X25519 record addressed to its X25519 half.
 /// A version-2 hybrid file rejected by an X25519 identity fails with a
 /// clean version error (old-reader behavior).
+#[allow(clippy::too_many_lines)]
 fn unwrap_engine_envelopes(
     version: u8,
     aead_id: u8,
@@ -2314,6 +2902,26 @@ fn unwrap_engine_envelopes(
                     }
                 }
             }
+            (RecipientKey::MlKem1024(recipient), EngineWrap::Cnsa2(record)) => {
+                let Some(keypair) = identity.cnsa2_keypair() else {
+                    continue;
+                };
+                if keypair.public_key_bytes().as_slice() != recipient.as_slice() {
+                    continue;
+                }
+                matched = true;
+                match cnsa2::open_record(keypair, record, recipient.as_slice()) {
+                    Ok(plain) => {
+                        return finish_unwrapped(&plain, aead_id, identity, generation);
+                    }
+                    Err(e) => {
+                        last_error = Some(format!(
+                            "unwrap failed for {}: {e}",
+                            identity.public_key_hex()
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2326,6 +2934,15 @@ fn unwrap_engine_envelopes(
         .iter()
         .any(|envelope| matches!(envelope.recipient, RecipientKey::X25519(_)));
     match (version, identity.algorithm()) {
+        (
+            ENVELOPE_VERSION_CNSA2,
+            RecipientAlgorithm::X25519 | RecipientAlgorithm::MlKem768X25519,
+        ) => Err(corrupt(format!(
+            "vault.key: envelope version {ENVELOPE_VERSION_CNSA2} (CNSA 2.0 ML-KEM-1024) \
+             requires an ml-kem-1024 recipient identity; this identity is {} (older readers \
+             reject version 4 envelopes cleanly)",
+            identity.algorithm().as_str()
+        ))),
         (ENVELOPE_VERSION_HYBRID, RecipientAlgorithm::X25519) => Err(corrupt(format!(
             "vault.key: envelope version {ENVELOPE_VERSION_HYBRID} (hybrid X25519 + ML-KEM-768) \
              requires a hybrid mlkem768-x25519 recipient identity; this identity is x25519"
@@ -2417,6 +3034,7 @@ impl VaultKeyStore {
                     custody: None,
                     custody_policy: None,
                     external_signer: None,
+                    crypto_profile: None,
                 }));
             }
             return Ok(None);
@@ -2457,6 +3075,9 @@ impl VaultKeyStore {
                             hex_encode(&wrapped.kem_ciphertext),
                             hex_encode(&wrapped.ciphertext),
                         ),
+                        EngineWrap::Cnsa2(record) => {
+                            (hex_encode(&record.nonce), hex_encode(&record.wrapped))
+                        }
                     };
                     RecipientEnvelope {
                         version: KEY_SCHEMA_VERSION,
@@ -2548,7 +3169,7 @@ impl VaultKeyStore {
     fn custody_entries_and_key(
         &self,
         handle: &CustodyHandle<'_>,
-    ) -> Result<(Vec<RecipientEntry>, VaultKey)> {
+    ) -> Result<(Vec<RecipientEntry>, VaultKey, [u8; MASTER_KEY_LEN])> {
         let (_, aead_id, envelopes) = self.engine_state()?;
         let unwrapped = self.unwrap_with_handle(handle)?;
         let key = VaultKey::from_master(unwrapped.master_key, aead_id)?;
@@ -2556,7 +3177,7 @@ impl VaultKeyStore {
             .into_iter()
             .map(EngineEnvelope::into_entry)
             .collect();
-        Ok((entries, key))
+        Ok((entries, key, unwrapped.master_key))
     }
 
     /// Unwrap the current master key with `identity`, returning the
@@ -2566,7 +3187,7 @@ impl VaultKeyStore {
         &self,
         state: &KeyState,
         identity: &RecipientIdentity,
-    ) -> Result<(Vec<RecipientEntry>, VaultKey)> {
+    ) -> Result<(Vec<RecipientEntry>, VaultKey, [u8; MASTER_KEY_LEN])> {
         if self.vault_key_path().exists() {
             let (version, aead_id, envelopes) = self.engine_state()?;
             let unwrapped =
@@ -2576,7 +3197,7 @@ impl VaultKeyStore {
                 .into_iter()
                 .map(EngineEnvelope::into_entry)
                 .collect();
-            Ok((entries, key))
+            Ok((entries, key, unwrapped.master_key))
         } else {
             let active = self.active_envelopes(state)?;
             if active.is_empty() {
@@ -2593,7 +3214,7 @@ impl VaultKeyStore {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
-            Ok((entries, key))
+            Ok((entries, key, unwrapped.master_key))
         }
     }
 
@@ -2632,9 +3253,10 @@ impl VaultKeyStore {
         Ok(self
             .recipient_keys()?
             .into_iter()
-            .map(|key| match key {
-                RecipientKey::X25519(public) => public,
-                RecipientKey::MlKem768X25519(public) => public.x25519_public(),
+            .filter_map(|key| match key {
+                RecipientKey::X25519(public) => Some(public),
+                RecipientKey::MlKem768X25519(public) => Some(public.x25519_public()),
+                RecipientKey::MlKem1024(_) => None,
             })
             .collect())
     }
@@ -2653,6 +3275,18 @@ impl VaultKeyStore {
         &self,
         identity: &RecipientIdentity,
     ) -> Result<vault_crypto::DropKeyring> {
+        if identity.is_cnsa2() {
+            let mut ring = vault_crypto::DropKeyring::new();
+            for path in list_drop_envelope_files(&self.vault_dir)? {
+                let raw = fs::read(&path)?;
+                let (version, aead_id, drop_id, envelopes) = parse_drop_envelope(&raw)?;
+                let master =
+                    open_drop_envelopes_with_identity(version, aead_id, &envelopes, identity)?;
+                let key = VaultKey::from_master(master, aead_id)?;
+                ring.insert(drop_id, key);
+            }
+            return Ok(ring);
+        }
         let ring = match identity.hybrid_keypair() {
             Some(hybrid) => {
                 vault_crypto::load_drop_keyring_with_hybrid_identity(&self.vault_dir, hybrid)
@@ -2662,6 +3296,22 @@ impl VaultKeyStore {
             }
         };
         ring.map_err(|error| corrupt(format!("per-drop key envelopes: {error}")))
+    }
+
+    /// Count per-drop `.lkey` envelopes by envelope version
+    /// (deterministic map; #292 inventory).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a `.lkey` file is unreadable or malformed.
+    pub fn drop_envelope_versions(&self) -> Result<std::collections::BTreeMap<u8, u64>> {
+        let mut counts = std::collections::BTreeMap::new();
+        for path in list_drop_envelope_files(&self.vault_dir)? {
+            let raw = fs::read(&path)?;
+            let (version, _, _, _) = parse_drop_envelope(&raw)?;
+            *counts.entry(version).or_insert(0) += 1;
+        }
+        Ok(counts)
     }
 
     /// Whether `<vault>/drop-keys/` holds at least one `.lkey` envelope.
@@ -2693,6 +3343,7 @@ impl VaultKeyStore {
     /// `identity` to unwrap the existing drop secrets. Returns the
     /// number of envelopes rewritten and the bytes written. No-op when
     /// the vault has no per-drop envelopes.
+    #[allow(clippy::too_many_lines)]
     fn rewrap_drop_envelopes(
         &self,
         identity: &RecipientIdentity,
@@ -2705,6 +3356,20 @@ impl VaultKeyStore {
             return Err(corrupt(
                 "cannot rewrap per-drop key envelopes with no recipients",
             ));
+        }
+        let any_cnsa = recipients
+            .iter()
+            .any(|recipient| recipient.algorithm() == RecipientAlgorithm::MlKem1024);
+        if any_cnsa {
+            if recipients
+                .iter()
+                .any(|recipient| recipient.algorithm() != RecipientAlgorithm::MlKem1024)
+            {
+                return Err(corrupt(
+                    "CNSA 2.0 ML-KEM-1024 drop envelopes cannot be mixed with X25519 or                      MLKEM768-X25519 recipients",
+                ));
+            }
+            return rewrap_drop_envelopes_cnsa2(&self.vault_dir, identity, recipients);
         }
         let ring = self.load_drop_keyring(identity)?;
         let classical: Vec<[u8; 32]> = recipients
@@ -2721,6 +3386,11 @@ impl VaultKeyStore {
                     let algorithm = match recipient {
                         RecipientKey::X25519(_) => ExternalKeyAlgorithm::X25519,
                         RecipientKey::MlKem768X25519(_) => ExternalKeyAlgorithm::MlKem768X25519,
+                        RecipientKey::MlKem1024(_) => {
+                            return Err(corrupt(
+                                "ML-KEM-1024 recipients use CNSA 2.0 v4 drop envelopes",
+                            ));
+                        }
                     };
                     ExternalKeyRecipient::new(algorithm, recipient.public_key_bytes(), None)
                         .map_err(|error| corrupt(format!("per-drop key recipient: {error}")))
@@ -3210,7 +3880,8 @@ impl VaultKeyStore {
             key: RecipientKey::X25519(binding.x25519_recipient),
             key_reference: Some(binding.key_reference.clone()),
         }];
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &unwrapped.master_key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if legacy {
@@ -3229,6 +3900,7 @@ impl VaultKeyStore {
             custody: Some(CustodyState::from_binding(&binding, now_ms)),
             custody_policy: None,
             external_signer: None,
+            crypto_profile: state.crypto_profile.clone(),
         };
         let state_len = self.write_state(&new_state)?;
         let recipient_hex = hex_encode(&binding.x25519_recipient);
@@ -3304,7 +3976,8 @@ impl VaultKeyStore {
             key: identity.public_key(),
             key_reference: None,
         }];
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &unwrapped.master_key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         let generation = state.generation + 1;
@@ -3320,6 +3993,7 @@ impl VaultKeyStore {
             custody: None,
             custody_policy: None,
             external_signer: None,
+            crypto_profile: state.crypto_profile.clone(),
         };
         let state_len = self.write_state(&new_state)?;
         let hardware_key_deleted = backend.delete_key(&handle.binding().hardware_key()).is_ok();
@@ -3494,7 +4168,7 @@ impl VaultKeyStore {
         let handle = CustodyHandle::from_state(backend, &custody)?;
         let old_key = handle.binding().hardware_key();
         let old_recipient = custody.recipient_bytes()?;
-        let (existing, key) = self.custody_entries_and_key(&handle)?;
+        let (existing, key, master) = self.custody_entries_and_key(&handle)?;
         let rotated = backend.rotate_key(&old_key)?;
         let rotated_reference = rotated.reference.clone();
         let binding = keycustody::create_binding_from_key(backend, rotated)?;
@@ -3507,7 +4181,8 @@ impl VaultKeyStore {
             key_reference: Some(binding.key_reference.clone()),
         });
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if rotated_reference != old_key.reference {
@@ -3526,6 +4201,7 @@ impl VaultKeyStore {
             custody: Some(CustodyState::from_binding(&binding, now_ms)),
             custody_policy: state.custody_policy,
             external_signer: state.external_signer.clone(),
+            crypto_profile: state.crypto_profile.clone(),
         };
         let state_len = self.write_state(&new_state)?;
         let recipient_hex = hex_encode(&binding.x25519_recipient);
@@ -3543,6 +4219,46 @@ impl VaultKeyStore {
             bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
             hardware_key_created: true,
+        })
+    }
+
+    /// Active crypto-agility profile from key state (default
+    /// `classical` when unset or unencrypted) (#292).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if key state is malformed or names an unknown
+    /// profile.
+    pub fn crypto_profile(&self) -> Result<crate::crypto_agility::CryptoProfile> {
+        match self.state()?.and_then(|state| state.crypto_profile) {
+            Some(name) => crate::crypto_agility::CryptoProfile::parse(&name),
+            None => Ok(crate::crypto_agility::CryptoProfile::Classical),
+        }
+    }
+
+    /// Record the crypto-agility profile policy in key state (#292).
+    /// Envelope writes that would weaken the profile are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no key state or the state
+    /// cannot be written.
+    pub fn set_crypto_profile(
+        &self,
+        profile: crate::crypto_agility::CryptoProfile,
+        now_ms: u64,
+    ) -> Result<KeyProfileReport> {
+        let mut state = self
+            .state()?
+            .ok_or_else(|| corrupt("vault has no encryption keys; initialize the vault first"))?;
+        state.crypto_profile = Some(profile.as_str().to_string());
+        state.updated_ms = now_ms;
+        let bytes_written = self.write_state(&state)?;
+        Ok(KeyProfileReport {
+            profile: profile.as_str().to_string(),
+            generation: state.generation,
+            updated_ms: now_ms,
+            bytes_written,
         })
     }
 
@@ -3688,8 +4404,10 @@ impl VaultKeyStore {
         sort_entries(&mut entries);
 
         create_private_dir(&self.keys_dir())?;
-        let key = generate_vault_key()?;
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let master = random_32()?;
+        let key = VaultKey::from_master(master, AEAD_XCHACHA20_POLY1305)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         let state = KeyState {
@@ -3704,6 +4422,7 @@ impl VaultKeyStore {
             custody: None,
             custody_policy: None,
             external_signer: None,
+            crypto_profile: None,
         };
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
@@ -3764,7 +4483,7 @@ impl VaultKeyStore {
                 "adding a recipient to an encrypted vault requires --identity (or $LIMNIUM_IDENTITY)",
             )
         })?;
-        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        let (mut entries, key, master) = self.master_key_with_identity(&state, identity)?;
         if entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {} is already wrapped in this vault",
@@ -3776,7 +4495,8 @@ impl VaultKeyStore {
             key_reference: None,
         });
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if legacy {
@@ -3834,7 +4554,7 @@ impl VaultKeyStore {
         now_ms: u64,
     ) -> Result<KeyAddReport> {
         let handle = CustodyHandle::from_state(backend, custody)?;
-        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        let (mut entries, key, master) = self.custody_entries_and_key(&handle)?;
         if entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {} is already wrapped in this vault",
@@ -3846,7 +4566,8 @@ impl VaultKeyStore {
             key_reference: None,
         });
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         let mut updated = state.clone();
@@ -3902,15 +4623,21 @@ impl VaultKeyStore {
             return match identity.algorithm() {
                 RecipientAlgorithm::X25519 => {
                     vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())
+                        .map_err(VaultError::from)
                 }
                 RecipientAlgorithm::MlKem768X25519 => {
                     let hybrid = identity.hybrid_keypair().ok_or_else(|| {
                         corrupt("internal: hybrid identity has no hybrid key pair")
                     })?;
                     vault_crypto::load_vault_key_with_hybrid_identity(&self.vault_dir, hybrid)
+                        .map_err(VaultError::from)
                 }
-            }
-            .map_err(VaultError::from);
+                RecipientAlgorithm::MlKem1024 => {
+                    let (_, aead_id, _) = self.engine_state()?;
+                    let unwrapped = self.unwrap(identity)?;
+                    VaultKey::from_master(unwrapped.master_key, aead_id).map_err(VaultError::from)
+                }
+            };
         }
         if self.state_path().exists() {
             let unwrapped = self.unwrap(identity)?;
@@ -3989,12 +4716,13 @@ impl VaultKeyStore {
         }
         let identity =
             identity.ok_or_else(|| corrupt("rewrap requires --identity (or $LIMNIUM_IDENTITY)"))?;
-        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        let (mut entries, key, master) = self.master_key_with_identity(&state, identity)?;
         if entries.is_empty() {
             return Err(corrupt("vault key state has no recipient envelopes"));
         }
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         if legacy {
             self.remove_legacy_envelopes()?;
         }
@@ -4046,12 +4774,13 @@ impl VaultKeyStore {
         now_ms: u64,
     ) -> Result<KeyRotationReport> {
         let handle = CustodyHandle::from_state(backend, custody)?;
-        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        let (mut entries, key, master) = self.custody_entries_and_key(&handle)?;
         if entries.is_empty() {
             return Err(corrupt("vault key state has no recipient envelopes"));
         }
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         self.finish_rotation(state, &entries, now_ms, None, envelope_len, format, 0)
@@ -4088,7 +4817,7 @@ impl VaultKeyStore {
             ));
         }
         let legacy = !self.vault_key_path().exists();
-        let (existing, key) = self.master_key_with_identity(&state, identity)?;
+        let (existing, key, master) = self.master_key_with_identity(&state, identity)?;
         let mut hybrid: Vec<RecipientKey> = if recipients.is_empty() {
             let existing_keys: Vec<RecipientKey> =
                 existing.iter().map(|entry| entry.key.clone()).collect();
@@ -4130,7 +4859,107 @@ impl VaultKeyStore {
             })
             .collect();
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
+        if legacy {
+            self.remove_legacy_envelopes()?;
+        }
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        let drop_recipients: Vec<RecipientKey> =
+            entries.iter().map(|entry| entry.key.clone()).collect();
+        let (drop_count, drop_bytes) = self.rewrap_drop_envelopes(identity, &drop_recipients)?;
+        self.finish_rotation(
+            &state,
+            &entries,
+            now_ms,
+            None,
+            envelope_len + drop_bytes,
+            format,
+            drop_count,
+        )
+    }
+
+    /// Rotate the vault to the CNSA 2.0 profile (#292): rewrap the
+    /// master key to the supplied ML-KEM-1024 recipients as version-4
+    /// `vault.key` envelopes (ML-KEM-1024 + HKDF-SHA-384 +
+    /// AES-256-GCM) and rewrap every per-drop `.lkey` envelope to the
+    /// same recipients. The master key and slab bytes are unchanged, so
+    /// old snapshots restore byte-exactly through the new identity.
+    ///
+    /// Old readers and X25519 / hybrid identities fail closed with a
+    /// clean envelope-version-4 error (no silent downgrade).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys, is bound to
+    /// hardware custody, uses per-drop key mode, no ML-KEM-1024
+    /// recipient is supplied, or a recipient is not ML-KEM-1024.
+    #[allow(clippy::too_many_lines)]
+    pub fn rotate_cnsa2(
+        &self,
+        identity: &RecipientIdentity,
+        recipients: &[RecipientKey],
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
+            )
+        })?;
+        if state.custody.is_some() {
+            return Err(corrupt(
+                "vault is bound to hardware custody; run `limnium keys unbind --identity <file>` before `key rotate --cnsa2`",
+            ));
+        }
+        if state.per_drop_keys {
+            return Err(corrupt(
+                "per-drop key mode is not supported with CNSA 2.0 envelopes; run `limnium key per-drop --disable` before `key rotate --cnsa2`",
+            ));
+        }
+        let legacy = !self.vault_key_path().exists();
+        let (existing, key, master) = self.master_key_with_identity(&state, identity)?;
+        let mut chosen: Vec<RecipientKey> = if recipients.is_empty() {
+            let existing_keys: Vec<RecipientKey> =
+                existing.iter().map(|entry| entry.key.clone()).collect();
+            if existing_keys.is_empty()
+                || existing_keys
+                    .iter()
+                    .any(|key| key.algorithm() != RecipientAlgorithm::MlKem1024)
+            {
+                return Err(corrupt(
+                    "vault has no CNSA 2.0 recipients; pass --recipient <ml-kem-1024:hex> \
+                     for every recipient to rotate to ML-KEM-1024 envelopes",
+                ));
+            }
+            existing_keys
+        } else {
+            recipients.to_vec()
+        };
+        if chosen.is_empty() {
+            return Err(corrupt(
+                "at least one ml-kem-1024 recipient key is required",
+            ));
+        }
+        for key in &chosen {
+            if key.algorithm() != RecipientAlgorithm::MlKem1024 {
+                return Err(corrupt(format!(
+                    "recipient id {} is a {} key; CNSA 2.0 rotation requires ml-kem-1024 recipient keys (generate one with `limnium key generate --cnsa2`)",
+                    key.recipient_id(),
+                    key.algorithm().as_str()
+                )));
+            }
+        }
+        let mut entries: Vec<RecipientEntry> = chosen
+            .drain(..)
+            .map(|key| RecipientEntry {
+                key,
+                key_reference: None,
+            })
+            .collect();
+        sort_entries(&mut entries);
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         if legacy {
             self.remove_legacy_envelopes()?;
         }
@@ -4200,7 +5029,7 @@ impl VaultKeyStore {
             corrupt("removing a recipient requires --identity (or $LIMNIUM_IDENTITY)")
         })?;
         let target = recipient.to_hex();
-        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        let (mut entries, key, master) = self.master_key_with_identity(&state, identity)?;
         if !entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {target} is not wrapped in this vault"
@@ -4213,7 +5042,8 @@ impl VaultKeyStore {
             ));
         }
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         if legacy {
             self.remove_legacy_envelopes()?;
         }
@@ -4274,7 +5104,7 @@ impl VaultKeyStore {
             }
         }
         let handle = CustodyHandle::from_state(backend, custody)?;
-        let (mut entries, key) = self.custody_entries_and_key(&handle)?;
+        let (mut entries, key, master) = self.custody_entries_and_key(&handle)?;
         if !entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {target} is not wrapped in this vault"
@@ -4287,7 +5117,8 @@ impl VaultKeyStore {
             ));
         }
         sort_entries(&mut entries);
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &master, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         self.finish_rotation(
@@ -4458,7 +5289,8 @@ impl VaultKeyStore {
         });
         sort_entries(&mut entries);
         let key = VaultKey::from_master(recovered.master_key, aead_id)?;
-        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        let (format, envelope_len) =
+            write_engine_envelopes(&self.vault_dir, &key, &recovered.master_key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if legacy {
@@ -4507,6 +5339,7 @@ impl VaultKeyStore {
             custody: state.custody.clone(),
             custody_policy: None,
             external_signer: None,
+            crypto_profile: state.crypto_profile.clone(),
         };
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
@@ -4589,6 +5422,16 @@ impl VaultKeyStore {
 /// Whether `<vault>` has opt-in sealed metadata (`keys/state.json`).
 pub fn vault_metadata_sealed(vault_dir: &Path) -> Result<bool> {
     VaultKeyStore::new(vault_dir).metadata_sealed()
+}
+
+/// Count per-drop `.lkey` envelopes under `vault_dir` by envelope
+/// version (#292 inventory helper).
+///
+/// # Errors
+///
+/// Returns an error when a `.lkey` file is unreadable or malformed.
+pub fn drop_envelope_inventory(vault_dir: &Path) -> Result<std::collections::BTreeMap<u8, u64>> {
+    VaultKeyStore::new(vault_dir).drop_envelope_versions()
 }
 
 #[cfg(test)]

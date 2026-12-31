@@ -250,7 +250,7 @@ Threat-model limits of erasure (mirrored from the engine):
   `limnium key add`. It is never written to disk in plaintext.
 - **Envelope file** `<vault>/vault.key`: engine LVKE container —
   magic/version/AEAD id/recipient count header, per-recipient records,
-  followed by a BLAKE3 checksum over the body. Three envelope versions:
+  followed by a BLAKE3 checksum over the body. Four envelope versions:
   - **v1 (default, X25519)**: one record per recipient
     (`recipient` X25519 public key 32 B, ephemeral public key 32 B,
     length, wrapped key ciphertext 48 B); wrapped with the engine's
@@ -266,9 +266,42 @@ Threat-model limits of erasure (mirrored from the engine):
     hybrid recipients in one file so classical and hybrid readers
     coexist during migration, and carries external-key hardware-custody
     records (#204) with a backend key reference.
+  - **v4 (CNSA 2.0, #292)**: ML-KEM-1024 (FIPS 203, category 5)
+    recipient records with an optional non-secret key reference, wrapped
+    with `HKDF-SHA-384` and `AES-256-GCM` (associated data binds algorithm
+    id, reference, encapsulation key, and ciphertext). Written only by
+    `key rotate --cnsa2` / `crypto migrate --to cnsa2`; old readers and
+    X25519/hybrid identities reject version 4 with a clean version error.
   The version is chosen from the recipient set (all X25519 → v1, all
-  hybrid → v2, mixed → v3); default paths never write v2/v3 unless the
-  operator opts in with a hybrid recipient or `key rotate --pq`.
+  hybrid → v2, mixed → v3, all ML-KEM-1024 → v4); default paths never
+  write v2/v3/v4 unless the operator opts in with a hybrid/CNSA 2.0
+  recipient or `key rotate --pq|--cnsa2`. Mixing ML-KEM-1024 with
+  classical/hybrid recipients is refused.
+
+### Crypto-agility and downgrade rejection (#292)
+
+- The algorithm registry + profiles (`classical` / `transition` / `cnsa2`)
+  are declarative; `keys/state.json` records the active profile. Once
+  set, envelope writes below the profile minimum (v1 X25519 under
+  `transition`; anything but v4 ML-KEM-1024 under `cnsa2`) and manifest
+  signing below the profile minimum (Ed25519 under `transition`,
+  non-ML-DSA-87 under `cnsa2`) fail closed. `crypto migrate-plan`
+  enumerates gaps and remediation commands; `crypto migrate --to cnsa2`
+  rotates in place while preserving the master key (byte-exact restore).
+- TLS key exchange is opt-in hybrid (`X25519MLKEM768` implemented in
+  pure Rust over `fips203` + `x25519-dalek`): `serve --tls-kx
+  hybrid-preferred|hybrid-required`, `serve.json` `tls_kx`,
+  `$LIMNIUM_TLS_KX`, and `ClientTlsOptions.kx_policy` for every HTTP
+  network path. `hybrid-required` refuses peers that cannot negotiate
+  `X25519MLKEM768` (fail closed, no classical downgrade).
+- Dual-signature transition sidecars (`--transition-signing-key`) carry
+  two `.limsig` blobs over the same manifest so old Ed25519 and new
+  ML-DSA-87 signers/verifiers coexist; at least one blob must be valid
+  and signed by a pinned trusted key.
+- `crypto inventory` is secret-free: it lists envelope versions,
+  recipient algorithms and non-secret references, custody provider,
+  signer schemes/fingerprints, signature counts, drop-envelope versions,
+  recovery artifacts, and TLS settings without any key material.
 - **State** `keys/state.json`: public metadata only (AEAD/key-wrap
   names — `x25519-…`, `mlkem768-x25519-…`, or `mixed-x25519-mlkem768-…`,
   generation, timestamps), plus — when hardware custody is bound
@@ -301,7 +334,10 @@ Threat-model limits of erasure (mirrored from the engine):
   hybrid `MLKEM768-X25519` identity (`algorithm: "mlkem768-x25519"`,
   32-byte seed, 1216-byte public key) likewise; `key generate-signing
   --out` writes an Ed25519 PKCS#8 PEM and `--ml-dsa` an
-  `ML-DSA-65 PRIVATE KEY` PEM. `key unwrap --out` writes the master key
+  `ML-DSA-65 PRIVATE KEY` PEM, `--ml-dsa-87` an `ML-DSA-87 PRIVATE KEY`
+  PEM; `key generate --cnsa2 --out` writes an ML-KEM-1024 identity
+  (`algorithm: "ml-kem-1024"`, 64-byte seed, 1568-byte public key).
+  `key unwrap --out` writes the master key
   hex to an owner-only file; without `--out` it prints to the terminal
   (operator hygiene: avoid shell history/pipes to untrusted
   destinations).
@@ -342,7 +378,9 @@ Threat-model limits of erasure (mirrored from the engine):
 - Envelope version mismatch/downgrade → an X25519-only identity/reader
   rejects a version-2/3 hybrid `vault.key` with a clean version error;
   unknown envelope versions (`unsupported envelope version N`) and
-  relabeled files (v2 bytes marked v1 or vice versa) fail closed.
+  relabeled files (v2 bytes marked v1 or vice versa) fail closed. A
+  version-4 CNSA 2.0 envelope is rejected by non-ML-KEM-1024 identities
+  and old readers; profile `transition`/`cnsa2` rejects weaker writes.
 - Unknown/malformed `keys/state.json` version or JSON → rejected, not
   treated as an unencrypted vault.
 - Identity file with mismatched public key, wrong secret length, or an
