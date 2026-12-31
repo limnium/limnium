@@ -1822,3 +1822,12 @@ Dropbox, Google Drive, OneDrive, SFTP/SSH, and SMB2/3. SaaS backup
 *sources* (#219) — Google Workspace, Microsoft 365, and Nextcloud — are
 implemented separately in [`docs/saas-sources.md`](saas-sources.md).
 
+## Cloud workloads, VMs, and Kubernetes (#301)
+
+Cloud workloads and application-consistent VM/Kubernetes backups have
+their own provider adapters and CLI in `docs/cloud-workloads.md`
+(`limnium workload`): AWS/Azure/GCP snapshots, VMware/Proxmox/Hyper-V/
+libvirt images, Kubernetes CSI VolumeSnapshot + namespace manifests,
+cost previews before snapshot calls, quiesce hooks, and verified
+raw/QCOW2/VMDK/VHDX restore/export. Workload snapshots use the same
+vault storage, dedup, and retention machinery as file snapshots.

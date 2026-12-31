@@ -1007,6 +1007,151 @@ enum SourceAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum WorkloadAction {
+    /// Add or replace a workload endpoint in `<vault>/workloads.json` (#301):
+    /// AWS, Azure, GCP, `VMware`, Proxmox VE, Hyper-V, KVM/libvirt, or Kubernetes.
+    Add {
+        /// Workload id (`[A-Za-z0-9._-]`; state lives in `<vault>/workloads/<id>/`).
+        #[arg(long)]
+        id: String,
+        /// `aws`, `azure`, `gcp`, `vmware`, `proxmox`, `hyper-v`, `libvirt`, or `kubernetes`.
+        #[arg(long)]
+        kind: String,
+        /// Keychain-only bearer credential reference (`keychain:SERVICE/ACCOUNT`).
+        #[arg(long = "credential-ref")]
+        credential_ref: Option<String>,
+        /// Provider adapter / cluster API base URL.
+        #[arg(long = "api-base")]
+        api_base: Option<String>,
+        /// Region, resource group, project, or Proxmox node.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Kubernetes namespace to protect.
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Local image directory (Hyper-V / KVM-libvirt).
+        #[arg(long = "root-path")]
+        root_path: Option<String>,
+        /// Restrict discovery to these item ids/names (repeatable).
+        #[arg(long = "include")]
+        include: Vec<String>,
+        /// Pre-quiesce hook command (repeatable; runs before the snapshot).
+        #[arg(long = "pre-hook")]
+        pre_hook: Vec<String>,
+        /// Post-backup hook command (repeatable; always runs after the attempt).
+        #[arg(long = "post-hook")]
+        post_hook: Vec<String>,
+        /// Post-failure hook command (repeatable; runs after a failed snapshot).
+        #[arg(long = "post-failure-hook")]
+        post_failure_hook: Vec<String>,
+        /// Export hook command (repeatable; e.g. Cloud SQL/`BigQuery`/Snowflake exports).
+        #[arg(long = "export-hook")]
+        export_hook: Vec<String>,
+        /// Per-hook timeout in seconds (default 120).
+        #[arg(long = "hook-timeout-secs")]
+        hook_timeout_secs: Option<u64>,
+        /// `abort` or `continue` when a pre-quiesce hook fails (default abort).
+        #[arg(long = "on-pre-failure")]
+        on_pre_failure: Option<String>,
+        /// Attempts per request for retryable failures (default 3).
+        #[arg(long = "max-attempts")]
+        max_attempts: Option<u32>,
+        /// Base retry delay in milliseconds (default 200).
+        #[arg(long = "retry-delay-ms")]
+        retry_delay_ms: Option<u64>,
+        /// Per-request timeout in seconds (default 30).
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// Cap for a server `Retry-After` delay in milliseconds (default 60000).
+        #[arg(long = "max-retry-after-ms")]
+        max_retry_after_ms: Option<u64>,
+    },
+    /// List configured workload endpoints and backup state.
+    List,
+    /// Remove a workload endpoint from `<vault>/workloads.json`.
+    Remove {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Discover the provider inventory and sizes for a workload endpoint.
+    Inventory {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Show the monthly storage-cost preview without calling snapshot APIs.
+    Preview {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Back up a workload into the vault (preview-only unless `--confirm`).
+    Backup {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+        /// Confirm provider snapshot/export calls (otherwise preview only).
+        #[arg(long)]
+        confirm: bool,
+        /// Explicitly request preview only.
+        #[arg(long = "preview-only")]
+        preview_only: bool,
+        /// Snapshot tag override (default `workload:<id>`).
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Restore/export the latest workload backup as raw/QCOW2/VMDK/VHDX
+    /// images (and optionally apply Kubernetes manifests to the namespace).
+    Restore {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+        /// Destination directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Image format: `raw`, `qcow2`, `vmdk`, or `vhdx`.
+        #[arg(long, default_value = "raw")]
+        format: String,
+        /// Replace existing destination files.
+        #[arg(long)]
+        overwrite: bool,
+        /// Apply restored Kubernetes manifests + PVC data to the namespace.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Export the latest workload backup into a directory without applying
+    /// to a cluster (same formats as `restore`).
+    Export {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+        /// Destination directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Image format: `raw`, `qcow2`, `vmdk`, or `vhdx`.
+        #[arg(long, default_value = "raw")]
+        format: String,
+        /// Replace existing destination files.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Verify recorded workload snapshots and item paths exist in the vault.
+    Verify {
+        /// Workload id from workloads.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Show configured workload endpoints and state.
+    Status {
+        /// Workload id (default: all configured endpoints).
+        #[arg(long)]
+        id: Option<String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum FidelityArg {
     Report,
@@ -3178,6 +3323,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SourceAction,
     },
+    /// Back up cloud workloads, VMs, and Kubernetes namespaces into the vault (#301): AWS/Azure/GCP snapshots, `VMware`/Proxmox/Hyper-V/libvirt, CSI PVC and manifest backup, quiesce hooks, cost previews, and verified raw/QCOW2/VMDK/VHDX restore/export
+    Workload {
+        #[command(subcommand)]
+        action: WorkloadAction,
+    },
     /// Project a vault's monthly cost from stored bytes × price config (#20, #59).
     #[command(alias = "cost")]
     Costs,
@@ -4069,6 +4219,11 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("status").and_then(serde_json::Value::as_str) == Some("conflict"))
         || (cmd_kind == "sync"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "workload-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "workload-backup" && value.get("aborted").is_some())
+        || ((cmd_kind == "workload-restore" || cmd_kind == "workload-export")
+            && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "por-verify"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "verify-erasure"
@@ -4327,6 +4482,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Retention { .. }
                 | Cmd::Providers(_)
                 | Cmd::Source { .. }
+                | Cmd::Workload { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -6045,6 +6201,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Providers(args) => providers_cmd(&args),
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
         Cmd::Source { action } => source_cmd(vault_dir, action),
+        Cmd::Workload { action } => workload_cmd(vault_dir, action),
         Cmd::Costs => costs_cmd(vault_dir, identity),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action, identity),
         Cmd::Copy {
@@ -13962,6 +14119,8 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "target" => print_target(value),
         "setup" => print_setup(value),
         "source" => print_source(value),
+        "workload" | "workload-backup" | "workload-restore" | "workload-export"
+        | "workload-inventory" | "workload-preview" | "workload-verify" => print_workload(value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
@@ -14181,6 +14340,327 @@ fn print_target(value: &serde_json::Value) {
             value["schedule_updated"],
         );
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn workload_cmd(vault_dir: &Path, action: WorkloadAction) -> CmdResult {
+    use limnium_core::workloads::{
+        add_workload_endpoint, backup_workload, export_workload, inventory_workload,
+        load_workload_config, preview_workload_cost, remove_workload_endpoint, restore_workload,
+        verify_workload, workload_status, PreFailurePolicy, QuiescePolicy, WorkloadBackupOptions,
+        WorkloadEndpoint, WorkloadKind, WorkloadRestoreOptions,
+    };
+    match action {
+        WorkloadAction::Add {
+            id,
+            kind,
+            credential_ref,
+            api_base,
+            scope,
+            namespace,
+            root_path,
+            include,
+            pre_hook,
+            post_hook,
+            post_failure_hook,
+            export_hook,
+            hook_timeout_secs,
+            on_pre_failure,
+            max_attempts,
+            retry_delay_ms,
+            timeout_secs,
+            max_retry_after_ms,
+        } => {
+            let kind = WorkloadKind::parse(&kind).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown workload kind `{kind}` (use aws, azure, gcp, vmware, proxmox,                      hyper-v, libvirt, or kubernetes)"
+                ))
+            })?;
+            let on_pre_failure = match on_pre_failure {
+                Some(value) => PreFailurePolicy::parse(&value).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "invalid --on-pre-failure `{value}` (use abort or continue)"
+                    ))
+                })?,
+                None => PreFailurePolicy::Abort,
+            };
+            let mut endpoint = WorkloadEndpoint::new(id, kind);
+            if let Some(value) = credential_ref {
+                endpoint.credential_ref = value;
+            }
+            endpoint.api_base = api_base;
+            endpoint.scope = scope;
+            endpoint.namespace = namespace;
+            endpoint.root_path = root_path;
+            endpoint.include = include;
+            endpoint.export_hooks = export_hook;
+            endpoint.hooks = QuiescePolicy {
+                pre: pre_hook,
+                post: post_hook,
+                post_on_failure: post_failure_hook,
+                timeout_secs: hook_timeout_secs,
+                on_pre_failure,
+            };
+            if let Some(value) = max_attempts {
+                endpoint.max_attempts = value;
+            }
+            if let Some(value) = retry_delay_ms {
+                endpoint.retry_delay_ms = value;
+            }
+            if let Some(value) = timeout_secs {
+                endpoint.timeout_secs = value;
+            }
+            if let Some(value) = max_retry_after_ms {
+                endpoint.max_retry_after_ms = value;
+            }
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let config = add_workload_endpoint(vault.dir(), endpoint)?;
+                to_json(config)
+            })
+        }
+        WorkloadAction::List => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(load_workload_config(vault.dir())?)
+        }),
+        WorkloadAction::Remove { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(remove_workload_endpoint(vault.dir(), &id)?)
+        }),
+        WorkloadAction::Inventory { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(inventory_workload(vault.dir(), &id)?)
+        }),
+        WorkloadAction::Preview { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(preview_workload_cost(vault.dir(), &id)?)
+        }),
+        WorkloadAction::Backup {
+            id,
+            confirm,
+            preview_only,
+            tag,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            let options = WorkloadBackupOptions {
+                confirm,
+                preview_only,
+                tag,
+            };
+            to_json(backup_workload(vault, &id, &options)?)
+        }),
+        WorkloadAction::Restore {
+            id,
+            to,
+            format,
+            overwrite,
+            apply,
+        } => {
+            let format =
+                limnium_core::workloads::WorkloadImageFormat::parse(&format).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "unknown image format `{format}` (use raw, qcow2, vmdk, or vhdx)"
+                    ))
+                })?;
+            let options = WorkloadRestoreOptions {
+                to,
+                format,
+                overwrite,
+                apply,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                to_json(restore_workload(vault, &id, &options)?)
+            })
+        }
+        WorkloadAction::Export {
+            id,
+            to,
+            format,
+            overwrite,
+        } => {
+            let format =
+                limnium_core::workloads::WorkloadImageFormat::parse(&format).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "unknown image format `{format}` (use raw, qcow2, vmdk, or vhdx)"
+                    ))
+                })?;
+            let options = WorkloadRestoreOptions {
+                to,
+                format,
+                overwrite,
+                apply: false,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                to_json(export_workload(vault, &id, &options)?)
+            })
+        }
+        WorkloadAction::Verify { id } => {
+            let report = verify_workload(vault_dir, &id)?;
+            to_json(report)
+        }
+        WorkloadAction::Status { id } => {
+            let statuses = workload_status(vault_dir, id.as_deref())?;
+            to_json(statuses)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_workload(value: &serde_json::Value) {
+    if let Some(endpoints) = value.get("endpoints").and_then(serde_json::Value::as_array) {
+        if endpoints.is_empty() {
+            println!("no workload endpoints configured");
+        }
+        for endpoint in endpoints {
+            let credential = endpoint["credential_ref"]
+                .as_str()
+                .filter(|reference| !reference.is_empty())
+                .unwrap_or("none");
+            println!(
+                "workload {} · {} · {} · credential {}",
+                endpoint["id"].as_str().unwrap_or("?"),
+                endpoint["kind"].as_str().unwrap_or("?"),
+                endpoint["api_base"]
+                    .as_str()
+                    .or_else(|| endpoint["root_path"].as_str())
+                    .unwrap_or("?"),
+                credential,
+            );
+        }
+        return;
+    }
+    if value.get("hot_monthly_usd").is_some() && value.get("total_bytes").is_some() {
+        println!(
+            "workload preview {} ({}) · {} item(s) · {} bytes · hot ${:.4}/mo · warm ${:.4}/mo · cold ${:.4}/mo",
+            value["endpoint"].as_str().unwrap_or("?"),
+            value["kind"].as_str().unwrap_or("?"),
+            value["items"].as_u64().unwrap_or(0),
+            value["total_bytes"].as_u64().unwrap_or(0),
+            value["hot_monthly_usd"].as_f64().unwrap_or(0.0),
+            value["warm_monthly_usd"].as_f64().unwrap_or(0.0),
+            value["cold_monthly_usd"].as_f64().unwrap_or(0.0),
+        );
+        return;
+    }
+    if let Some(items) = value.get("items").and_then(serde_json::Value::as_array) {
+        println!(
+            "workload inventory {} ({}) · {} item(s) · {} bytes",
+            value["endpoint"].as_str().unwrap_or("?"),
+            value["kind"].as_str().unwrap_or("?"),
+            items.len(),
+            value["total_bytes"].as_u64().unwrap_or(0),
+        );
+        for item in items {
+            println!(
+                "  {} {} · {} · {} bytes",
+                item["kind"].as_str().unwrap_or("?"),
+                item["id"].as_str().unwrap_or("?"),
+                item["name"].as_str().unwrap_or("?"),
+                item["size_bytes"].as_u64().unwrap_or(0),
+            );
+        }
+        return;
+    }
+    if value.get("executed").is_some() && value.get("preview").is_some() {
+        let preview = &value["preview"];
+        let executed = value["executed"].as_bool() == Some(true);
+        println!(
+            "workload backup {} ({}) · {} · {} item(s) · preview {} bytes · hot ${:.4}/mo{}",
+            value["endpoint"].as_str().unwrap_or("?"),
+            value["kind"].as_str().unwrap_or("?"),
+            if executed {
+                "executed"
+            } else {
+                "preview only (pass --confirm)"
+            },
+            preview["items"].as_u64().unwrap_or(0),
+            preview["total_bytes"].as_u64().unwrap_or(0),
+            preview["hot_monthly_usd"].as_f64().unwrap_or(0.0),
+            if value["aborted"].is_string() {
+                " · ABORTED"
+            } else if value["crash_consistent"].as_bool() == Some(true) && executed {
+                " · crash-consistent"
+            } else if value["app_consistent"].as_bool() == Some(true) && executed {
+                " · app-consistent"
+            } else {
+                ""
+            },
+        );
+        if let Some(aborted) = value["aborted"].as_str() {
+            println!("aborted: {aborted}");
+        }
+        for hook in value["hooks"].as_array().into_iter().flatten() {
+            println!(
+                "  hook {} `{}` · {}",
+                hook["phase"].as_str().unwrap_or("?"),
+                hook["command"].as_str().unwrap_or("?"),
+                if hook["ok"].as_bool() == Some(true) {
+                    "ok"
+                } else {
+                    "FAILED"
+                },
+            );
+        }
+        return;
+    }
+    if value.get("restored").is_some() {
+        println!(
+            "workload {} {} ({}) · {} item(s) · {} bytes{}",
+            if value["applied"].as_bool() == Some(true) {
+                "restore"
+            } else {
+                "export"
+            },
+            value["endpoint"].as_str().unwrap_or("?"),
+            value["format"].as_str().unwrap_or("?"),
+            value["restored"].as_array().map_or(0, Vec::len),
+            value["bytes_restored"].as_u64().unwrap_or(0),
+            if value["verified"].as_bool() == Some(true) {
+                " · verified"
+            } else {
+                " · FAILED"
+            },
+        );
+        if let Some(apply) = value.get("k8s_apply").filter(|v| !v.is_null()) {
+            println!(
+                "  k8s applied {} object(s) · {} volume(s) · {} redacted secret(s) skipped",
+                apply["applied"].as_u64().unwrap_or(0),
+                apply["volumes_restored"].as_u64().unwrap_or(0),
+                apply["skipped_secrets"].as_u64().unwrap_or(0),
+            );
+        }
+        return;
+    }
+    if value.get("missing_snapshots").is_some() || value.get("checked_bytes").is_some() {
+        println!(
+            "workload verify {} · {} item(s) · {} bytes · {}",
+            value["endpoint"].as_str().unwrap_or("?"),
+            value["items"].as_u64().unwrap_or(0),
+            value["checked_bytes"].as_u64().unwrap_or(0),
+            if value["ok"].as_bool() == Some(true) {
+                "ok"
+            } else {
+                "FAILED"
+            },
+        );
+        return;
+    }
+    if let Some(statuses) = value.as_array() {
+        for status in statuses {
+            if let Some(endpoint) = status.get("endpoint").filter(|e| e.get("id").is_some()) {
+                println!(
+                    "workload {} · {} · {}",
+                    endpoint["id"].as_str().unwrap_or("?"),
+                    endpoint["kind"].as_str().unwrap_or("?"),
+                    status["state"]["last_backup_ms"].as_u64().map_or_else(
+                        || "never backed up".to_string(),
+                        |ms| format!("last backup {ms}")
+                    ),
+                );
+            }
+        }
+        if !value.as_array().is_some_and(Vec::is_empty) {
+            return;
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 fn print_source(value: &serde_json::Value) {
@@ -19807,6 +20287,15 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Providers(_) => "providers",
         Cmd::Provider { .. } => "provider",
         Cmd::Source { .. } => "source",
+        Cmd::Workload { action } => match action {
+            WorkloadAction::Backup { .. } => "workload-backup",
+            WorkloadAction::Restore { .. } => "workload-restore",
+            WorkloadAction::Export { .. } => "workload-export",
+            WorkloadAction::Inventory { .. } => "workload-inventory",
+            WorkloadAction::Preview { .. } => "workload-preview",
+            WorkloadAction::Verify { .. } => "workload-verify",
+            _ => "workload",
+        },
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
         Cmd::Copy { .. } => "copy",

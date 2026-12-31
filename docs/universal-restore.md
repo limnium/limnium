@@ -252,3 +252,12 @@ or attach the raw block device locally with `nbd-client` / `qemu-nbd`.
 - Like the other `export` subcommands, `export nbd` runs locally (not
   through the daemon) and exports the whole snapshot. Encrypted vaults
   need `--identity` (or `$LIMNIUM_IDENTITY`).
+
+## Workload image exports (#301)
+
+`limnium workload restore|export --format raw|qcow2|vmdk|vhdx` writes
+verified disk images from cloud/VM workload backups (see
+`docs/cloud-workloads.md`). Every export is read back and checked
+against the stored SHA-256 before the command reports success; `raw`
+is byte-identical to the captured payload and container formats allow
+only zero padding.

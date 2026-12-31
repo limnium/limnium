@@ -180,6 +180,7 @@
     "cli.cmd.rewrap.about": "Fait pivoter la clé maître du coffre : ré-enveloppe uniquement les petites enveloppes de destinataires (jamais les octets de slab)",
     "cli.cmd.snapshots.about": "Liste les instantanés",
     "cli.cmd.source.about": "Sauvegardez des données SaaS comme sources du coffre (#219) : Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) et Nextcloud (WebDAV avec lectures par blocs)",
+    "cli.cmd.workload.about": "Back up cloud workloads, VMs, and Kubernetes namespaces into the vault (#301): AWS/Azure/GCP snapshots, `VMware`/Proxmox/Hyper-V/libvirt, CSI PVC and manifest backup, quiesce hooks, cost previews, and verified raw/QCOW2/VMDK/VHDX restore/export",
     "cli.cmd.versions.about": "Chaque révision enregistrée d'un chemin à travers les instantanés",
     "cli.cmd.find.about": "Recherche les noms de fichiers, chemins et métadonnées (et éventuellement le contenu) dans les instantanés et versions (#113). Alias : `search`",
     "cli.cmd.index.about": "Index de recherche local persistant facultatif : construire, inspecter ou effacer le chemin rapide pour `find` et `versions --history` (#255)",

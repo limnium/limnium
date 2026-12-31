@@ -180,6 +180,7 @@
     "cli.cmd.rewrap.about": "Den Vault-Hauptschlüssel rotieren: nur die kleinen Empfängerhüllen neu verpacken (nie Slab-Bytes)",
     "cli.cmd.snapshots.about": "Snapshots auflisten",
     "cli.cmd.source.about": "SaaS-Daten als Vault-Quellen sichern (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) und Nextcloud (WebDAV mit gestückelten Lesevorgängen)",
+    "cli.cmd.workload.about": "Back up cloud workloads, VMs, and Kubernetes namespaces into the vault (#301): AWS/Azure/GCP snapshots, `VMware`/Proxmox/Hyper-V/libvirt, CSI PVC and manifest backup, quiesce hooks, cost previews, and verified raw/QCOW2/VMDK/VHDX restore/export",
     "cli.cmd.versions.about": "Jede erfasste Revision eines Pfads über Snapshots hinweg",
     "cli.cmd.find.about": "Dateinamen, Pfade und Metadaten (und optional Dateiinhalte) über Snapshots und Versionen durchsuchen (#113). Alias: `search`",
     "cli.cmd.index.about": "Optionaler persistenter lokaler Suchindex: erstellen, prüfen oder löschen des Schnellpfads für `find` und `versions --history` (#255)",
