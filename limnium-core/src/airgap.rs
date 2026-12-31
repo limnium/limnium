@@ -425,6 +425,12 @@ fn skipped_by_design(relative: &str) -> bool {
 pub fn export(vault: &Vault, to: &Path, options: &ExportOptions) -> Result<ExportReport> {
     let media = require_media(to)?;
     let vault_dir = vault.dir().to_path_buf();
+    // DSPM DLP gate (#299): refuse a raw vault export when the
+    // classification policy requires it and the sealed inventory has
+    // matching findings.
+    if let Some(policy) = crate::policy::Policy::load(&vault_dir)? {
+        crate::classify::export_decision(&vault_dir, &policy)?;
+    }
     let base = format!(
         "{}{}",
         EXPORT_SET_PREFIX,

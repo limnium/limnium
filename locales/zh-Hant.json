@@ -253,6 +253,7 @@
     "cli.cmd.storage-anchor-verify.about": "針對清單根與選用的 Bitcoin 區塊標頭驗證儲存錨點證明（JSON 或 `.ots`）（#201）。",
     "cli.cmd.por.about": "以 LMSK v2 畫面承諾進行可檢索性證明抽檢（#201）：挑戰 drop，僅解碼被挑戰的畫面，並對照容器頁尾驗證而無需解碼",
     "cli.cmd.erase.about": "對使用逐 drop 金鑰封印的保管庫執行密碼學擦除（#201）：銷毀其逐 drop 金鑰封裝並附加雜湊鏈擦除記錄（先檢視計畫；使用 --confirm <plan_id> 執行）",
-    "cli.cmd.verify-erasure.about": "驗證擦除稽核日誌（#201）：雜湊鏈完整性以及每個已記錄 drop 的金鑰封裝均不存在"
+    "cli.cmd.verify-erasure.about": "驗證擦除稽核日誌（#201）：雜湊鏈完整性以及每個已記錄 drop 的金鑰封裝均不存在",
+    "cli.cmd.classify.about": "在裝置上執行的 DSPM 敏感資料分類（#299）：將快照/來源掃描到加密且已遮蔽的清單中，檢視狀態，產生可重現的報告，或對文字進行遮蔽"
   }
 }

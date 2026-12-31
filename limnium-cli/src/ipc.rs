@@ -187,6 +187,15 @@ pub enum Request {
     SemanticStatus,
     /// Remove the vault-local semantic vector index (#212).
     SemanticClear,
+    /// Run an on-device sensitive-data classification scan and write the
+    /// sealed inventory index (#299).
+    ClassifyScan {
+        options: Box<limnium_core::classify::ScanOptions>,
+    },
+    /// Classification index state and counts (#299).
+    ClassifyStatus,
+    /// Reproducible sensitivity inventory report (#299).
+    ClassifyReport,
     /// Restore a snapshot (or `--path` subtree) into `to`.
     Restore {
         seq: u64,

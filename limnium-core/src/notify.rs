@@ -69,12 +69,18 @@ pub enum AlertKind {
     /// locators, or was refused by its budget / an unsupported scheme
     /// (#271); `details.class` carries the `RemoteErrorClass`.
     RemoteReadFailure,
+    /// The classification engine found sensitive data in a path the
+    /// policy marks as unexpected (#299).
+    SensitiveData,
+    /// A classification policy blocked an export/share/portal/MCP
+    /// transfer of sensitive data (#299).
+    DataExfiltration,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 15] = [
+    pub const ALL: [AlertKind; 17] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -89,6 +95,8 @@ impl AlertKind {
         AlertKind::HookFailure,
         AlertKind::ExportFailure,
         AlertKind::RemoteReadFailure,
+        AlertKind::SensitiveData,
+        AlertKind::DataExfiltration,
         AlertKind::Test,
     ];
 
@@ -110,6 +118,8 @@ impl AlertKind {
             AlertKind::HookFailure => "hook_failure",
             AlertKind::ExportFailure => "export_failure",
             AlertKind::RemoteReadFailure => "remote_read_failure",
+            AlertKind::SensitiveData => "sensitive_data",
+            AlertKind::DataExfiltration => "data_exfiltration",
             AlertKind::Test => "test",
         }
     }
@@ -132,6 +142,8 @@ impl AlertKind {
             AlertKind::HookFailure => "Snapshot hook failed",
             AlertKind::ExportFailure => "Export failed",
             AlertKind::RemoteReadFailure => "Remote read failed",
+            AlertKind::SensitiveData => "Sensitive data detected",
+            AlertKind::DataExfiltration => "Data exfiltration blocked",
             AlertKind::Test => "Test alert",
         }
     }
@@ -162,6 +174,12 @@ impl AlertKind {
             "export_failure" | "export_failed" | "export" => Some(AlertKind::ExportFailure),
             "remote_read_failure" | "remote_read" | "remote" | "locator" | "failover" => {
                 Some(AlertKind::RemoteReadFailure)
+            }
+            "sensitive_data" | "sensitive" | "classification" | "dlp_scan" => {
+                Some(AlertKind::SensitiveData)
+            }
+            "data_exfiltration" | "exfiltration" | "exfil" | "dlp" | "dlp_block" => {
+                Some(AlertKind::DataExfiltration)
             }
             "test" => Some(AlertKind::Test),
             _ => None,
@@ -578,6 +596,8 @@ const fn is_failure_kind(kind: AlertKind) -> bool {
             | AlertKind::PorFailure
             | AlertKind::AnchorRollback
             | AlertKind::RemoteReadFailure
+            | AlertKind::SensitiveData
+            | AlertKind::DataExfiltration
     )
 }
 
@@ -1031,6 +1051,18 @@ pub fn save_alerts(vault_dir: &Path, alerts: &[AlertRecord]) -> Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(&tmp, vault_dir.join(ALERTS_FILE))?;
     Ok(())
+}
+
+/// Append one alert event to the vault's bounded alert center history
+/// (`<vault>/alerts.json`), returning the saved file result.
+///
+/// # Errors
+///
+/// Returns I/O or JSON errors from [`save_alerts`].
+pub fn record_alert_event(vault_dir: &Path, event: AlertEvent, now_ms: u64) -> Result<()> {
+    let mut alerts = load_alerts(vault_dir);
+    push_alert(&mut alerts, event.to_record(now_ms));
+    save_alerts(vault_dir, &alerts)
 }
 
 /// Append `record` to the bounded alert history, dropping the oldest

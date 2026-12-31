@@ -253,6 +253,7 @@
     "cli.cmd.storage-anchor-verify.about": "Verificar una prueba de anclaje de almacenamiento (JSON o `.ots`) contra una raíz de manifiesto y un encabezado de bloque Bitcoin opcional (#201).",
     "cli.cmd.por.about": "Comprobaciones puntuales de prueba de recuperabilidad sobre compromisos de fotogramas LMSK v2 (#201): desafía drops, decodifica solo los fotogramas desafiados y verifica contra el pie del contenedor sin decodificar",
     "cli.cmd.erase.about": "Borrado criptográfico de drops en una bóveda sellada con claves por drop (#201): destruye sus sobres de clave por drop y añade un registro de borrado encadenado por hash (primero plan; ejecutar con --confirm <plan_id>)",
-    "cli.cmd.verify-erasure.about": "Verifica el registro de auditoría de borrado (#201): integridad de la cadena de hash y que cada drop registrado carezca de sobre de clave"
+    "cli.cmd.verify-erasure.about": "Verifica el registro de auditoría de borrado (#201): integridad de la cadena de hash y que cada drop registrado carezca de sobre de clave",
+    "cli.cmd.classify.about": "Clasificación DSPM local de datos sensibles (#299): analizar instantáneas/fuentes en un inventario cifrado y redactado, ver el estado, generar un informe reproducible o redactar texto"
   }
 }

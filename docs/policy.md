@@ -45,6 +45,7 @@ refuses).
 | `guardrails` | `monthly_cost_cap_usd`, `restore_cost_approval_usd`, `max_retrieval_tier`, `min_free_space_bytes`, `dry_run_destructive`, `manifests_hot_only` | hard ceilings and safety defaults |
 | `worm` | `mode`, `retention_days`, `lock_manifests`, `lock_slabs`, `providers`, `local_append_only` | Object Lock / WORM policy (see [ransomware.md](ransomware.md)) |
 | `anomaly` | see [ransomware.md](ransomware.md) | configurable anomaly thresholds |
+| `classification` | `enabled`, `categories`, `search`/`display`/`export`/`share`/`agent`/`mcp` (`allow` \| `redact` \| `block`), `unexpected_paths`, `stale_after_days`, `alert_on_exfiltration` | on-device DSPM/DLP policy (see [classification.md](classification.md)) |
 
 Serialization is deterministic: fixed field order, `BTreeMap` maps, and
 sorted lists — the same policy produces byte-identical output.
@@ -294,6 +295,31 @@ replication is required.)
 `limnium policy plan --years 3 --growth 2TB` for this policy shows the
 cheap cold storage line against the $112/TB Glacier Deep Archive full
 restore cost and the worst-case 12–48 h RTO before anything is changed.
+
+## Sensitive-data classification policy (#299)
+
+The `classification` section wires the on-device classification engine
+([`classification.md`](classification.md)) into policy enforcement:
+
+* `categories` limits the policy to named categories or rules (empty =
+  all).
+* Each surface takes `allow`, `redact`, or `block`: `search` (`find`
+  snippets/hits), `display`, `export` (raw air-gap exports refuse when
+  findings match; `redact` behaves like `block` because a raw vault copy
+  cannot be redacted safely), `share` (portal/share-token downloads and
+  previews), `agent`, and `mcp`.
+* `unexpected_paths` (prefix or glob) marks findings there as
+  unexpected and raises a `sensitive_data` alert on scan.
+* `alert_on_exfiltration` (default `true`) records a
+  `data_exfiltration` alert whenever a share/export/agent/MCP surface
+  blocks classified data. Alerts never contain matched values.
+* `stale_after_days` (default 180) controls stale-file reporting in
+  `limnium classify report`.
+
+The engine is off unless you explicitly run `limnium classify scan`;
+policy enforcement only applies when `classification.enabled` is true.
+Validation rejects unknown categories/rules, empty patterns, and a zero
+`stale_after_days`.
 
 ## Applying a policy
 

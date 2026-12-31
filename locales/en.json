@@ -253,6 +253,7 @@
     "cli.cmd.storage-anchor-verify.about": "Verify a storage anchor proof (JSON or `.ots`) against a manifest root and an optional Bitcoin block header (#201)",
     "cli.cmd.por.about": "Proof-of-retrievability spot checks over LMSK v2 frame commitments (#201; engine `limnifs_core::por`): challenge, respond, verify",
     "cli.cmd.erase.about": "Cryptographically erase drops in a per-drop-key sealed vault (#201): destroy their key envelopes and append a hash-chained erasure record. Prints the plan unless `--confirm <plan_id>`",
-    "cli.cmd.verify-erasure.about": "Verify `<vault>/erasure.log` (hash chain + every recorded drop's key envelope absent, #201)"
+    "cli.cmd.verify-erasure.about": "Verify `<vault>/erasure.log` (hash chain + every recorded drop's key envelope absent, #201)",
+    "cli.cmd.classify.about": "On-device DSPM sensitive-data classification (#299): scan snapshots/sources into an encrypted, redacted inventory, inspect status, build a reproducible report, or redact text"
   }
 }

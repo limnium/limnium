@@ -3884,6 +3884,7 @@ dependencies = [
  "pdf-extract",
  "png 0.18.1",
  "poly1305 0.8.0",
+ "regex",
  "rsa",
  "rustfft",
  "rustls",

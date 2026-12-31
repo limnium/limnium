@@ -854,6 +854,7 @@ pub mod keys {
         "versions",
         "find",
         "index",
+        "classify",
         "status",
         "cancel",
         "restore",
