@@ -144,6 +144,7 @@ fn print_tls_startup(tls_info: &TlsInfo) {
 /// # Errors
 ///
 /// Returns [`VaultError`] on config, bind, or vault setup failures.
+#[allow(clippy::too_many_lines)]
 pub fn serve_blocking(args: &ServeCli<'_>) -> Result<(), VaultError> {
     let mut config = match args.config {
         Some(path) => ServeConfig::load_file(path)?,

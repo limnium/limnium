@@ -3337,7 +3337,7 @@ enum Cmd {
         /// groups), `hybrid-preferred` (offer X25519MLKEM768 first with
         /// classical fallback), or `hybrid-required` (require
         /// X25519MLKEM768, refuse downgrade). Overrides `serve.json`
-        /// `tls_kx`; the LIMNIUM_TLS_KX environment variable supplies
+        /// `tls_kx`; the `LIMNIUM_TLS_KX` environment variable supplies
         /// the default when neither is set.
         #[arg(long = "tls-kx", value_name = "POLICY")]
         tls_kx: Option<String>,
