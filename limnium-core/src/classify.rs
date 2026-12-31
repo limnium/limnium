@@ -1838,15 +1838,7 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
         let manifest = vault.manifest_bytes(snapshot.seq)?;
         let (blob, root_inode) = parse_manifest(&manifest)?;
         let paths = query::path_map(&blob, root_inode)?;
-        struct Candidate<'a> {
-            path: String,
-            size: u64,
-            mode: u32,
-            mtime_ns: u64,
-            content_key: Option<String>,
-            inode: &'a Inode,
-        }
-        let mut tasks: Vec<Candidate<'_>> = Vec::new();
+        let mut tasks: Vec<ScanCandidate<'_>> = Vec::new();
         let mut immediate: Vec<ClassificationEntry> = Vec::new();
         for (path_buf, item) in &paths {
             if path_buf.as_os_str().is_empty() || query::is_directory(item.mode) {
@@ -1889,7 +1881,7 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
                     continue;
                 }
             }
-            tasks.push(Candidate {
+            tasks.push(ScanCandidate {
                 path: display,
                 size: item.size,
                 mode: item.mode,
@@ -2205,6 +2197,15 @@ struct LiveFile {
     mtime_ns: u64,
 }
 
+struct ScanCandidate<'a> {
+    path: String,
+    size: u64,
+    mode: u32,
+    mtime_ns: u64,
+    content_key: Option<String>,
+    inode: &'a Inode,
+}
+
 fn walk_live(root: &Path, relative: &Path, out: &mut Vec<LiveFile>) -> Result<()> {
     let dir = if relative.as_os_str().is_empty() {
         root.to_path_buf()
@@ -2489,6 +2490,7 @@ pub struct PathFindingSummary {
 ///
 /// Returns [`VaultError::InvalidInput`] when no index exists and
 /// [`VaultError::Corrupt`] for an unreadable/tampered index.
+#[allow(clippy::too_many_lines)]
 pub fn build_report(vault_dir: &Path) -> Result<ClassificationReport> {
     let index = load_index(vault_dir)?.ok_or_else(|| {
         VaultError::InvalidInput(
