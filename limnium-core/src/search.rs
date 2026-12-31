@@ -328,7 +328,11 @@ impl SearchQuery {
                 ));
             }
         }
-        if self.classification.iter().any(|entry| entry.trim().is_empty()) {
+        if self
+            .classification
+            .iter()
+            .any(|entry| entry.trim().is_empty())
+        {
             return Err(VaultError::InvalidSearch(
                 "classification filter must not be empty".to_string(),
             ));
@@ -1725,9 +1729,7 @@ fn apply_classification(
     };
     let tags = crate::classify::ClassificationTags::load(vault_dir, scope);
     if !query.classification.is_empty() {
-        hits.retain(|hit| {
-            tags.matches_filter(&hit.source, &hit.path, &query.classification)
-        });
+        hits.retain(|hit| tags.matches_filter(&hit.source, &hit.path, &query.classification));
     }
     if policy.enabled && policy.search == crate::policy::DlpAction::Block {
         let before = hits.len();

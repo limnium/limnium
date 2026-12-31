@@ -267,6 +267,7 @@
     "cli.cmd.companion.about": "Aplicativo móvel complementar: pareamento, central de alertas e aprovações de ações pendentes (#305)",
     "cli.cmd.plugin.about": "SDK de plugins e hooks: validar manifestos, listar plugins e invocar plugins via JSON-RPC (#305)",
     "cli.cmd.admin.about": "Administração empresarial e plano de controle multi-inquilino MSP (#303): SSO/SCIM, RBAC, auditoria, aprovações/break-glass, SIEM/ITSM, inquilinos, faturamento e servidor de API REST de administração",
-    "cli.cmd.authz.about": "Verificação e simulação de permissões (`authz check` / `authz simulate`)"
+    "cli.cmd.authz.about": "Verificação e simulação de permissões (`authz check` / `authz simulate`)",
+    "cli.cmd.classify.about": "Classificação DSPM local de dados sensíveis (#299): analisar instantâneos/fontes em um inventário criptografado e redigido, ver o status, gerar um relatório reproduzível ou redigir texto"
   }
 }

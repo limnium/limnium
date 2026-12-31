@@ -28,6 +28,7 @@
 //! deterministic, local, and never sends telemetry.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -448,8 +449,10 @@ fn re_phone_intl() -> &'static Regex {
 fn re_phone_na() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?:\([0-9]{3}\)[ .\-]?[0-9]{3}[ .\-][0-9]{4}|\b[0-9]{3}[.\-][0-9]{3}[.\-][0-9]{4}\b)")
-            .expect("valid north-american phone regex")
+        Regex::new(
+            r"(?:\([0-9]{3}\)[ .\-]?[0-9]{3}[ .\-][0-9]{4}|\b[0-9]{3}[.\-][0-9]{3}[.\-][0-9]{4}\b)",
+        )
+        .expect("valid north-american phone regex")
     })
 }
 
@@ -465,9 +468,7 @@ fn re_passport() -> &'static Regex {
 
 fn re_card() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\b(?:[0-9][ \-]?){12,18}[0-9]\b").expect("valid card regex")
-    })
+    RE.get_or_init(|| Regex::new(r"\b(?:[0-9][ \-]?){12,18}[0-9]\b").expect("valid card regex"))
 }
 
 fn re_iban() -> &'static Regex {
@@ -743,7 +744,9 @@ fn is_placeholder_password(value: &str) -> bool {
             | "secret"
             | "your_password"
             | "your-password"
-    ) || trimmed.chars().all(|ch| matches!(ch, '*' | '.' | 'x' | 'X'))
+    ) || trimmed
+        .chars()
+        .all(|ch| matches!(ch, '*' | '.' | 'x' | 'X'))
 }
 
 fn push_match(
@@ -802,11 +805,7 @@ fn detect_builtin(text: &str, out: &mut Vec<RawMatch>) {
         }
     }
     for found in re_phone_intl().find_iter(text) {
-        let digits = found
-            .as_str()
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .count();
+        let digits = found.as_str().bytes().filter(u8::is_ascii_digit).count();
         if (10..=15).contains(&digits) {
             push_match(
                 out,
@@ -820,11 +819,7 @@ fn detect_builtin(text: &str, out: &mut Vec<RawMatch>) {
         }
     }
     for found in re_phone_na().find_iter(text) {
-        let digits = found
-            .as_str()
-            .bytes()
-            .filter(u8::is_ascii_digit)
-            .count();
+        let digits = found.as_str().bytes().filter(u8::is_ascii_digit).count();
         if digits == 10 {
             push_match(
                 out,
@@ -905,7 +900,9 @@ fn detect_builtin(text: &str, out: &mut Vec<RawMatch>) {
             continue;
         };
         let token = found.as_str();
-        if is_uuid_like(token) || is_hex_token(token) && token.len() < 40 && !has_secret_context(text, found.start()) {
+        if is_uuid_like(token)
+            || is_hex_token(token) && token.len() < 40 && !has_secret_context(text, found.start())
+        {
             continue;
         }
         push_match(
@@ -1024,7 +1021,9 @@ fn detect_builtin(text: &str, out: &mut Vec<RawMatch>) {
             continue;
         }
         let prefix = &text[..found.start()];
-        if prefix.ends_with("://") || prefix.ends_with("sha256:") || prefix.ends_with("sha1:")
+        if prefix.ends_with("://")
+            || prefix.ends_with("sha256:")
+            || prefix.ends_with("sha1:")
             || prefix.ends_with("md5:")
         {
             continue;
@@ -1055,9 +1054,7 @@ fn detect_builtin(text: &str, out: &mut Vec<RawMatch>) {
 fn detect_custom(text: &str, compiled: &CompiledRules<'_>, out: &mut Vec<RawMatch>) {
     for custom in &compiled.custom {
         for captures in custom.regex.captures_iter(text) {
-            let found = captures
-                .get(1)
-                .or_else(|| captures.get(0));
+            let found = captures.get(1).or_else(|| captures.get(0));
             let Some(found) = found else {
                 continue;
             };
@@ -1204,7 +1201,7 @@ pub fn redact_text(text: &str, config: &ClassifyConfig) -> Result<RedactedText> 
     let mut by_rule: BTreeMap<String, u64> = BTreeMap::new();
     for found in &matches {
         out.push_str(&text[cursor..found.start]);
-        out.push_str(&format!("[REDACTED:{}]", found.rule));
+        let _ = write!(out, "[REDACTED:{}]", found.rule);
         cursor = found.end;
         *by_rule.entry(found.rule.clone()).or_insert(0) += 1;
     }
@@ -1216,12 +1213,7 @@ pub fn redact_text(text: &str, config: &ClassifyConfig) -> Result<RedactedText> 
     })
 }
 
-fn hmac_fingerprint(
-    key: &[u8; 32],
-    category: Category,
-    rule: &str,
-    values: &[String],
-) -> String {
+fn hmac_fingerprint(key: &[u8; 32], category: Category, rule: &str, values: &[String]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(b"limnium/classification/fingerprint/v1\0");
     mac.update(category.as_str().as_bytes());
@@ -1238,10 +1230,7 @@ fn hmac_fingerprint(
     hex_encode(&mac.finalize().into_bytes())
 }
 
-fn aggregate_findings(
-    matches: &[RawMatch],
-    key: &[u8; 32],
-) -> Vec<EntryFinding> {
+fn aggregate_findings(matches: &[RawMatch], key: &[u8; 32]) -> Vec<EntryFinding> {
     struct Group {
         count: u64,
         confidence: f64,
@@ -1383,16 +1372,20 @@ impl ClassificationIndex {
                 .then_with(|| a.origin.sort_key().cmp(&b.origin.sort_key()))
         });
         for entry in &mut self.entries {
-            entry
-                .findings
-                .sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.rule.cmp(&b.rule)));
+            entry.findings.sort_by(|a, b| {
+                a.category
+                    .cmp(&b.category)
+                    .then_with(|| a.rule.cmp(&b.rule))
+            });
         }
         self.scanned_snapshots.sort_unstable();
         self.scanned_snapshots.dedup();
         self.scanned_live_roots.sort();
         self.scanned_live_roots.dedup();
-        self.newly_exposed.sort_by(|a, b| exposure_sort(a).cmp(&exposure_sort(b)));
-        self.unexpected.sort_by(|a, b| exposure_sort(a).cmp(&exposure_sort(b)));
+        self.newly_exposed
+            .sort_by(|a, b| exposure_sort(a).cmp(&exposure_sort(b)));
+        self.unexpected
+            .sort_by(|a, b| exposure_sort(a).cmp(&exposure_sort(b)));
         self.newly_exposed.dedup();
         self.unexpected.dedup();
         if self.history.len() > MAX_SCAN_HISTORY {
@@ -1474,11 +1467,16 @@ fn seal_index(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
     getrandom::getrandom(&mut nonce)
         .map_err(|error| VaultError::Corrupt(format!("classify nonce CSPRNG: {error}")))?;
-    let ciphertext =
-        limnifs_core::crypto::seal(AEAD_XCHACHA20_POLY1305, key, &nonce, plaintext, INDEX_DOMAIN)
-            .map_err(|error| {
-                VaultError::Corrupt(format!("classification index encryption failed: {error}"))
-            })?;
+    let ciphertext = limnifs_core::crypto::seal(
+        AEAD_XCHACHA20_POLY1305,
+        key,
+        &nonce,
+        plaintext,
+        INDEX_DOMAIN,
+    )
+    .map_err(|error| {
+        VaultError::Corrupt(format!("classification index encryption failed: {error}"))
+    })?;
     let envelope = SealedEnvelope {
         format: SEALED_CLASSIFICATION_FORMAT.to_string(),
         version: CLASSIFICATION_ENVELOPE_VERSION,
@@ -1862,8 +1860,7 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
             let content_key = identity.key();
             if let Some(index) = extracted.as_ref() {
                 if let Some(record) = index.record_for(&identity) {
-                    let findings =
-                        aggregate_findings(&all_matches(&record.text, &compiled), &key);
+                    let findings = aggregate_findings(&all_matches(&record.text, &compiled), &key);
                     scanned_files += 1;
                     scanned_bytes = scanned_bytes.saturating_add(record.text.len() as u64);
                     if !findings.is_empty() {
@@ -1947,10 +1944,7 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
         }
         scanned_live_roots.push(root_text.clone());
         let meta = fs::metadata(root).map_err(|error| {
-            VaultError::InvalidInput(format!(
-                "classify scan path {}: {error}",
-                root.display()
-            ))
+            VaultError::InvalidInput(format!("classify scan path {}: {error}", root.display()))
         })?;
         if !meta.is_dir() {
             return Err(VaultError::InvalidInput(format!(
@@ -1973,10 +1967,7 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
             let limit = max_file_bytes.min(remaining);
             let mut handle = fs::File::open(&file.absolute)?;
             let mut bytes = Vec::new();
-            handle
-                .by_ref()
-                .take(limit)
-                .read_to_end(&mut bytes)?;
+            handle.by_ref().take(limit).read_to_end(&mut bytes)?;
             remaining = remaining.saturating_sub(bytes.len() as u64);
             if bytes.contains(&0) {
                 skipped_files += 1;
@@ -2014,9 +2005,11 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
             .then_with(|| a.origin.sort_key().cmp(&b.origin.sort_key()))
     });
     for entry in &mut entries {
-        entry
-            .findings
-            .sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.rule.cmp(&b.rule)));
+        entry.findings.sort_by(|a, b| {
+            a.category
+                .cmp(&b.category)
+                .then_with(|| a.rule.cmp(&b.rule))
+        });
     }
     let previous_keys: BTreeSet<(String, String, Category, String, String)> = previous
         .as_ref()
@@ -2142,9 +2135,15 @@ pub fn scan_vault(vault: &mut Vault, options: &ScanOptions) -> Result<ScanReport
         }
         let sample_paths: Vec<String> = unique_paths.iter().take(5).cloned().collect();
         for (index, path) in sample_paths.iter().enumerate() {
-            details.push((format!("path_{index}"), serde_json::Value::from(path.clone())));
+            details.push((
+                format!("path_{index}"),
+                serde_json::Value::from(path.clone()),
+            ));
         }
-        details.push(("count".to_string(), serde_json::Value::from(unexpected.len() as u64)));
+        details.push((
+            "count".to_string(),
+            serde_json::Value::from(unexpected.len() as u64),
+        ));
         if record_alert(
             &vault_dir,
             crate::notify::AlertKind::SensitiveData,
@@ -2215,7 +2214,7 @@ fn walk_live(root: &Path, relative: &Path, out: &mut Vec<LiveFile>) -> Result<()
     let mut children: Vec<fs::DirEntry> = fs::read_dir(&dir)?
         .filter_map(std::result::Result::ok)
         .collect();
-    children.sort_by_key(|entry| entry.file_name());
+    children.sort_by_key(std::fs::DirEntry::file_name);
     for child in children {
         let file_type = child.file_type()?;
         if file_type.is_symlink() {
@@ -2246,8 +2245,7 @@ fn walk_live(root: &Path, relative: &Path, out: &mut Vec<LiveFile>) -> Result<()
 fn live_mode_mtime(meta: &fs::Metadata) -> (u32, u64) {
     use std::os::unix::fs::MetadataExt as _;
     let mode = meta.mode() & 0o7777;
-    let mtime_ns = meta.mtime().max(0) as u64 * 1_000_000_000
-        + meta.mtime_nsec().max(0) as u64;
+    let mtime_ns = meta.mtime().max(0) as u64 * 1_000_000_000 + meta.mtime_nsec().max(0) as u64;
     (mode, mtime_ns)
 }
 
@@ -2388,10 +2386,12 @@ pub fn status(vault_dir: &Path) -> ClassifyStatus {
                 })
                 .or_insert(snapshot.seq);
         }
-        let stale = index.latest_by_source.iter().any(|(source, seq)| {
-            latest.get(source).is_some_and(|latest_seq| latest_seq > seq)
+        let is_stale = index.latest_by_source.iter().any(|(source, seq)| {
+            latest
+                .get(source)
+                .is_some_and(|latest_seq| latest_seq > seq)
         });
-        if stale && !latest.is_empty() {
+        if is_stale && !latest.is_empty() {
             state = ClassifyIndexState::Stale;
             notice = Some("new snapshots exist since the last classification scan".to_string());
         }
@@ -2490,6 +2490,8 @@ pub struct PathFindingSummary {
 ///
 /// Returns [`VaultError::InvalidInput`] when no index exists and
 /// [`VaultError::Corrupt`] for an unreadable/tampered index.
+type PathSummaryKey = (String, String, (u8, u64, String));
+
 #[allow(clippy::too_many_lines)]
 pub fn build_report(vault_dir: &Path) -> Result<ClassificationReport> {
     let index = load_index(vault_dir)?.ok_or_else(|| {
@@ -2503,7 +2505,7 @@ pub fn build_report(vault_dir: &Path) -> Result<ClassificationReport> {
     let config = ClassifyConfig::load(vault_dir).unwrap_or_default();
     let stale_after = effective_stale_days(&policy, &config);
     let inventory = inventory_rows(&index, &policy, stale_after);
-    let mut by_path_map: BTreeMap<(String, String, (u8, u64, String)), PathSummary> = BTreeMap::new();
+    let mut by_path_map: BTreeMap<PathSummaryKey, PathSummary> = BTreeMap::new();
     let stale_cutoff_ms = index
         .generated_ms
         .saturating_sub(u64::from(stale_after).saturating_mul(86_400_000));
@@ -2563,11 +2565,7 @@ pub fn build_report(vault_dir: &Path) -> Result<ClassificationReport> {
         keys.extend(previous.counts_by_category.keys().cloned());
         for key in keys {
             let now = current.counts_by_category.get(&key).copied().unwrap_or(0) as i64;
-            let before = previous
-                .counts_by_category
-                .get(&key)
-                .copied()
-                .unwrap_or(0) as i64;
+            let before = previous.counts_by_category.get(&key).copied().unwrap_or(0) as i64;
             delta_by_category.insert(key, now - before);
         }
         (
@@ -2595,11 +2593,7 @@ pub fn build_report(vault_dir: &Path) -> Result<ClassificationReport> {
         .filter(|row| row.over_permissioned)
         .cloned()
         .collect();
-    let stale: Vec<InventoryRow> = inventory
-        .iter()
-        .filter(|row| row.stale)
-        .cloned()
-        .collect();
+    let stale: Vec<InventoryRow> = inventory.iter().filter(|row| row.stale).cloned().collect();
     Ok(ClassificationReport {
         schema: CLASSIFICATION_REPORT_SCHEMA,
         generated_ms: index.generated_ms,
@@ -2711,10 +2705,7 @@ impl ClassificationTags {
             by_source_path
                 .entry((entry.source.clone(), entry.path.clone()))
                 .or_insert_with(|| tags.clone());
-            by_path
-                .entry(entry.path.clone())
-                .or_default()
-                .extend(tags);
+            by_path.entry(entry.path.clone()).or_default().extend(tags);
         }
         Self {
             by_source_path,
@@ -2783,7 +2774,9 @@ pub fn classify_bytes(
     let mut counts: BTreeMap<(Category, String), u64> = BTreeMap::new();
     for found in &matches {
         if in_policy_scope(scope, found.category, &found.rule) {
-            *counts.entry((found.category, found.rule.clone())).or_insert(0) += 1;
+            *counts
+                .entry((found.category, found.rule.clone()))
+                .or_insert(0) += 1;
         }
     }
     Ok(counts
@@ -2834,9 +2827,11 @@ pub fn redact_bytes(
     let mut cursor = 0;
     for found in &matches {
         out.push_str(&text[cursor..found.start]);
-        out.push_str(&format!("[REDACTED:{}]", found.rule));
+        let _ = write!(out, "[REDACTED:{}]", found.rule);
         cursor = found.end;
-        *counts.entry((found.category, found.rule.clone())).or_insert(0) += 1;
+        *counts
+            .entry((found.category, found.rule.clone()))
+            .or_insert(0) += 1;
     }
     out.push_str(&text[cursor..]);
     let hits = counts
@@ -2912,7 +2907,9 @@ pub fn export_decision(vault_dir: &Path, policy: &Policy) -> Result<u64> {
         .entries
         .iter()
         .flat_map(|entry| entry.findings.iter())
-        .filter(|finding| in_policy_scope(&classification.categories, finding.category, &finding.rule))
+        .filter(|finding| {
+            in_policy_scope(&classification.categories, finding.category, &finding.rule)
+        })
         .map(|finding| finding.count)
         .sum();
     if matching == 0 {
@@ -2975,7 +2972,7 @@ pub fn record_alert(
     for (key, value) in details {
         event = event.with_detail(key, value.clone());
     }
-    crate::notify::record_alert_event(vault_dir, event, now_ms)
+    crate::notify::record_alert_event(vault_dir, &event, now_ms)
 }
 
 #[cfg(test)]
@@ -3030,13 +3027,19 @@ mod tests {
     fn private_keys_health_and_entropy_detected() {
         let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----";
         let found = scan_text(pem, &config()).expect("private key");
-        assert!(found.iter().any(|d| d.rule == RULE_PRIVATE_KEY && d.category == Category::SecretKey));
+        assert!(found
+            .iter()
+            .any(|d| d.rule == RULE_PRIVATE_KEY && d.category == Category::SecretKey));
         let health = "Patient: Jane Doe\nDiagnosis: hypertension\nMRN: 12345678";
         let found = scan_text(health, &config()).expect("health");
-        assert!(found.iter().any(|d| d.rule == RULE_HEALTH_RECORD && d.category == Category::Health));
+        assert!(found
+            .iter()
+            .any(|d| d.rule == RULE_HEALTH_RECORD && d.category == Category::Health));
         let token = "api_token: 9fQ2xLm7Vb3Zp8Rt5Yw1Kc6Hn4Sd0Gj2";
         let found = scan_text(token, &config()).expect("entropy");
-        assert!(found.iter().any(|d| d.rule == RULE_ENTROPY || d.rule == RULE_PASSWORD || d.rule == RULE_API_KEY));
+        assert!(found
+            .iter()
+            .any(|d| d.rule == RULE_ENTROPY || d.rule == RULE_PASSWORD || d.rule == RULE_API_KEY));
         let redacted = redact_text(token, &config()).expect("redact entropy");
         assert!(!redacted.text.contains("9fQ2xLm7Vb3Zp8Rt5Yw1Kc6Hn4Sd0Gj2"));
     }

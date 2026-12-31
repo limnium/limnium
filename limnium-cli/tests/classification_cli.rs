@@ -1,3 +1,5 @@
+#![allow(clippy::assert_is_empty)]
+
 //! `limnium classify` (#299): on-device DSPM classification against a real
 //! vault — scan/status/report/redact, encrypted index, redaction
 //! guarantees, `find --classification`, policy redaction/block, growth,
@@ -7,18 +9,22 @@
 #![allow(clippy::too_many_lines)]
 
 use std::fs;
+#[cfg(unix)]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("lcls-{}-{name}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lcls-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -69,6 +75,7 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).expect("write fixture");
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn write_policy(vault: &Path, classification: Value) {
     let policy = json!({ "version": 1, "classification": classification });
     write(
@@ -246,7 +253,11 @@ fn classify_scan_status_report_and_no_secret_leak() {
     let categories = scan["counts_by_category"].as_object().expect("categories");
     for category in ["pii", "financial", "health", "credential", "secret_key"] {
         assert!(
-            categories.get(category).and_then(Value::as_u64).unwrap_or(0) > 0,
+            categories
+                .get(category)
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0,
             "missing category {category}: {categories:?}"
         );
     }
@@ -276,13 +287,16 @@ fn classify_scan_status_report_and_no_secret_leak() {
     );
     for row in inventory {
         let sample = row["redacted_sample"].as_str().unwrap_or("");
-        assert!(sample.starts_with("[REDACTED:"), "sample not redacted: {sample}");
+        assert!(
+            sample.starts_with("[REDACTED:"),
+            "sample not redacted: {sample}"
+        );
     }
     let unexpected = scan["unexpected"].as_array().expect("unexpected");
     assert!(!unexpected.is_empty(), "unexpected paths must alert");
-    assert!(unexpected
-        .iter()
-        .all(|row| row["path"].as_str().is_some_and(|p| p.contains("public/uploads/roster.txt"))));
+    assert!(unexpected.iter().all(|row| row["path"]
+        .as_str()
+        .is_some_and(|p| p.contains("public/uploads/roster.txt"))));
     assert!(scan["alerts_raised"].as_u64().unwrap_or(0) >= 1);
 
     // Redaction guarantee: no secret bytes anywhere in the vault, and the
@@ -341,7 +355,10 @@ fn classify_scan_status_report_and_no_secret_leak() {
     assert_eq!(report["growth"]["delta_findings"], 0);
     assert_eq!(report["history"].as_array().map(Vec::len), Some(1));
     assert_eq!(report["newly_exposed"].as_array().map(Vec::len), Some(0));
-    assert!(!report["unexpected"].as_array().expect("unexpected").is_empty());
+    assert!(!report["unexpected"]
+        .as_array()
+        .expect("unexpected")
+        .is_empty());
     assert!(!report["by_path"].as_array().expect("by_path").is_empty());
     assert!(report["stale"]
         .as_array()
@@ -383,12 +400,15 @@ fn classify_scan_status_report_and_no_secret_leak() {
     )
     .status
     .success());
-    let out_a_bytes = fs::read(&out_a).expect("out a");
-    let out_b_bytes = fs::read(&out_b).expect("out b");
-    assert_eq!(out_a_bytes, out_b_bytes, "report file must be reproducible");
-    let out_a_text = String::from_utf8_lossy(&out_a_bytes);
+    let first_bytes = fs::read(&out_a).expect("out a");
+    let second_bytes = fs::read(&out_b).expect("out b");
+    assert_eq!(
+        first_bytes, second_bytes,
+        "report file must be reproducible"
+    );
+    let out_a_text = String::from_utf8_lossy(&first_bytes);
     assert_no_secret(&out_a_text, "report file", SECRETS);
-    let out_json: Value = serde_json::from_slice(&out_a_bytes).expect("out json");
+    let out_json: Value = serde_json::from_slice(&first_bytes).expect("out json");
     assert_eq!(out_json["findings"], report["findings"]);
 
     // `find --classification` filters by classification tags.
@@ -402,7 +422,13 @@ fn classify_scan_status_report_and_no_secret_leak() {
     assert!(tags.iter().any(|tag| tag == "pii"), "{tags:?}");
     assert!(tags.iter().any(|tag| tag == "email"), "{tags:?}");
     let finance_only = run_json(
-        &["find", "contacts", "--classification", "financial", "--json"],
+        &[
+            "find",
+            "contacts",
+            "--classification",
+            "financial",
+            "--json",
+        ],
         &vault,
     );
     assert_eq!(finance_only["returned"], 0, "{finance_only}");
@@ -488,9 +514,12 @@ fn classify_growth_newly_exposed_and_staleness() {
         "first contact: alice@example.com\n",
     );
     assert!(run_bin(&["init"], &vault).status.success());
-    assert!(run_bin(&["backup", src.to_str().expect("utf8"), "--tag", "one"], &vault)
-        .status
-        .success());
+    assert!(run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "one"],
+        &vault
+    )
+    .status
+    .success());
 
     let first = run_json(
         &["classify", "scan", "--now-ms", "1700000000000", "--json"],
@@ -505,9 +534,12 @@ fn classify_growth_newly_exposed_and_staleness() {
         &src.join("docs/new_lead.txt"),
         "new lead: newlead@example.com\n",
     );
-    assert!(run_bin(&["backup", src.to_str().expect("utf8"), "--tag", "two"], &vault)
-        .status
-        .success());
+    assert!(run_bin(
+        &["backup", src.to_str().expect("utf8"), "--tag", "two"],
+        &vault
+    )
+    .status
+    .success());
     // A newer snapshot exists -> status is stale until re-scanned.
     let stale_status = run_json(&["classify", "status", "--json"], &vault);
     assert_eq!(stale_status["state"], "stale", "{stale_status}");
@@ -517,7 +549,10 @@ fn classify_growth_newly_exposed_and_staleness() {
         &vault,
     );
     let second_text = String::from_utf8_lossy(&second_out.stdout).into_owned();
-    assert!(!second_text.contains("newlead@example.com"), "{second_text}");
+    assert!(
+        !second_text.contains("newlead@example.com"),
+        "{second_text}"
+    );
     let second = json_output(&second_out);
     let newly = second["newly_exposed"].as_array().expect("newly exposed");
     assert!(
@@ -533,11 +568,16 @@ fn classify_growth_newly_exposed_and_staleness() {
     assert_eq!(report["history"].as_array().map(Vec::len), Some(2));
     assert_eq!(report["growth"]["previous_findings"], first_findings);
     assert!(report["growth"]["delta_findings"].as_i64().expect("delta") > 0);
-    assert!(report["growth"]["delta_by_category"]["pii"]
-        .as_i64()
-        .expect("delta pii")
-        >= 1);
-    assert!(!report["newly_exposed"].as_array().expect("newly").is_empty());
+    assert!(
+        report["growth"]["delta_by_category"]["pii"]
+            .as_i64()
+            .expect("delta pii")
+            >= 1
+    );
+    assert!(!report["newly_exposed"]
+        .as_array()
+        .expect("newly")
+        .is_empty());
 
     // Fresh again after scanning the latest snapshot.
     let status = run_json(&["classify", "status", "--json"], &vault);
@@ -569,7 +609,10 @@ fn classify_live_path_custom_rules_and_custom_redaction() {
     let _guard = Guard(work.clone());
     let vault = work.join("vault");
     let live = work.join("live");
-    write(&live.join("emp.txt"), "employee EMP-12345 on BLUEFIN launch\n");
+    write(
+        &live.join("emp.txt"),
+        "employee EMP-12345 on BLUEFIN launch\n",
+    );
     write(&live.join("clean.txt"), "ordinary project notes\n");
     assert!(run_bin(&["init"], &vault).status.success());
     write(
@@ -633,12 +676,21 @@ fn classify_live_path_custom_rules_and_custom_redaction() {
     assert_eq!(status["state"], "fresh");
 
     let redact = run_json(
-        &["classify", "redact", "--json", "--text", "EMP-12345 BLUEFIN"],
+        &[
+            "classify",
+            "redact",
+            "--json",
+            "--text",
+            "EMP-12345 BLUEFIN",
+        ],
         &vault,
     );
     let text = redact["text"].as_str().expect("text");
     assert!(text.contains("[REDACTED:custom:employee_id]"), "{text}");
-    assert!(text.contains("[REDACTED:custom:project_codename]"), "{text}");
+    assert!(
+        text.contains("[REDACTED:custom:project_codename]"),
+        "{text}"
+    );
     assert!(!text.contains("EMP-12345"));
     assert!(!text.to_ascii_lowercase().contains("bluefin"));
 }
@@ -706,7 +758,10 @@ fn classify_scan_through_daemon_ipc() {
         if count >= 2 {
             break;
         }
-        assert!(Instant::now() < deadline, "daemon never took its startup snapshot");
+        assert!(
+            Instant::now() < deadline,
+            "daemon never took its startup snapshot"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 

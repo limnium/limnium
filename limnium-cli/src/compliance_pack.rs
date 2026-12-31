@@ -2018,6 +2018,7 @@ mod tests {
                 trusted_signers: 0,
             },
             recovery: crate::compliance::DrillEvidence::default(),
+            classification: crate::compliance::ClassificationEvidence::default(),
         }
     }
 }

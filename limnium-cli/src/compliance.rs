@@ -290,7 +290,6 @@ pub struct ComplianceEvidence {
     pub holds: HoldsEvidence,
     pub integrity: IntegrityEvidence,
     #[serde(default)]
-    #[serde(default)]
     pub recovery: DrillEvidence,
     #[serde(default)]
     pub classification: ClassificationEvidence,

@@ -1085,7 +1085,7 @@ pub fn save_alerts(vault_dir: &Path, alerts: &[AlertRecord]) -> Result<()> {
 /// # Errors
 ///
 /// Returns I/O or JSON errors from [`save_alerts`].
-pub fn record_alert_event(vault_dir: &Path, event: AlertEvent, now_ms: u64) -> Result<()> {
+pub fn record_alert_event(vault_dir: &Path, event: &AlertEvent, now_ms: u64) -> Result<()> {
     let mut alerts = load_alerts(vault_dir);
     push_alert(&mut alerts, event.to_record(now_ms));
     save_alerts(vault_dir, &alerts)
