@@ -875,6 +875,61 @@ Credentials (`daemon.json`, `providers.json`, private keys) are never
 copied. Details, set layout, and threat-model assumptions:
 [`docs/air-gap.md`](docs/air-gap.md).
 
+### Resilience orchestration: clean room, canaries, 3-2-1-1-0, attested drills (#297)
+
+`limnium cleanroom run` restores a snapshot into an owner-only isolated
+sandbox (or prepares a network-disabled QEMU/container launch plan),
+verifies drift and ransomware artifacts, optionally runs a drill, tears
+down, and reports. `limnium canary plant|scan` detects ransomware canary
+violations and delta anomalies, raises `ransomware_suspected` / `anomaly`
+alerts, recommends a clean recovery snapshot, and quarantines compromised
+snapshots with legal-hold pinning. `limnium immutable status|preset|
+verify-media|rotate-media|roundtrip|runbook|lock` orchestrates the
+3-2-1-1-0 model (offline media + Object Lock + independent copy), and
+`limnium drill --attest` produces signed RTO/RPO evidence with JSON
+Schema, trend history, SLA alerts, and a compliance `recovery.drill`
+check.
+
+```sh
+limnium cleanroom run 42 --network none --attest --signing-key signer.pem --out drill.json --markdown drill.md
+limnium canary plant ~/Documents --count 4
+limnium canary scan --seq 42 --quarantine
+limnium immutable status
+limnium immutable roundtrip --to /Volumes/OFFSITE
+limnium drill 42 --attest --signing-key signer.pem --out report.json --markdown report.md
+limnium drill --verify report.json --trend --schema
+```
+
+Details: [`docs/resilience.md`](docs/resilience.md).
+
+### Identity and configuration recovery (#298)
+
+`limnium identity add|backup|inventory|plan|restore|verify-audit` performs
+read-only, redacted export of Active Directory/LDAP, Entra ID/Graph,
+Okta, and Google Workspace Directory with change deltas and tombstones,
+byte-identical export restore, and guarded Graph apply behind a plan
+confirmation token. `limnium config add|backup|inventory|graph|plan|
+restore|verify-audit` snapshots Git repositories (bare mirrors, LFS
+pointers), seals SSH/GPG keys, certificates, ACME configs, and KMS
+metadata, inventories certificate expiry, builds a service dependency
+graph, and restores in dependency order (identity → secrets →
+certificates → config → data) with partial restore and a hash-chained
+audit log.
+
+```sh
+limnium identity add --id entra --kind entra --token-ref file:/secure/graph.token
+limnium identity backup --id entra
+limnium identity plan --id entra --to /restore/identity --out plan.json
+limnium identity restore --id entra --plan plan.json --confirm <plan_id>
+limnium config add --id repo --kind git --path ~/src/payments
+limnium config backup
+limnium config graph
+limnium config plan --to /restore --out plan.json
+limnium config restore --plan plan.json --confirm <plan_id>
+```
+
+Details: [`docs/identity-recovery.md`](docs/identity-recovery.md).
+
 ### Read-only WebDAV snapshot mount and transfer limits (#97)
 
 `limnium serve --webdav` exposes every snapshot and every recorded file

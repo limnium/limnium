@@ -35,6 +35,7 @@ signing do.
 | `integrity.worm`      | `worm-lock.json` + policy `worm`                       | lock mode, active/expired locks, audit-chain entry and signed-entry counts, chain validity, legacy flag, head hash, warnings |
 | `integrity.anchor`    | `catalog.anchor.json` + `catalog.json`                 | presence, rollback status (`fresh`/`ahead`/`rollback`/`modified`), signature validity, signer, digests, counts |
 | `integrity.trusted_signers` | `keys/signers.json`                             | number of pinned trusted signer keys |
+| `recovery` | `drills/trend.json` | attested restore drills recorded: latest snapshot/pass, SLA breaches, signed runs (see [`docs/resilience.md`](resilience.md)) |
 
 ### Checks
 
@@ -52,6 +53,7 @@ and a human detail; `overall` is the worst status.
 | `integrity.worm`          | object-lock retention active with no audit warnings | retention off (local append-only guard only) or audit warnings present | — |
 | `rpo.target`              | newest snapshot within one RPO, no gap wider than two RPOs | newest snapshot older than one RPO | no snapshots, or `at_risk` |
 | `snapshots.signed`        | every in-period snapshot carries a manifest signature | no snapshots in the period, none signed, or only some signed | — |
+| `recovery.drill`          | the latest attested drill passed with no SLA breaches | no attested drill recorded (`limnium drill --attest`) | the latest drill failed or breached its RTO/RPO target |
 
 ## Signing and verification
 
@@ -101,7 +103,7 @@ up as drift with an intact signature.
 
 * It restates vault evidence at generation time; it is not an
   independent audit.
-* It does not verify restore correctness — run `limnium drill`.
+* It reports attested drill outcomes from `drills/trend.json` but does not run a drill itself — run `limnium drill --attest`.
 * It does not attest provider-side state beyond the local ledger and
   anchor; pair it with `limnium worm audit` and offsite anchor copies.
 * An unsigned report carries no authenticity; always `--sign` and

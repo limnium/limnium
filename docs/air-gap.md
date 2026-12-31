@@ -146,3 +146,10 @@ needs the exclusive vault lock, so run it while `limniumd` is stopped.
   rotation only removes complete `Limnium-Export-*` sets.
 * **Malicious set**: `export verify` never trusts the set's own claim;
   it recomputes every digest and re-verifies drops from the bytes.
+
+
+## 3-2-1-1-0 orchestration and byte-identical round-trip (#297)
+
+`limnium immutable status|verify-media|rotate-media|roundtrip|runbook`
+composes this export workflow with Object Lock presets and the
+restore-from-airgap clean room; see [`docs/resilience.md`](resilience.md).

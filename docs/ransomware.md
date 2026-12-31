@@ -453,3 +453,11 @@ window and cannot be reclaimed early. Scan a restored target and the
   the local WORM ledger chain.
 * `limnium worm sync-manifests` is an explicit operator command; the
   routine `cloud_sync` path stays slabs-only per the cost-honesty law.
+
+
+## Resilience orchestration (#297)
+
+Canaries/honeytokens, compromised-snapshot detection, quarantine
+(`limnium canary`, `limnium quarantine`), clean-room recovery
+(`limnium cleanroom`), 3-2-1-1-0 immutable copies, and attested drills
+are documented in [`docs/resilience.md`](resilience.md).

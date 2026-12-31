@@ -249,6 +249,22 @@ pub struct IntegrityEvidence {
     pub trusted_signers: usize,
 }
 
+/// Attested restore-drill evidence from `<vault>/drills/trend.json` (#297).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrillEvidence {
+    pub drills_recorded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_recorded_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_snapshot: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_passed: Option<bool>,
+    #[serde(default)]
+    pub sla_breaches: usize,
+    #[serde(default)]
+    pub signed_runs: usize,
+}
+
 /// Everything the checks were derived from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ComplianceEvidence {
@@ -257,6 +273,8 @@ pub struct ComplianceEvidence {
     pub rpo: RpoEvidence,
     pub holds: HoldsEvidence,
     pub integrity: IntegrityEvidence,
+    #[serde(default)]
+    pub recovery: DrillEvidence,
 }
 
 /// A signed compliance report document.
@@ -338,12 +356,14 @@ pub fn build_report(
     let rpo = rpo_evidence(policy.schedule.rpo_secs, &snapshots, now_ms);
     let holds = holds_evidence(vault_dir, &head.snapshots)?;
     let integrity = integrity_evidence(vault_dir, policy, now_ms, &head)?;
+    let recovery = drill_evidence(vault_dir);
     let evidence = ComplianceEvidence {
         policy: policy_evidence,
         snapshots,
         rpo,
         holds,
         integrity,
+        recovery,
     };
     let checks = evaluate_checks(&evidence, resolved.source);
     let overall = overall_status(&checks);
@@ -446,6 +466,21 @@ fn holds_evidence(
         holds,
         holds_missing_snapshot,
     })
+}
+
+fn drill_evidence(vault_dir: &Path) -> DrillEvidence {
+    let Ok(trend) = limnium_core::resilience::load_trend(vault_dir) else {
+        return DrillEvidence::default();
+    };
+    let summary = limnium_core::resilience::trend_summary(&trend);
+    DrillEvidence {
+        drills_recorded: summary.runs,
+        latest_recorded_ms: summary.latest_recorded_ms,
+        latest_snapshot: summary.latest_snapshot,
+        latest_passed: summary.latest_passed,
+        sla_breaches: summary.sla_breaches,
+        signed_runs: summary.signed_runs,
+    }
 }
 
 fn integrity_evidence(
@@ -690,7 +725,40 @@ fn evaluate_checks(evidence: &ComplianceEvidence, origin: PolicyOrigin) -> Vec<C
     checks.push(integrity_worm_check(integrity));
     checks.push(rpo_check(&evidence.rpo, &evidence.snapshots));
     checks.push(snapshots_signed_check(&evidence.snapshots));
+    checks.push(recovery_drill_check(&evidence.recovery));
     checks
+}
+
+fn recovery_drill_check(recovery: &DrillEvidence) -> ComplianceCheck {
+    let title = "An attested restore drill verifies recovery within SLA";
+    if recovery.drills_recorded == 0 {
+        return check(
+            "recovery.drill",
+            title,
+            CheckStatus::Warn,
+            "no attested restore drill recorded; run `limnium drill --attest --signing-key <key.pem>`"
+                .to_string(),
+        );
+    }
+    let latest = format!(
+        "{} drill(s), latest snapshot {}, latest {}, {} SLA breach(es), {} signed run(s)",
+        recovery.drills_recorded,
+        recovery
+            .latest_snapshot
+            .map_or_else(|| "n/a".to_string(), |seq| format!("#{seq}")),
+        if recovery.latest_passed == Some(true) {
+            "passed"
+        } else {
+            "FAILED"
+        },
+        recovery.sla_breaches,
+        recovery.signed_runs
+    );
+    if recovery.latest_passed == Some(true) && recovery.sla_breaches == 0 {
+        check("recovery.drill", title, CheckStatus::Pass, latest)
+    } else {
+        check("recovery.drill", title, CheckStatus::Fail, latest)
+    }
 }
 
 fn integrity_verify_check(integrity: &IntegrityEvidence) -> ComplianceCheck {
@@ -1407,6 +1475,29 @@ pub fn report_lines(report: &ComplianceReport) -> Vec<(u8, String)> {
             report.evidence.integrity.trusted_signers
         ),
     ));
+    lines.push((3, "Recovery drills".to_string()));
+    let drill = &report.evidence.recovery;
+    if drill.drills_recorded == 0 {
+        lines.push((0, "No attested restore drill recorded yet.".to_string()));
+    } else {
+        lines.push((
+            0,
+            format!(
+                "{} drill(s) · latest snapshot {} · latest {} · {} SLA breach(es) · {} signed run(s)",
+                drill.drills_recorded,
+                drill
+                    .latest_snapshot
+                    .map_or_else(|| "n/a".to_string(), |seq| format!("#{seq}")),
+                if drill.latest_passed == Some(true) {
+                    "passed"
+                } else {
+                    "FAILED"
+                },
+                drill.sla_breaches,
+                drill.signed_runs
+            ),
+        ));
+    }
     lines.push((2, "What this report does not claim".to_string()));
     for note in [
         "It restates vault evidence at the generation time; it is not an independent audit.",

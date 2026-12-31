@@ -69,12 +69,21 @@ pub enum AlertKind {
     /// locators, or was refused by its budget / an unsupported scheme
     /// (#271); `details.class` carries the `RemoteErrorClass`.
     RemoteReadFailure,
+    /// Canary/honeytoken or ransomware indicators were detected in a
+    /// snapshot or restored tree (#297); `details.recommended_recovery_seq`
+    /// names the clean recovery snapshot.
+    RansomwareSuspected,
+    /// Snapshot-delta anomaly detectors fired without ransomware
+    /// indicators (#297).
+    Anomaly,
+    /// An attested restore drill breached its RTO/RPO target (#297).
+    SlaBreach,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 15] = [
+    pub const ALL: [AlertKind; 18] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -89,6 +98,9 @@ impl AlertKind {
         AlertKind::HookFailure,
         AlertKind::ExportFailure,
         AlertKind::RemoteReadFailure,
+        AlertKind::RansomwareSuspected,
+        AlertKind::Anomaly,
+        AlertKind::SlaBreach,
         AlertKind::Test,
     ];
 
@@ -110,6 +122,9 @@ impl AlertKind {
             AlertKind::HookFailure => "hook_failure",
             AlertKind::ExportFailure => "export_failure",
             AlertKind::RemoteReadFailure => "remote_read_failure",
+            AlertKind::RansomwareSuspected => "ransomware_suspected",
+            AlertKind::Anomaly => "anomaly",
+            AlertKind::SlaBreach => "sla_breach",
             AlertKind::Test => "test",
         }
     }
@@ -132,6 +147,9 @@ impl AlertKind {
             AlertKind::HookFailure => "Snapshot hook failed",
             AlertKind::ExportFailure => "Export failed",
             AlertKind::RemoteReadFailure => "Remote read failed",
+            AlertKind::RansomwareSuspected => "Ransomware suspected",
+            AlertKind::Anomaly => "Backup anomaly detected",
+            AlertKind::SlaBreach => "Recovery SLA breach",
             AlertKind::Test => "Test alert",
         }
     }
@@ -149,7 +167,8 @@ impl AlertKind {
             }
             "at_risk" | "atrisk" | "rpo" => Some(AlertKind::AtRisk),
             "low_space" | "lowspace" | "disk_full" => Some(AlertKind::LowSpace),
-            "audit_anomaly" | "audit" | "anomaly" => Some(AlertKind::AuditAnomaly),
+            "audit_anomaly" | "audit" => Some(AlertKind::AuditAnomaly),
+            "anomaly" | "backup_anomaly" => Some(AlertKind::Anomaly),
             "duplicates_found" | "duplicates" | "duplicate" | "duplicates_monitor" => {
                 Some(AlertKind::DuplicatesFound)
             }
@@ -163,6 +182,10 @@ impl AlertKind {
             "remote_read_failure" | "remote_read" | "remote" | "locator" | "failover" => {
                 Some(AlertKind::RemoteReadFailure)
             }
+            "ransomware_suspected" | "ransomware" | "canary" | "canary_violation" => {
+                Some(AlertKind::RansomwareSuspected)
+            }
+            "sla_breach" | "sla" | "rto_breach" | "rpo_breach" => Some(AlertKind::SlaBreach),
             "test" => Some(AlertKind::Test),
             _ => None,
         }
@@ -578,6 +601,9 @@ const fn is_failure_kind(kind: AlertKind) -> bool {
             | AlertKind::PorFailure
             | AlertKind::AnchorRollback
             | AlertKind::RemoteReadFailure
+            | AlertKind::RansomwareSuspected
+            | AlertKind::Anomaly
+            | AlertKind::SlaBreach
     )
 }
 
@@ -1096,7 +1122,13 @@ mod tests {
             AlertKind::parse("Snapshot-Failure"),
             Some(AlertKind::SnapshotFailure)
         );
-        assert_eq!(AlertKind::parse("anomaly"), Some(AlertKind::AuditAnomaly));
+        assert_eq!(AlertKind::parse("audit"), Some(AlertKind::AuditAnomaly));
+        assert_eq!(AlertKind::parse("anomaly"), Some(AlertKind::Anomaly));
+        assert_eq!(
+            AlertKind::parse("ransomware"),
+            Some(AlertKind::RansomwareSuspected)
+        );
+        assert_eq!(AlertKind::parse("sla"), Some(AlertKind::SlaBreach));
         assert_eq!(
             AlertKind::parse("duplicates_found"),
             Some(AlertKind::DuplicatesFound)
