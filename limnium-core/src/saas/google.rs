@@ -50,6 +50,9 @@ pub(crate) fn sync(
             "drive" => client.sync_drive(state, plan, now_ms)?,
             "gmail" => client.sync_gmail(state, plan, now_ms)?,
             "calendar" => client.sync_calendar(state, plan, now_ms)?,
+            "contacts" => client.sync_contacts(state, plan, now_ms)?,
+            "chat" => client.sync_chat(state, plan, now_ms)?,
+            "admin" => client.sync_admin(plan)?,
             other => {
                 return Err(SourceError::Config(format!(
                     "unsupported Google Workspace service `{other}`"
@@ -184,12 +187,51 @@ impl GoogleClient {
         ))
     }
 
+    fn drive_shared_drives(&self, plan: &mut MirrorPlan) -> Result<(), SourceError> {
+        let fields = "nextPageToken,drives(id,name,createdTime)";
+        let mut drives = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{}?pageSize=100&fields={}",
+                join_url(self.endpoint.drive_base(), "drives"),
+                oauth::url_encode(fields),
+            );
+            if let Some(token) = &page_token {
+                let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+            }
+            let value = self.http.get_json("Google Drive drives.list", &url)?;
+            if let Some(items) = value.get("drives").and_then(Value::as_array) {
+                drives.extend(items.iter().cloned());
+            }
+            page_token = value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                drives.sort_by(|a, b| {
+                    a.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+                });
+                plan.write_json("_limnium/drive/shared_drives.json", &drives)?;
+                return Ok(());
+            }
+        }
+        Err(SourceError::Protocol(
+            "Google Drive drives.list pagination did not terminate".to_string(),
+        ))
+    }
+
     fn sync_drive(
         &self,
         state: &mut SourceState,
         plan: &mut MirrorPlan,
         now_ms: u64,
     ) -> Result<(), SourceError> {
+        self.drive_shared_drives(plan)?;
         let Some(cursor) = state.drive_cursor.clone() else {
             // Fetch the start token before listing so changes that land
             // during the initial listing are picked up by the next delta.
@@ -213,6 +255,10 @@ impl GoogleClient {
             if change.removed {
                 let fallback = format!("drive/{}", sanitize_component(&change.file_id));
                 state.remove_item(plan, &key, "drive", &change.file_id, &fallback, now_ms)?;
+                let metadata_path = drive_metadata_path(&change.file_id);
+                if plan.root().join(&metadata_path).exists() {
+                    state.delete_path(plan, "drive", &change.file_id, &metadata_path, now_ms)?;
+                }
             } else if let Some(file) = &change.file {
                 if is_drive_directory(file) {
                     continue;
@@ -269,6 +315,7 @@ impl GoogleClient {
             }
         }
         plan.write(&path, &bytes)?;
+        self.drive_write_metadata(file, &path, plan)?;
         state.items.insert(
             key,
             SourceItemState {
@@ -277,6 +324,48 @@ impl GoogleClient {
                 etag: file.modified_time.clone(),
             },
         );
+        Ok(())
+    }
+
+    fn drive_write_metadata(
+        &self,
+        file: &DriveFile,
+        stored_path: &str,
+        plan: &mut MirrorPlan,
+    ) -> Result<(), SourceError> {
+        let permissions_url = format!(
+            "{}?fields=permissions(id,type,role,emailAddress,domain)",
+            join_url(
+                self.endpoint.drive_base(),
+                &format!("files/{}/permissions", oauth::url_encode(&file.id)),
+            ),
+        );
+        let permissions = self
+            .http
+            .get_json("Google Drive permissions", &permissions_url)?;
+        let revisions_url = format!(
+            "{}?fields=revisions(id,modifiedTime,size,lastModifyingUser)",
+            join_url(
+                self.endpoint.drive_base(),
+                &format!("files/{}/revisions", oauth::url_encode(&file.id)),
+            ),
+        );
+        let revisions = self
+            .http
+            .get_json("Google Drive revisions", &revisions_url)?;
+        let metadata_path = drive_metadata_path(&file.id);
+        plan.write_json(
+            &metadata_path,
+            &serde_json::json!({
+                "file_id": file.id,
+                "stored_path": stored_path,
+                "name": file.name,
+                "mime_type": file.mime_type,
+                "drive_id": file.drive_id,
+                "permissions": permissions.get("permissions").cloned().unwrap_or(Value::Null),
+                "revisions": revisions.get("revisions").cloned().unwrap_or(Value::Null),
+            }),
+        )?;
         Ok(())
     }
 
@@ -416,6 +505,62 @@ impl GoogleClient {
             .map_err(|error| SourceError::Protocol(format!("Gmail message JSON: {error}")))
     }
 
+    fn gmail_fetch_full(&self, id: &str) -> Result<Value, SourceError> {
+        let url = format!(
+            "{}/users/me/messages/{}?format=full",
+            self.endpoint.gmail_base(),
+            oauth::url_encode(id),
+        );
+        self.http.get_json("Gmail messages.get full", &url)
+    }
+
+    fn gmail_thread(&self, thread_id: &str, plan: &mut MirrorPlan) -> Result<(), SourceError> {
+        if thread_id.is_empty() {
+            return Ok(());
+        }
+        let url = format!(
+            "{}/users/me/threads/{}?format=metadata",
+            self.endpoint.gmail_base(),
+            oauth::url_encode(thread_id),
+        );
+        let value = self.http.get_json("Gmail threads.get", &url)?;
+        plan.write_json(
+            &format!("gmail/threads/{}.json", sanitize_component(thread_id)),
+            &value,
+        )?;
+        Ok(())
+    }
+
+    fn gmail_attachment(
+        &self,
+        message_id: &str,
+        attachment: &GmailAttachmentMetadata,
+    ) -> Result<Vec<u8>, SourceError> {
+        let url = format!(
+            "{}/users/me/messages/{}/attachments/{}",
+            self.endpoint.gmail_base(),
+            oauth::url_encode(message_id),
+            oauth::url_encode(&attachment.attachment_id),
+        );
+        let value = self.http.get_json("Gmail attachments.get", &url)?;
+        let data = value
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| {
+                SourceError::Protocol(format!(
+                    "Gmail attachment `{}` has no data payload",
+                    attachment.attachment_id
+                ))
+            })?;
+        base64url_decode(data).ok_or_else(|| {
+            SourceError::Protocol(format!(
+                "Gmail attachment `{}` data is not base64url",
+                attachment.attachment_id
+            ))
+        })
+    }
+
     #[allow(clippy::too_many_lines)]
     fn gmail_store_message(
         &self,
@@ -423,10 +568,11 @@ impl GoogleClient {
         labels: &BTreeMap<String, String>,
         state: &mut SourceState,
         plan: &mut MirrorPlan,
-    ) -> Result<bool, SourceError> {
+        now_ms: u64,
+    ) -> Result<Vec<String>, SourceError> {
         let message = match self.gmail_fetch_message(id) {
             Ok(message) => message,
-            Err(SourceError::NotFound(_)) => return Ok(false),
+            Err(SourceError::NotFound(_)) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
         let raw = message
@@ -449,6 +595,63 @@ impl GoogleClient {
             .map(|label| labels.get(label).cloned().unwrap_or_else(|| label.clone()))
             .collect();
         resolved_labels.sort();
+        let full = self.gmail_fetch_full(id).unwrap_or(Value::Null);
+        let mut attachment_parts = Vec::new();
+        collect_gmail_attachments(
+            full.get("payload").unwrap_or(&Value::Null),
+            &mut attachment_parts,
+        );
+        attachment_parts.sort_by(|a, b| a.attachment_id.cmp(&b.attachment_id));
+        let mut attachments = Vec::new();
+        let mut seen_keys = BTreeSet::new();
+        let mut keys = vec![format!("gmail:{id}")];
+        seen_keys.insert(format!("gmail:{id}"));
+        for mut attachment in attachment_parts {
+            let filename = if attachment.filename.is_empty() {
+                attachment.attachment_id.clone()
+            } else {
+                attachment.filename.clone()
+            };
+            let stored_path = format!(
+                "gmail/attachments/{}/{}",
+                component,
+                sanitize_component(&filename)
+            );
+            let data = match self.gmail_attachment(id, &attachment) {
+                Ok(data) => data,
+                Err(SourceError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            attachment.stored_path.clone_from(&stored_path);
+            attachment.size = u64::try_from(data.len()).unwrap_or(attachment.size);
+            let att_key = format!("gmail:{id}:attachment:{}", attachment.attachment_id);
+            plan.write(&stored_path, &data)?;
+            state.items.insert(
+                att_key.clone(),
+                SourceItemState {
+                    path: stored_path.clone(),
+                    size: attachment.size,
+                    etag: Some(attachment.attachment_id.clone()),
+                },
+            );
+            seen_keys.insert(att_key.clone());
+            keys.push(att_key);
+            attachments.push(attachment);
+        }
+        // Attachment deletions are detected when a message is re-read.
+        let prefix = format!("gmail:{id}:attachment:");
+        let obsolete: Vec<String> = state
+            .items
+            .keys()
+            .filter(|key| key.starts_with(&prefix) && !seen_keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in obsolete {
+            if let Some(item) = state.items.remove(&key) {
+                let att_id = key.rsplit(':').next().unwrap_or(&key).to_string();
+                state.delete_path(plan, "gmail", &att_id, &item.path, now_ms)?;
+            }
+        }
         plan.write(&eml_path, &bytes)?;
         plan.write_json(
             &metadata_path,
@@ -461,8 +664,10 @@ impl GoogleClient {
                 snippet: message.snippet.clone(),
                 history_id: message.history_id.clone(),
                 stored_path: eml_path.clone(),
+                attachments,
             },
         )?;
+        self.gmail_thread(&message.thread_id, plan)?;
         state.items.insert(
             format!("gmail:{id}"),
             SourceItemState {
@@ -471,7 +676,7 @@ impl GoogleClient {
                 etag: message.history_id.clone(),
             },
         );
-        Ok(true)
+        Ok(keys)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -489,8 +694,8 @@ impl GoogleClient {
             let ids = self.gmail_list_message_ids()?;
             let mut seen = BTreeSet::new();
             for id in &ids {
-                if self.gmail_store_message(id, &label_names, state, plan)? {
-                    seen.insert(format!("gmail:{id}"));
+                for key in self.gmail_store_message(id, &label_names, state, plan, now_ms)? {
+                    seen.insert(key);
                 }
             }
             state.remove_stale_items(plan, "gmail", "gmail:", &seen, now_ms)?;
@@ -501,7 +706,7 @@ impl GoogleClient {
         match self.gmail_history(&cursor) {
             Ok((added, deleted, history_id)) => {
                 for id in &added {
-                    self.gmail_store_message(id, &label_names, state, plan)?;
+                    self.gmail_store_message(id, &label_names, state, plan, now_ms)?;
                 }
                 for id in &deleted {
                     gmail_delete_message(id, state, plan, now_ms)?;
@@ -516,8 +721,8 @@ impl GoogleClient {
                 let ids = self.gmail_list_message_ids()?;
                 let mut seen = BTreeSet::new();
                 for id in &ids {
-                    if self.gmail_store_message(id, &label_names, state, plan)? {
-                        seen.insert(format!("gmail:{id}"));
+                    for key in self.gmail_store_message(id, &label_names, state, plan, now_ms)? {
+                        seen.insert(key);
                     }
                 }
                 state.remove_stale_items(plan, "gmail", "gmail:", &seen, now_ms)?;
@@ -620,6 +825,419 @@ impl GoogleClient {
         }
         Ok(())
     }
+
+    // -----------------------------------------------------------------
+    // Contacts (People API), Chat, and Admin directory metadata
+    // -----------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_contacts(
+        &self,
+        state: &mut SourceState,
+        plan: &mut MirrorPlan,
+        now_ms: u64,
+    ) -> Result<(), SourceError> {
+        let mut people = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut terminated = false;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{}?personFields=names,emailAddresses,phoneNumbers,organizations&pageSize=1000",
+                join_url(self.endpoint.people_base(), "people/me/connections"),
+            );
+            if let Some(token) = &page_token {
+                let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+            }
+            let value = self.http.get_json("Google Contacts connections", &url)?;
+            if let Some(items) = value.get("connections").and_then(Value::as_array) {
+                people.extend(items.iter().cloned());
+            }
+            page_token = value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err(SourceError::Protocol(
+                "Google Contacts pagination did not terminate".to_string(),
+            ));
+        }
+        people.sort_by(|a, b| {
+            a.get("resourceName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("resourceName").and_then(Value::as_str).unwrap_or(""))
+        });
+        let mut seen = BTreeSet::new();
+        for person in &people {
+            let resource = person
+                .get("resourceName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = resource.strip_prefix("people/").unwrap_or(resource);
+            if id.is_empty() {
+                continue;
+            }
+            let key = format!("contacts:{id}");
+            let json_path = format!("contacts/{}.json", sanitize_component(id));
+            let vcf_path = format!("contacts/{}.vcf", sanitize_component(id));
+            let etag = person
+                .get("etag")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            super::store_json_unchanged_aware(
+                state,
+                plan,
+                "contacts",
+                &key,
+                id,
+                &json_path,
+                person,
+                etag.clone(),
+                now_ms,
+            )?;
+            let vcf = render_contact_vcf(person);
+            super::store_unchanged_aware(
+                state,
+                plan,
+                "contacts",
+                &format!("contacts-vcf:{id}"),
+                id,
+                &vcf_path,
+                vcf.as_bytes(),
+                etag,
+                now_ms,
+            )?;
+            seen.insert(key);
+            seen.insert(format!("contacts-vcf:{id}"));
+        }
+        plan.write_json("contacts/contacts.json", &people)?;
+        super::prune_prefix(state, plan, "contacts", "contacts:", &seen, now_ms)?;
+        super::prune_prefix(state, plan, "contacts", "contacts-vcf:", &seen, now_ms)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_chat(
+        &self,
+        state: &mut SourceState,
+        plan: &mut MirrorPlan,
+        now_ms: u64,
+    ) -> Result<(), SourceError> {
+        let mut spaces = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut terminated = false;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{}?pageSize=1000",
+                join_url(self.endpoint.chat_base(), "spaces"),
+            );
+            if let Some(token) = &page_token {
+                let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+            }
+            let value = self.http.get_json("Google Chat spaces", &url)?;
+            if let Some(items) = value.get("spaces").and_then(Value::as_array) {
+                spaces.extend(items.iter().cloned());
+            }
+            page_token = value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err(SourceError::Protocol(
+                "Google Chat spaces pagination did not terminate".to_string(),
+            ));
+        }
+        spaces.sort_by(|a, b| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+        });
+        plan.write_json("chat/spaces.json", &spaces)?;
+        let mut listed_spaces = BTreeSet::new();
+        for space in &spaces {
+            let Some(name) = space
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            listed_spaces.insert(name.to_string());
+            let space_component = sanitize_component(name);
+            let mut messages = Vec::new();
+            let mut msg_token: Option<String> = None;
+            let mut msg_terminated = false;
+            for _ in 0..MAX_PAGES {
+                let mut url = format!(
+                    "{}?pageSize=1000",
+                    join_url(self.endpoint.chat_base(), &format!("{name}/messages")),
+                );
+                if let Some(token) = &msg_token {
+                    let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+                }
+                let value = self
+                    .http
+                    .get_json(&format!("Google Chat messages ({name})"), &url)?;
+                if let Some(items) = value.get("messages").and_then(Value::as_array) {
+                    messages.extend(items.iter().cloned());
+                }
+                msg_token = value
+                    .get("nextPageToken")
+                    .and_then(Value::as_str)
+                    .filter(|token| !token.is_empty())
+                    .map(str::to_string);
+                if msg_token.is_none() {
+                    msg_terminated = true;
+                    break;
+                }
+            }
+            if !msg_terminated {
+                return Err(SourceError::Protocol(format!(
+                    "Google Chat messages pagination did not terminate for `{name}`"
+                )));
+            }
+            messages.sort_by(|a, b| {
+                a.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(b.get("name").and_then(Value::as_str).unwrap_or(""))
+            });
+            let mut seen = BTreeSet::new();
+            for message in &messages {
+                let Some(message_name) = message
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let msg_id = message_name.rsplit('/').next().unwrap_or(message_name);
+                let key = format!("chat:{name}:{msg_id}");
+                let path = format!("chat/{space_component}/{}.json", sanitize_component(msg_id));
+                super::store_json_unchanged_aware(
+                    state,
+                    plan,
+                    "chat",
+                    &key,
+                    msg_id,
+                    &path,
+                    message,
+                    message
+                        .get("createTime")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    now_ms,
+                )?;
+                seen.insert(key);
+            }
+            super::prune_prefix(state, plan, "chat", &format!("chat:{name}:"), &seen, now_ms)?;
+        }
+        // Remove messages belonging to spaces that disappeared.
+        let stale_spaces: Vec<String> = state
+            .items
+            .keys()
+            .filter_map(|key| {
+                key.strip_prefix("chat:")
+                    .and_then(|rest| rest.rsplit_once(':'))
+                    .map(|(space, _)| space.to_string())
+            })
+            .filter(|space| !listed_spaces.contains(space))
+            .collect();
+        for space in stale_spaces {
+            let prefix = format!("chat:{space}:");
+            let keys: Vec<String> = state
+                .items
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(item) = state.items.remove(&key) {
+                    let msg_id = key.rsplit(':').next().unwrap_or(&key).to_string();
+                    state.delete_path(plan, "chat", &msg_id, &item.path, now_ms)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_admin(&self, plan: &mut MirrorPlan) -> Result<(), SourceError> {
+        let mut users = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut terminated = false;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{}?customer=my_customer&maxResults=200",
+                join_url(self.endpoint.admin_base(), "users"),
+            );
+            if let Some(token) = &page_token {
+                let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+            }
+            let value = self.http.get_json("Google Admin users", &url)?;
+            if let Some(items) = value.get("users").and_then(Value::as_array) {
+                users.extend(items.iter().cloned());
+            }
+            page_token = value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err(SourceError::Protocol(
+                "Google Admin users pagination did not terminate".to_string(),
+            ));
+        }
+        users.sort_by(|a, b| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        plan.write_json("admin/users.json", &users)?;
+
+        let mut groups = Vec::new();
+        let mut page_token: Option<String> = None;
+        let mut terminated = false;
+        for _ in 0..MAX_PAGES {
+            let mut url = format!(
+                "{}?customer=my_customer&maxResults=200",
+                join_url(self.endpoint.admin_base(), "groups"),
+            );
+            if let Some(token) = &page_token {
+                let _ = write!(url, "&pageToken={}", oauth::url_encode(token));
+            }
+            let value = self.http.get_json("Google Admin groups", &url)?;
+            if let Some(items) = value.get("groups").and_then(Value::as_array) {
+                groups.extend(items.iter().cloned());
+            }
+            page_token = value
+                .get("nextPageToken")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string);
+            if page_token.is_none() {
+                terminated = true;
+                break;
+            }
+        }
+        if !terminated {
+            return Err(SourceError::Protocol(
+                "Google Admin groups pagination did not terminate".to_string(),
+            ));
+        }
+        groups.sort_by(|a, b| {
+            a.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+        });
+        plan.write_json("admin/groups.json", &groups)?;
+
+        let orgunits_url = format!(
+            "{}?type=all",
+            join_url(self.endpoint.admin_base(), "customer/my_customer/orgunits")
+        );
+        let orgunits = self.http.get_json("Google Admin orgunits", &orgunits_url)?;
+        let mut units = orgunits
+            .get("organizationUnits")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        units.sort_by(|a, b| {
+            a.get("orgUnitPath")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(b.get("orgUnitPath").and_then(Value::as_str).unwrap_or(""))
+        });
+        plan.write_json("admin/orgunits.json", &units)?;
+        Ok(())
+    }
+}
+
+fn vcard_escape(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace(['\r', '\n'], "\\n")
+}
+
+fn render_contact_vcf(person: &Value) -> String {
+    let display = person
+        .get("names")
+        .and_then(Value::as_array)
+        .and_then(|names| names.first())
+        .and_then(|name| name.get("displayName"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut emails: Vec<String> = person
+        .get("emailAddresses")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("value").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    emails.sort();
+    let mut phones: Vec<String> = person
+        .get("phoneNumbers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("value").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    phones.sort();
+    let org = person
+        .get("organizations")
+        .and_then(Value::as_array)
+        .and_then(|orgs| orgs.first())
+        .and_then(|org| org.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut lines = vec![
+        "BEGIN:VCARD".to_string(),
+        "VERSION:3.0".to_string(),
+        format!("FN:{}", vcard_escape(display)),
+        format!("N:;{};;;", vcard_escape(display)),
+    ];
+    for email in &emails {
+        lines.push(format!("EMAIL;TYPE=INTERNET:{}", vcard_escape(email)));
+    }
+    for phone in &phones {
+        lines.push(format!("TEL:{}", vcard_escape(phone)));
+    }
+    if !org.is_empty() {
+        lines.push(format!("ORG:{}", vcard_escape(org)));
+    }
+    lines.push("END:VCARD".to_string());
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
 }
 
 fn gmail_delete_message(
@@ -642,7 +1260,56 @@ fn gmail_delete_message(
     if plan.root().join(&metadata_path).exists() {
         state.delete_path(plan, "gmail", id, &metadata_path, now_ms)?;
     }
+    let prefix = format!("gmail:{id}:attachment:");
+    let keys: Vec<String> = state
+        .items
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(item) = state.items.remove(&key) {
+            let att_id = key.rsplit(':').next().unwrap_or(&key).to_string();
+            state.delete_path(plan, "gmail", &format!("{id}:{att_id}"), &item.path, now_ms)?;
+        }
+    }
     Ok(())
+}
+
+fn collect_gmail_attachments(part: &Value, out: &mut Vec<GmailAttachmentMetadata>) {
+    let filename = part
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mime_type = part
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(attachment_id) = part
+        .get("body")
+        .and_then(|body| body.get("attachmentId"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        let size = part
+            .get("body")
+            .and_then(|body| body.get("size"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.push(GmailAttachmentMetadata {
+            attachment_id: attachment_id.to_string(),
+            filename,
+            mime_type,
+            size,
+            stored_path: String::new(),
+        });
+    }
+    if let Some(parts) = part.get("parts").and_then(Value::as_array) {
+        for child in parts {
+            collect_gmail_attachments(child, out);
+        }
+    }
 }
 
 fn calendar_apply_event(
@@ -734,6 +1401,12 @@ struct DriveFile {
     mime_type: String,
     #[serde(default, rename = "modifiedTime")]
     modified_time: Option<String>,
+    #[serde(default, rename = "driveId")]
+    drive_id: Option<String>,
+}
+
+fn drive_metadata_path(id: &str) -> String {
+    format!("_limnium/drive/{}.json", sanitize_component(id))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -811,6 +1484,20 @@ pub struct GmailMessageMetadata {
     pub snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
+    pub stored_path: String,
+    /// Downloaded attachment metadata (sorted by attachment id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<GmailAttachmentMetadata>,
+}
+
+/// One downloaded Gmail attachment sidecar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmailAttachmentMetadata {
+    pub attachment_id: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    pub size: u64,
     pub stored_path: String,
 }
 

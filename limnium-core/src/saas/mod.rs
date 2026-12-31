@@ -25,12 +25,25 @@
 //! Nothing is contacted until a source is configured and synced, and
 //! no telemetry is produced.
 
+mod enterprise;
+mod export;
+
+pub(crate) use enterprise::{prune_prefix, store_json_unchanged_aware, store_unchanged_aware};
 mod google;
 mod http;
 mod microsoft;
 mod nextcloud;
 
-pub use google::{render_event_ics, GmailMessageMetadata, IcsAttendee, IcsEvent, IcsEventTime};
+pub use export::{
+    estimate_source_cost, export_source, scheduled_source_ids, source_cost_estimate, verify_source,
+    SourceConflict, SourceCostEstimate, SourceExportFormat, SourceExportOptions,
+    SourceExportReport, SourceExportedFile, SourceSizeMismatch, SourceVerifyReport,
+};
+
+pub use google::{
+    render_event_ics, GmailAttachmentMetadata, GmailMessageMetadata, IcsAttendee, IcsEvent,
+    IcsEventTime,
+};
 pub use microsoft::OutlookMetadata;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,12 +96,37 @@ pub const DEFAULT_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Default Microsoft OAuth token endpoint.
 pub const DEFAULT_MICROSOFT_TOKEN_URL: &str =
     "https://login.microsoftonline.com/common/oauth2/v2.0/token";
+/// Default Google People (`Contacts`) API base.
+pub const DEFAULT_PEOPLE_BASE: &str = "https://people.googleapis.com/v1";
+/// Default Google Chat API base.
+pub const DEFAULT_CHAT_BASE: &str = "https://chat.googleapis.com/v1";
+/// Default Google Admin SDK Directory API base.
+pub const DEFAULT_ADMIN_BASE: &str = "https://admin.googleapis.com/admin/directory/v1";
+/// Default Salesforce OAuth token endpoint.
+pub const DEFAULT_SALESFORCE_TOKEN_URL: &str = "https://login.salesforce.com/services/oauth2/token";
+/// Default Slack OAuth token-rotation endpoint.
+pub const DEFAULT_SLACK_TOKEN_URL: &str = "https://slack.com/api/oauth.v2.access";
+/// Default Box OAuth token endpoint.
+pub const DEFAULT_BOX_TOKEN_URL: &str = "https://api.box.com/oauth2/token";
+/// Default Dropbox OAuth token endpoint.
+pub const DEFAULT_DROPBOX_TOKEN_URL: &str = "https://api.dropboxapi.com/oauth2/token";
+/// Default Atlassian (`Jira`/`Confluence`) OAuth token endpoint.
+pub const DEFAULT_ATLASSIAN_TOKEN_URL: &str = "https://auth.atlassian.com/oauth/token";
 /// Read-only OAuth scopes for Google Workspace sources.
 pub const GOOGLE_WORKSPACE_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly \
     https://www.googleapis.com/auth/gmail.readonly \
-    https://www.googleapis.com/auth/calendar.readonly";
+    https://www.googleapis.com/auth/calendar.readonly \
+    https://www.googleapis.com/auth/contacts.readonly \
+    https://www.googleapis.com/auth/chat.messages.readonly \
+    https://www.googleapis.com/auth/chat.spaces.readonly \
+    https://www.googleapis.com/auth/admin.directory.user.readonly \
+    https://www.googleapis.com/auth/admin.directory.group.readonly \
+    https://www.googleapis.com/auth/admin.directory.orgunit.readonly";
 /// Read-only OAuth scopes for Microsoft 365 sources.
-pub const MICROSOFT_365_SCOPE: &str = "Files.Read offline_access Mail.Read offline_access";
+pub const MICROSOFT_365_SCOPE: &str = "Files.Read offline_access Mail.Read \
+    Mail.ReadWrite offline_access Calendars.Read Contacts.Read \
+    Sites.Read.All Team.ReadBasic.All ChannelMessage.Read.All Channel.ReadBasic.All \
+    Group.Read.All Directory.Read.All User.Read offline_access";
 /// Default snapshot tag prefix (`source:<id>`).
 pub const SOURCE_TAG_PREFIX: &str = "source:";
 
@@ -120,13 +158,32 @@ fn default_max_retry_after_ms() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SourceKind {
-    /// Google Workspace: Drive, Gmail, Calendar.
+    /// Google Workspace: Drive, Gmail, Calendar, Contacts, Chat, Admin.
     GoogleWorkspace,
-    /// Microsoft 365: `OneDrive` and Outlook mail.
+    /// Microsoft 365: `OneDrive`, Outlook mail, Exchange, `SharePoint`,
+    /// Teams, Entra metadata.
     #[serde(rename = "microsoft-365")]
     Microsoft365,
     /// Nextcloud over `WebDAV`.
     Nextcloud,
+    /// Salesforce (`REST` `query`/`queryAll`, objects and `ContentVersion`).
+    Salesforce,
+    /// `ServiceNow` `Table` API (`incident`, `problem`, ...).
+    ServiceNow,
+    /// Slack channels, users, messages, and files.
+    Slack,
+    /// Box folders, files, and events stream.
+    Box,
+    /// Dropbox folder listing/delta cursor and files.
+    Dropbox,
+    /// `Jira` Cloud issues, comments, and attachments.
+    Jira,
+    /// `Confluence` Cloud spaces, pages, and attachments.
+    Confluence,
+    /// GitHub repositories, issues, pull requests, releases, files, LFS.
+    GitHub,
+    /// GitLab projects, issues, merge requests, releases, files, LFS.
+    GitLab,
 }
 
 impl SourceKind {
@@ -139,6 +196,15 @@ impl SourceKind {
             "microsoft-365" | "microsoft_365" | "microsoft365" | "m365" | "microsoft"
             | "office" | "office365" => Some(Self::Microsoft365),
             "nextcloud" => Some(Self::Nextcloud),
+            "salesforce" | "sfdc" => Some(Self::Salesforce),
+            "servicenow" | "service-now" | "snow" => Some(Self::ServiceNow),
+            "slack" => Some(Self::Slack),
+            "box" => Some(Self::Box),
+            "dropbox" => Some(Self::Dropbox),
+            "jira" => Some(Self::Jira),
+            "confluence" => Some(Self::Confluence),
+            "github" | "gh" => Some(Self::GitHub),
+            "gitlab" | "gl" => Some(Self::GitLab),
             _ => None,
         }
     }
@@ -149,6 +215,15 @@ impl SourceKind {
             Self::GoogleWorkspace => "google-workspace",
             Self::Microsoft365 => "microsoft-365",
             Self::Nextcloud => "nextcloud",
+            Self::Salesforce => "salesforce",
+            Self::ServiceNow => "servicenow",
+            Self::Slack => "slack",
+            Self::Box => "box",
+            Self::Dropbox => "dropbox",
+            Self::Jira => "jira",
+            Self::Confluence => "confluence",
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
         }
     }
 
@@ -163,6 +238,36 @@ impl SourceKind {
             ],
             Self::Microsoft365 => vec!["onedrive".to_string(), "outlook".to_string()],
             Self::Nextcloud => vec!["webdav".to_string()],
+            Self::Salesforce => vec![
+                "objects".to_string(),
+                "attachments".to_string(),
+                "metadata".to_string(),
+            ],
+            Self::ServiceNow => vec!["tables".to_string(), "attachments".to_string()],
+            Self::Slack => vec![
+                "channels".to_string(),
+                "users".to_string(),
+                "files".to_string(),
+            ],
+            Self::Box | Self::Dropbox => vec!["files".to_string()],
+            Self::Jira => vec!["issues".to_string(), "attachments".to_string()],
+            Self::Confluence => vec!["pages".to_string(), "attachments".to_string()],
+            Self::GitHub => vec![
+                "repos".to_string(),
+                "issues".to_string(),
+                "pulls".to_string(),
+                "releases".to_string(),
+                "files".to_string(),
+                "lfs".to_string(),
+            ],
+            Self::GitLab => vec![
+                "repos".to_string(),
+                "issues".to_string(),
+                "merge_requests".to_string(),
+                "releases".to_string(),
+                "files".to_string(),
+                "lfs".to_string(),
+            ],
         }
     }
 
@@ -170,10 +275,46 @@ impl SourceKind {
     #[must_use]
     pub fn supports_service(self, service: &str) -> bool {
         match self {
-            Self::GoogleWorkspace => matches!(service, "drive" | "gmail" | "calendar"),
-            Self::Microsoft365 => matches!(service, "onedrive" | "outlook"),
+            Self::GoogleWorkspace => {
+                matches!(
+                    service,
+                    "drive" | "gmail" | "calendar" | "contacts" | "chat" | "admin"
+                )
+            }
+            Self::Microsoft365 => matches!(
+                service,
+                "onedrive" | "outlook" | "exchange" | "sharepoint" | "teams" | "entra"
+            ),
             Self::Nextcloud => service == "webdav",
+            Self::Salesforce => matches!(service, "objects" | "attachments" | "metadata"),
+            Self::ServiceNow => matches!(service, "tables" | "attachments"),
+            Self::Slack => matches!(service, "channels" | "users" | "files"),
+            Self::Box | Self::Dropbox => service == "files",
+            Self::Jira => matches!(service, "issues" | "attachments"),
+            Self::Confluence => matches!(service, "pages" | "attachments"),
+            Self::GitHub => matches!(
+                service,
+                "repos" | "issues" | "pulls" | "releases" | "files" | "lfs"
+            ),
+            Self::GitLab => matches!(
+                service,
+                "repos" | "issues" | "merge_requests" | "releases" | "files" | "lfs"
+            ),
         }
+    }
+
+    /// True when the kind authenticates with an OAuth refresh-token
+    /// reference (`token_ref` + `client_id`).
+    #[must_use]
+    pub fn is_oauth(self) -> bool {
+        !matches!(self, Self::Nextcloud | Self::GitHub | Self::GitLab)
+    }
+
+    /// True when the kind authenticates with a keychain-only static API
+    /// token (`credential_ref`).
+    #[must_use]
+    pub fn is_keychain_token(self) -> bool {
+        matches!(self, Self::GitHub | Self::GitLab)
     }
 
     /// Default OAuth token endpoint for the OAuth-backed kinds.
@@ -182,8 +323,29 @@ impl SourceKind {
         match self {
             Self::GoogleWorkspace => Some(DEFAULT_GOOGLE_TOKEN_URL),
             Self::Microsoft365 => Some(DEFAULT_MICROSOFT_TOKEN_URL),
-            Self::Nextcloud => None,
+            Self::Nextcloud | Self::GitHub | Self::GitLab | Self::ServiceNow => None,
+            Self::Salesforce => Some(DEFAULT_SALESFORCE_TOKEN_URL),
+            Self::Slack => Some(DEFAULT_SLACK_TOKEN_URL),
+            Self::Box => Some(DEFAULT_BOX_TOKEN_URL),
+            Self::Dropbox => Some(DEFAULT_DROPBOX_TOKEN_URL),
+            Self::Jira | Self::Confluence => Some(DEFAULT_ATLASSIAN_TOKEN_URL),
         }
+    }
+
+    /// True when the kind requires an explicit API base or site (no
+    /// public default endpoint).
+    #[must_use]
+    pub fn needs_site(self) -> bool {
+        matches!(
+            self,
+            Self::Salesforce | Self::ServiceNow | Self::Jira | Self::Confluence
+        )
+    }
+
+    /// True when the kind takes a remote root path (`remote_path`).
+    #[must_use]
+    pub fn uses_remote_path(self) -> bool {
+        matches!(self, Self::Nextcloud | Self::Box | Self::Dropbox)
     }
 }
 
@@ -229,6 +391,15 @@ pub struct SourceEndpoint {
     /// Google Calendar API base override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_base: Option<String>,
+    /// Google People (`Contacts`) API base override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub people_base: Option<String>,
+    /// Google Chat API base override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_base: Option<String>,
+    /// Google Admin SDK Directory API base override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_base: Option<String>,
     /// Calendar ids to sync (empty = `primary`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calendars: Vec<String>,
@@ -238,6 +409,37 @@ pub struct SourceEndpoint {
     /// Outlook mail folders to sync (empty = `inbox`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mail_folders: Vec<String>,
+    /// Generic API base override for enterprise connectors (the API
+    /// root: e.g. `https://acme.atlassian.net/rest/api/3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    /// Keychain-only static API token / personal-access-token reference
+    /// (`keychain:SERVICE/ACCOUNT`) for GitHub and GitLab.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential_ref: String,
+    /// Provider site/instance host or URL (`acme.atlassian.net`,
+    /// `https://acme.my.salesforce.com`, `ServiceNow` instance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// Organization/group name (GitHub org, GitLab group).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// Repository filter (`owner/repo` for GitHub, `group/project` for
+    /// GitLab; empty = every accessible repository).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+    /// Project keys (`Jira`) or space keys (`Confluence`) to sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    /// Objects/tables to sync (`Salesforce` objects, `ServiceNow` tables).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<String>,
+    /// Channel ids/names to sync (Slack; empty = every conversation).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    /// Optional daemon cadence for scheduled source sync (seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_every_secs: Option<u64>,
     /// Nextcloud base URL (`https://cloud.example.com`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -283,9 +485,21 @@ impl SourceEndpoint {
             drive_base: None,
             gmail_base: None,
             calendar_base: None,
+            people_base: None,
+            chat_base: None,
+            admin_base: None,
             calendars: Vec::new(),
             graph_base: None,
             mail_folders: Vec::new(),
+            api_base: None,
+            credential_ref: String::new(),
+            site: None,
+            organization: None,
+            repositories: Vec::new(),
+            projects: Vec::new(),
+            tables: Vec::new(),
+            channels: Vec::new(),
+            sync_every_secs: None,
             endpoint: None,
             username: None,
             app_password_ref: None,
@@ -370,6 +584,88 @@ impl SourceEndpoint {
     }
 
     #[must_use]
+    pub fn people_base(&self) -> &str {
+        self.people_base
+            .as_deref()
+            .unwrap_or(DEFAULT_PEOPLE_BASE)
+            .trim_end_matches('/')
+    }
+
+    #[must_use]
+    pub fn chat_base(&self) -> &str {
+        self.chat_base
+            .as_deref()
+            .unwrap_or(DEFAULT_CHAT_BASE)
+            .trim_end_matches('/')
+    }
+
+    #[must_use]
+    pub fn admin_base(&self) -> &str {
+        self.admin_base
+            .as_deref()
+            .unwrap_or(DEFAULT_ADMIN_BASE)
+            .trim_end_matches('/')
+    }
+
+    /// Effective API root for enterprise connectors: explicit
+    /// `api_base`, otherwise the kind's public default or the `site`
+    /// host with the provider's API path.
+    #[must_use]
+    pub fn effective_api_base(&self) -> Option<String> {
+        if let Some(base) = self.api_base.as_deref().map(str::trim) {
+            if !base.is_empty() {
+                return Some(base.trim_end_matches('/').to_string());
+            }
+        }
+        let public = match self.kind {
+            SourceKind::Slack => Some("https://slack.com/api"),
+            SourceKind::Box => Some("https://api.box.com/2.0"),
+            SourceKind::Dropbox => Some("https://api.dropboxapi.com/2"),
+            SourceKind::GitHub => Some("https://api.github.com"),
+            SourceKind::GitLab => Some("https://gitlab.com/api/v4"),
+            _ => None,
+        };
+        if let Some(base) = public {
+            return Some(base.to_string());
+        }
+        let site = self.site.as_deref()?.trim().trim_end_matches('/');
+        if site.is_empty() {
+            return None;
+        }
+        let root = if site.starts_with("http://") || site.starts_with("https://") {
+            site.trim_end_matches('/').to_string()
+        } else {
+            format!("https://{site}")
+        };
+        Some(match self.kind {
+            SourceKind::Salesforce => format!("{root}/services/data/v60.0"),
+            SourceKind::Jira => format!("{root}/rest/api/3"),
+            SourceKind::Confluence => format!("{root}/wiki/rest/api"),
+            _ => root,
+        })
+    }
+
+    /// Effective OAuth token endpoint (explicit override, kind default,
+    /// or `ServiceNow`'s instance-derived token URL).
+    #[must_use]
+    pub fn effective_token_url(&self) -> Option<String> {
+        if let Some(url) = self.token_url.as_deref().map(str::trim) {
+            if !url.is_empty() {
+                return Some(url.to_string());
+            }
+        }
+        if let Some(url) = self.kind.default_token_url() {
+            return Some(url.to_string());
+        }
+        if self.kind == SourceKind::ServiceNow {
+            return self
+                .effective_api_base()
+                .map(|base| format!("{}/oauth_token.do", base.trim_end_matches('/')));
+        }
+        None
+    }
+
+    #[must_use]
     pub fn graph_base(&self) -> &str {
         self.graph_base
             .as_deref()
@@ -378,6 +674,7 @@ impl SourceEndpoint {
     }
 
     /// Validate configuration without touching credentials or network.
+    #[allow(clippy::too_many_lines)]
     pub fn validate(&self) -> std::result::Result<(), SourceError> {
         validate_source_id(&self.id)?;
         let _ = self.effective_services()?;
@@ -389,6 +686,16 @@ impl SourceEndpoint {
         if self.timeout_secs == 0 {
             return Err(SourceError::Config(
                 "timeout_secs must be at least 1".to_string(),
+            ));
+        }
+        if self.chunk_bytes == 0 {
+            return Err(SourceError::Config(
+                "chunk_bytes must be at least 1".to_string(),
+            ));
+        }
+        if self.sync_every_secs == Some(0) {
+            return Err(SourceError::Config(
+                "sync_every_secs must be at least 1".to_string(),
             ));
         }
         match self.kind {
@@ -407,11 +714,40 @@ impl SourceEndpoint {
                 &self.effective_mail_folders(),
             )?,
             SourceKind::Nextcloud => self.validate_nextcloud()?,
+            kind if kind.is_oauth() => self.validate_enterprise_oauth()?,
+            kind if kind.is_keychain_token() => self.validate_enterprise_token()?,
+            _ => {}
         }
-        if self.chunk_bytes == 0 {
-            return Err(SourceError::Config(
-                "chunk_bytes must be at least 1".to_string(),
-            ));
+        for (label, list, allow_slash) in [
+            ("repository", &self.repositories, true),
+            ("project", &self.projects, false),
+            ("object/table", &self.tables, false),
+            ("channel", &self.channels, false),
+        ] {
+            for value in list {
+                validate_enterprise_list_entry(label, value, allow_slash)?;
+            }
+        }
+        if let Some(organization) = &self.organization {
+            if organization.trim().is_empty()
+                || organization.chars().any(char::is_control)
+                || organization.contains('\\')
+                || organization
+                    .split('/')
+                    .any(|part| part == ".." || part.is_empty())
+            {
+                return Err(SourceError::Config(format!(
+                    "invalid organization `{organization}`"
+                )));
+            }
+        }
+        if let Some(site) = &self.site {
+            validate_site(site)?;
+        }
+        if matches!(self.kind, SourceKind::Box | SourceKind::Dropbox) {
+            if let Some(path) = &self.remote_path {
+                validate_remote_path(path, self.kind.as_str())?;
+            }
         }
         Ok(())
     }
@@ -480,20 +816,120 @@ impl SourceEndpoint {
             ));
         }
         if let Some(path) = &self.remote_path {
-            if path.starts_with('/')
-                || path.contains('\\')
-                || path.contains('\0')
-                || path.split('/').any(|segment| segment == "..")
-                || path.chars().any(char::is_control)
-            {
-                return Err(SourceError::Config(format!(
-                    "invalid Nextcloud remote_path `{path}` (relative, no '..', backslashes, \
-                     or control characters)"
-                )));
-            }
+            validate_remote_path(path, "Nextcloud")?;
         }
         Ok(())
     }
+
+    fn validate_enterprise_oauth(&self) -> std::result::Result<(), SourceError> {
+        oauth::validate_source_token_ref(&self.token_ref)
+            .map_err(|error| SourceError::Config(format!("token_ref: {error}")))?;
+        if self.client_id.trim().is_empty() {
+            return Err(SourceError::Config(
+                "client_id must not be empty for OAuth sources".to_string(),
+            ));
+        }
+        if let Some(reference) = &self.client_secret_ref {
+            crate::credentials::validate_reference(reference)
+                .map_err(|error| SourceError::Config(format!("client_secret_ref: {error}")))?;
+        }
+        let token_url = self.effective_token_url().ok_or_else(|| {
+            SourceError::Config(format!("{} source requires a token_url or site", self.kind))
+        })?;
+        oauth::validate_endpoint_url("OAuth token URL", &token_url)
+            .map_err(|error| SourceError::Config(error.to_string()))?;
+        if !self.kind.is_oauth() {
+            return Err(SourceError::Config(format!(
+                "{} is not an OAuth source",
+                self.kind
+            )));
+        }
+        let base = self.effective_api_base().ok_or_else(|| {
+            SourceError::Config(format!("{} source requires an api_base or site", self.kind))
+        })?;
+        oauth::validate_endpoint_url("API base", &base)
+            .map_err(|error| SourceError::Config(error.to_string()))?;
+        Ok(())
+    }
+
+    fn validate_enterprise_token(&self) -> std::result::Result<(), SourceError> {
+        let parsed =
+            crate::credentials::CredentialRef::parse(&self.credential_ref).map_err(|error| {
+                SourceError::Config(format!(
+                    "{} credential_ref must be a keychain:SERVICE/ACCOUNT reference: {error}",
+                    self.kind
+                ))
+            })?;
+        if parsed.keychain_parts().is_none() {
+            return Err(SourceError::Config(format!(
+                "{} credential_ref must be a keychain:SERVICE/ACCOUNT reference \
+                 (API tokens are stored in the OS keychain, never inline)",
+                self.kind
+            )));
+        }
+        let base = self.effective_api_base().ok_or_else(|| {
+            SourceError::Config(format!("{} source requires an api_base or site", self.kind))
+        })?;
+        oauth::validate_endpoint_url("API base", &base)
+            .map_err(|error| SourceError::Config(error.to_string()))?;
+        Ok(())
+    }
+}
+
+fn validate_remote_path(path: &str, provider: &str) -> std::result::Result<(), SourceError> {
+    if path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.split('/').any(|segment| segment == "..")
+        || path.chars().any(char::is_control)
+    {
+        return Err(SourceError::Config(format!(
+            "invalid {provider} remote_path `{path}` (relative, no '..', backslashes, \
+             or control characters)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_site(site: &str) -> std::result::Result<(), SourceError> {
+    let trimmed = site.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(SourceError::Config(format!("invalid site `{site}`")));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        oauth::validate_endpoint_url("site URL", trimmed)
+            .map_err(|error| SourceError::Config(error.to_string()))?;
+    } else if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | ':'))
+    {
+        return Err(SourceError::Config(format!(
+            "invalid site `{site}` (hostname or https:// URL)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_enterprise_list_entry(
+    label: &str,
+    value: &str,
+    allow_slash: bool,
+) -> std::result::Result<(), SourceError> {
+    let forbidden = if allow_slash {
+        value.contains('\\')
+            || value.contains(':')
+            || value.split('/').any(|part| part == ".." || part.is_empty())
+    } else {
+        value.contains(['/', '\\', ':'])
+    };
+    if value.trim().is_empty() || value.chars().any(char::is_control) || forbidden || value == ".."
+    {
+        return Err(SourceError::Config(format!("invalid {label} `{value}`")));
+    }
+    Ok(())
 }
 
 fn validate_list_entry(label: &str, value: &str) -> std::result::Result<(), SourceError> {
@@ -724,6 +1160,10 @@ pub struct SourceState {
     /// Nextcloud `WebDAV` file fingerprint (`ETag`/size) per remote path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub nextcloud_files: BTreeMap<String, SourceItemState>,
+    /// Generic resumable cursors for enterprise connectors keyed by
+    /// `<provider>:<scope>` (delta links, sync tokens, timestamps).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_cursors: BTreeMap<String, String>,
     /// Tracked items keyed by `<service>:<id>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub items: BTreeMap<String, SourceItemState>,
@@ -834,6 +1274,9 @@ impl SourceState {
                 "nextcloud".to_string(),
                 format!("etags:{}", self.nextcloud_files.len()),
             );
+        }
+        for (key, value) in &self.extra_cursors {
+            out.insert(key.clone(), value.clone());
         }
         out
     }
@@ -1099,6 +1542,37 @@ pub(crate) fn sanitize_relative_path(raw: &str) -> Option<String> {
     }
 }
 
+/// Store `bytes` at mirror-relative `path` for a tracked item, deleting
+/// (and tombstoning) any previous path at a different location.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_item_bytes(
+    state: &mut SourceState,
+    plan: &mut MirrorPlan,
+    service: &str,
+    key: &str,
+    item_id: &str,
+    path: &str,
+    bytes: &[u8],
+    etag: Option<String>,
+    now_ms: u64,
+) -> std::result::Result<(), SourceError> {
+    if let Some(existing) = state.items.get(key).cloned() {
+        if existing.path != path {
+            state.delete_path(plan, service, item_id, &existing.path, now_ms)?;
+        }
+    }
+    plan.write(path, bytes)?;
+    state.items.insert(
+        key.to_string(),
+        SourceItemState {
+            path: path.to_string(),
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            etag,
+        },
+    );
+    Ok(())
+}
+
 /// Options for [`sync_source`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSyncOptions {
@@ -1301,6 +1775,9 @@ fn sync_source_at(
         SourceKind::Nextcloud => {
             nextcloud::sync(&endpoint, &backend, &mut state, &mut plan, sync_ms)
         }
+        kind => enterprise::sync(
+            &endpoint, kind, &services, backend, &mut state, &mut plan, sync_ms,
+        ),
     }
     .map_err(|error| VaultError::Corrupt(format!("source `{id}`: {error}")))?;
 

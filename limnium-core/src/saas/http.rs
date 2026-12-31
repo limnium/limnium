@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::credentials::KeychainBackend;
+use crate::credentials::{CredentialRef, KeychainBackend};
 use crate::http::{Endpoint, HttpClient, HttpResponse};
 use crate::oauth::{self, AuthorizedHttp, OAuthRefreshConfig, TokenManager};
 
@@ -318,6 +318,40 @@ impl OAuthHttp {
             .map_err(|error| SourceError::Protocol(format!("{context}: JSON: {error}")))
     }
 
+    /// POST a JSON body and parse the JSON response.
+    pub fn post_json(&self, context: &str, url: &str, body: &Value) -> Result<Value, SourceError> {
+        let payload = serde_json::to_vec(body)
+            .map_err(|error| SourceError::Protocol(format!("{context}: encode: {error}")))?;
+        let headers = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        let response = self.request("POST", url, &headers, Some(&payload))?;
+        if !(200..300).contains(&response.status) {
+            return Err(response_error(context, &response));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| SourceError::Protocol(format!("{context}: JSON: {error}")))
+    }
+
+    /// Issue a request with an arbitrary method/headers/body and return
+    /// raw bytes; non-2xx responses become [`SourceError`]s.
+    pub fn request_bytes(
+        &self,
+        context: &str,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let response = self.request(method, url, headers, body)?;
+        if (200..300).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(response_error(context, &response))
+        }
+    }
+
     /// GET raw bytes; non-2xx responses become [`SourceError`]s.
     pub fn get_bytes(&self, context: &str, url: &str) -> Result<Vec<u8>, SourceError> {
         let response = self.request("GET", url, &[], None)?;
@@ -347,6 +381,222 @@ impl OAuthHttp {
                 return Ok(followed.body);
             }
             return Err(response_error(context, &followed));
+        }
+        if (200..300).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(response_error(context, &response))
+        }
+    }
+}
+
+/// Resolve a keychain-only API credential reference
+/// (`keychain:SERVICE/ACCOUNT`); inline/env/file references are refused
+/// so static API tokens never live in configuration files.
+pub(crate) fn resolve_keychain_secret(
+    label: &str,
+    reference: &str,
+    backend: &dyn KeychainBackend,
+) -> Result<String, SourceError> {
+    let parsed = CredentialRef::parse(reference)
+        .map_err(|error| SourceError::Config(format!("{label}: {error}")))?;
+    let Some((service, account)) = parsed.keychain_parts() else {
+        return Err(SourceError::Config(format!(
+            "{label} must be a keychain:SERVICE/ACCOUNT reference"
+        )));
+    };
+    match backend.get(service, account) {
+        Ok(Some(secret)) => Ok(secret.expose().trim().to_string()),
+        Ok(None) => Err(SourceError::Credentials(format!(
+            "{label} `keychain:{service}/{account}` is not set in the OS keychain"
+        ))),
+        Err(error) => Err(SourceError::Credentials(format!("{label}: {error}"))),
+    }
+}
+
+/// Static bearer-token HTTP client for keychain-authenticated sources
+/// (GitHub, GitLab). `Debug` redacts the token; error messages never
+/// include auth headers.
+pub(crate) struct TokenHttp {
+    token: String,
+    policy: RetryPolicy,
+    timeout_secs: u64,
+    retries: Cell<u64>,
+}
+
+impl fmt::Debug for TokenHttp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenHttp")
+            .field("token", &"<redacted>")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenHttp {
+    pub fn from_keychain(
+        endpoint: &SourceEndpoint,
+        reference: &str,
+        backend: &dyn KeychainBackend,
+    ) -> Result<Self, SourceError> {
+        let token = resolve_keychain_secret("credential_ref", reference, backend)?;
+        if token.is_empty() {
+            return Err(SourceError::Credentials(
+                "credential_ref resolved to an empty token".to_string(),
+            ));
+        }
+        Ok(Self {
+            token,
+            policy: RetryPolicy::new(endpoint),
+            timeout_secs: endpoint.timeout_secs.max(1),
+            retries: Cell::new(0),
+        })
+    }
+
+    pub fn retries(&self) -> u64 {
+        self.retries.get()
+    }
+
+    fn bump_retries(&self) {
+        self.retries.set(self.retries.get().saturating_add(1));
+    }
+
+    fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, SourceError> {
+        let client = HttpClient::new(url, Some(self.token.clone()))
+            .map_err(|error| SourceError::Config(error.to_string()))?
+            .with_timeout(Duration::from_secs(self.timeout_secs));
+        client
+            .send(method, "", headers, body)
+            .map_err(|error| match error {
+                crate::error::VaultError::Io(io) => SourceError::Transport(io),
+                other => SourceError::Transport(io::Error::other(other.to_string())),
+            })
+    }
+
+    pub fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, SourceError> {
+        let attempts = self.policy.max_attempts;
+        let mut attempt = 0u32;
+        loop {
+            match self.send_once(method, url, headers, body) {
+                Ok(response) => {
+                    let retryable =
+                        oauth::is_retryable_status(response.status) || is_rate_limited(&response);
+                    if retryable && attempt + 1 < attempts {
+                        let delay = self
+                            .policy
+                            .delay_ms(attempt, parse_retry_after_ms(&response));
+                        sleep_ms(delay);
+                        self.bump_retries();
+                        attempt += 1;
+                        continue;
+                    }
+                    return Ok(response);
+                }
+                Err(error) if is_retryable_io(&error) && attempt + 1 < attempts => {
+                    sleep_ms(self.policy.delay_ms(attempt, None));
+                    self.bump_retries();
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub fn get_json(&self, context: &str, url: &str) -> Result<Value, SourceError> {
+        let headers = vec![("Accept".to_string(), "application/json".to_string())];
+        let response = self.request("GET", url, &headers, None)?;
+        if !(200..300).contains(&response.status) {
+            return Err(response_error(context, &response));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|error| SourceError::Protocol(format!("{context}: JSON: {error}")))
+    }
+
+    pub fn get_bytes(&self, context: &str, url: &str) -> Result<Vec<u8>, SourceError> {
+        let response = self.request("GET", url, &[], None)?;
+        if (200..300).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(response_error(context, &response))
+        }
+    }
+
+    pub fn request_bytes(
+        &self,
+        context: &str,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let response = self.request(method, url, headers, body)?;
+        if (200..300).contains(&response.status) {
+            Ok(response.body)
+        } else {
+            Err(response_error(context, &response))
+        }
+    }
+
+    pub fn get_bytes_following_redirect(
+        &self,
+        context: &str,
+        url: &str,
+        base: &str,
+    ) -> Result<Vec<u8>, SourceError> {
+        let response = self.request("GET", url, &[], None)?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            let location = response.header("location").ok_or_else(|| {
+                SourceError::Protocol(format!("{context}: redirect without Location"))
+            })?;
+            let target = resolve_url(base, location);
+            let client = HttpClient::new(&target, None)
+                .map_err(|error| SourceError::Config(error.to_string()))?
+                .with_timeout(Duration::from_secs(self.timeout_secs));
+            let mut attempt = 0u32;
+            loop {
+                let outcome = client
+                    .send("GET", "", &[], None)
+                    .map_err(|error| match error {
+                        crate::error::VaultError::Io(io) => SourceError::Transport(io),
+                        other => SourceError::Transport(io::Error::other(other.to_string())),
+                    });
+                match outcome {
+                    Ok(followed) => {
+                        let retryable = oauth::is_retryable_status(followed.status)
+                            || is_rate_limited(&followed);
+                        if retryable && attempt + 1 < self.policy.max_attempts {
+                            sleep_ms(self.policy.delay_ms(attempt, None));
+                            self.bump_retries();
+                            attempt += 1;
+                            continue;
+                        }
+                        if (200..300).contains(&followed.status) {
+                            return Ok(followed.body);
+                        }
+                        return Err(response_error(context, &followed));
+                    }
+                    Err(error)
+                        if is_retryable_io(&error) && attempt + 1 < self.policy.max_attempts =>
+                    {
+                        sleep_ms(self.policy.delay_ms(attempt, None));
+                        self.bump_retries();
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         if (200..300).contains(&response.status) {
             Ok(response.body)

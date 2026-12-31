@@ -5266,6 +5266,63 @@ fn run_scheduled_duplicates_monitor(shared: &Arc<Mutex<Shared>>) {
     }
 }
 
+/// Scheduled `SaaS` source sync (#300): sources whose `sync_every_secs`
+/// cadence in `<vault>/sources.json` is due are synced into the vault.
+/// Fail-open: errors are telemetry and never disturb the snapshot
+/// schedule. Air-gapped vaults with no source cadences do nothing.
+fn run_scheduled_source_sync(shared: &Arc<Mutex<Shared>>) {
+    let vault_dir = match shared.lock() {
+        Ok(state) => state.vault_dir.clone(),
+        Err(_) => return,
+    };
+    let now = now_ms();
+    let Ok(due) = limnium_core::saas::scheduled_source_ids(&vault_dir, now) else {
+        return;
+    };
+    if due.is_empty() {
+        return;
+    }
+    let Some(vault) = vault_arc(shared).ok() else {
+        return;
+    };
+    for id in due {
+        let outcome = if let Ok(mut guard) = vault.lock() {
+            limnium_core::saas::sync_source(
+                &mut guard,
+                &id,
+                &limnium_core::saas::SourceSyncOptions::default(),
+            )
+        } else {
+            telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!("scheduled source sync `{id}` failed: vault state poisoned"),
+                }),
+            );
+            continue;
+        };
+        match outcome {
+            Ok(report) => telemetry(
+                "source-sync",
+                serde_json::json!({
+                    "source": id,
+                    "snapshot": report.snapshot.seq,
+                    "files_written": report.files_written,
+                    "files_deleted": report.files_deleted,
+                    "tombstones_recorded": report.tombstones_recorded,
+                    "trigger": "schedule",
+                }),
+            ),
+            Err(error) => telemetry(
+                "error",
+                serde_json::json!({
+                    "message": format!("scheduled source sync `{id}` failed: {error}"),
+                }),
+            ),
+        }
+    }
+}
+
 /// Scheduled policy maintenance (#114): only runs when `<vault>/policy.json`
 /// exists so legacy `daemon.json`-only vaults keep their existing
 /// behaviour until the owner opts in by writing or applying a policy.
@@ -5544,6 +5601,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBo
         }
         check_at_risk(shared);
         run_scheduled_duplicates_monitor(shared);
+        run_scheduled_source_sync(shared);
         std::thread::sleep(Duration::from_millis(500));
     }
 }

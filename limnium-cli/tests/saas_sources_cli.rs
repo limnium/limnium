@@ -11,7 +11,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{MockGoogleWorkspace, MockMicrosoft365};
+use common::{MockGoogleWorkspace, MockMicrosoft365, MockOAuth, MockSalesforce};
 use limnium_core::oauth::{save_token_file, token_file_ref, OAuthToken};
 
 fn workdir(name: &str) -> PathBuf {
@@ -343,4 +343,160 @@ fn cli_source_microsoft_sync_and_nextcloud_credential_validation() {
     assert_eq!(nc["kind"], "nextcloud", "{added}");
     assert_eq!(nc["app_password_ref"], "keychain:limnium-source/nextcloud");
     assert_eq!(nc["chunk_bytes"], 4096);
+}
+
+#[test]
+fn cli_source_enterprise_sync_verify_export_and_cost() {
+    let work = workdir("enterprise");
+    let _guard = DirGuard(work.clone());
+    let vault = work.join("vault");
+    run_ok(&["init"], &vault);
+
+    let oauth = MockOAuth::start();
+    let mock = MockSalesforce::start();
+    mock.require_token("access-1");
+    mock.put_record("Account", "001A", serde_json::json!({"Name": "Acme"}));
+    let token_path = work.join("sf.token.json");
+    let token = OAuthToken {
+        access_token: "expired-access".to_string(),
+        refresh_token: Some("refresh-cli-sf".to_string()),
+        expires_at_ms: 1,
+        token_type: Some("Bearer".to_string()),
+    };
+    save_token_file(&token_path, &token).expect("save token");
+    let token_ref = token_file_ref(&token_path).expect("token ref");
+
+    let added = json_output(&run_ok(
+        &[
+            "--json",
+            "source",
+            "add",
+            "--id",
+            "sf",
+            "--kind",
+            "salesforce",
+            "--token-ref",
+            &token_ref,
+            "--client-id",
+            "cli-sf",
+            "--token-url",
+            &oauth.token_url(),
+            "--api-base",
+            &mock.api_base(),
+            "--retry-delay-ms",
+            "0",
+            "--timeout-secs",
+            "5",
+            "--sync-every-secs",
+            "3600",
+        ],
+        &vault,
+    ));
+    assert_eq!(added["sources"][0]["kind"], "salesforce", "{added}");
+    assert_eq!(added["sources"][0]["sync_every_secs"], 3600);
+    let config_text = std::fs::read_to_string(vault.join("sources.json")).expect("sources.json");
+    assert!(
+        !config_text.contains("expired-access"),
+        "raw token not persisted"
+    );
+
+    let synced = json_output(&run_ok(&["--json", "source", "sync", "--id", "sf"], &vault));
+    assert_eq!(synced["snapshot"]["seq"], 1, "{synced}");
+    assert!(
+        synced["cursors"]["salesforce:object:Account"].is_string(),
+        "{synced}"
+    );
+
+    let verified = json_output(&run_ok(
+        &["--json", "source", "verify", "--id", "sf"],
+        &vault,
+    ));
+    assert_eq!(verified["ok"], true, "{verified}");
+    assert!(
+        verified["mirror_files"].as_u64().unwrap_or(0) >= 3,
+        "{verified}"
+    );
+
+    let cost = json_output(&run_ok(&["--json", "source", "cost", "--id", "sf"], &vault));
+    assert!(cost["bytes"].as_u64().unwrap_or(0) > 0, "{cost}");
+    assert!(cost["hot_monthly_usd"].as_f64().is_some(), "{cost}");
+
+    let export_dir = work.join("export");
+    let exported = json_output(&run_ok(
+        &[
+            "--json",
+            "source",
+            "export",
+            "--id",
+            "sf",
+            "--to",
+            export_dir.to_str().expect("utf8"),
+            "--format",
+            "json",
+        ],
+        &vault,
+    ));
+    assert!(
+        exported["files_exported"].as_u64().unwrap_or(0) >= 1,
+        "{exported}"
+    );
+    assert!(
+        !std::fs::read(export_dir.join("salesforce/Account/001A.json"))
+            .expect("exported account")
+            .is_empty()
+    );
+    let dry = json_output(&run_ok(
+        &[
+            "--json",
+            "source",
+            "export",
+            "--id",
+            "sf",
+            "--to",
+            export_dir.to_str().expect("utf8"),
+            "--dry-run",
+        ],
+        &vault,
+    ));
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert!(
+        dry["conflicts"].is_null() || dry["conflicts"] == serde_json::json!([]),
+        "{dry}"
+    );
+
+    // GitHub and GitLab require keychain-only credential references;
+    // raw/env references are refused without echoing secrets.
+    let out = run_cli(
+        &[
+            "source",
+            "add",
+            "--id",
+            "gh",
+            "--kind",
+            "github",
+            "--credential-ref",
+            "env:GITHUB_TOKEN",
+        ],
+        &vault,
+    );
+    assert!(!out.status.success(), "env credential refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("keychain:SERVICE/ACCOUNT"), "{stderr}");
+    let out = run_cli(
+        &[
+            "source",
+            "add",
+            "--id",
+            "gh2",
+            "--kind",
+            "github",
+            "--credential-ref",
+            "ghp_super_secret_token",
+        ],
+        &vault,
+    );
+    assert!(!out.status.success(), "raw credential refused");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ghp_super_secret_token"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&work);
 }

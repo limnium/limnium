@@ -906,9 +906,11 @@ enum ProviderAction {
 #[derive(Clone, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum SourceAction {
-    /// Add or replace a `SaaS` backup source in `<vault>/sources.json` (#219):
-    /// Google Workspace (Drive/Gmail/Calendar), Microsoft 365
-    /// (`OneDrive`/Outlook), or Nextcloud (`WebDAV`).
+    /// Add or replace a `SaaS` backup source in `<vault>/sources.json` (#219, #300):
+    /// Google Workspace (Drive/Gmail/Calendar/Contacts/Chat/Admin),
+    /// Microsoft 365 (OneDrive/Outlook/Exchange/SharePoint/Teams/Entra),
+    /// Nextcloud, Salesforce, `ServiceNow`, Slack, Box, Dropbox,
+    /// Jira, Confluence, GitHub, or GitLab.
     Add {
         /// Source id (`[A-Za-z0-9._-]`; state lives in `<vault>/sources/<id>/`).
         #[arg(long)]
@@ -966,6 +968,46 @@ enum SourceAction {
         /// Nextcloud remote folder to mirror (default `/`).
         #[arg(long = "remote-path")]
         remote_path: Option<String>,
+        /// Google People (Contacts) API base override.
+        #[arg(long = "people-base")]
+        people_base: Option<String>,
+        /// Google Chat API base override.
+        #[arg(long = "chat-base")]
+        chat_base: Option<String>,
+        /// Google Admin SDK Directory API base override.
+        #[arg(long = "admin-base")]
+        admin_base: Option<String>,
+        /// Enterprise connector API base override (API root, e.g.
+        /// `https://acme.atlassian.net/rest/api/3`).
+        #[arg(long = "api-base")]
+        api_base: Option<String>,
+        /// Keychain-only API token / personal-access-token reference
+        /// (`keychain:SERVICE/ACCOUNT`) for GitHub and GitLab.
+        #[arg(long = "credential-ref")]
+        credential_ref: Option<String>,
+        /// Provider site/instance host or URL (Salesforce, `ServiceNow`,
+        /// Jira, Confluence).
+        #[arg(long)]
+        site: Option<String>,
+        /// Organization/group name (GitHub org, GitLab group).
+        #[arg(long)]
+        organization: Option<String>,
+        /// Repository filter (repeatable; `owner/repo` for GitHub,
+        /// `group/project` for GitLab).
+        #[arg(long = "repository", value_delimiter = ',')]
+        repositories: Vec<String>,
+        /// Project/space keys to sync (Jira/Confluence; comma-separated).
+        #[arg(long = "project", value_delimiter = ',')]
+        projects: Vec<String>,
+        /// Objects/tables to sync (Salesforce objects, `ServiceNow` tables).
+        #[arg(long = "table", value_delimiter = ',')]
+        tables: Vec<String>,
+        /// Channels to sync (Slack ids or names; comma-separated).
+        #[arg(long = "channel", value_delimiter = ',')]
+        channels: Vec<String>,
+        /// Optional daemon cadence for scheduled source sync (seconds).
+        #[arg(long = "sync-every-secs")]
+        sync_every_secs: Option<u64>,
         /// Nextcloud chunk size for ranged reads in bytes (default 1 MiB).
         #[arg(long = "chunk-bytes")]
         chunk_bytes: Option<u64>,
@@ -1004,6 +1046,41 @@ enum SourceAction {
         /// Source id (default: all configured sources).
         #[arg(long)]
         id: Option<String>,
+    },
+    /// Export a source snapshot to provider-native open formats
+    /// (`native`, `eml`, `ics`, `json`, `csv`) with a conflict report.
+    Export {
+        /// Source id from sources.json.
+        #[arg(long)]
+        id: String,
+        /// Destination directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Export format: `native`, `eml`, `ics`, `json`, or `csv`.
+        #[arg(long, default_value = "native")]
+        format: String,
+        /// Report planned writes/conflicts without touching the destination.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Replace conflicting destination files (default: report and skip).
+        #[arg(long)]
+        overwrite: bool,
+        /// Export this snapshot sequence instead of the latest source snapshot.
+        #[arg(long)]
+        snapshot: Option<u64>,
+    },
+    /// Verify mirror files, tracked item state, tombstones, and the
+    /// latest source snapshot agree.
+    Verify {
+        /// Source id from sources.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Estimate monthly storage cost for one source's mirror bytes.
+    Cost {
+        /// Source id from sources.json.
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -3318,7 +3395,7 @@ enum Cmd {
         #[command(subcommand)]
         action: ProviderAction,
     },
-    /// Back up `SaaS` data as vault sources (#219): Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (`OneDrive`/Outlook), and Nextcloud (`WebDAV` with chunked reads)
+    /// Back up `SaaS` data as vault sources (#219, #300): Google Workspace (Drive/Gmail/Calendar/Contacts/Chat/Admin), Microsoft 365 (OneDrive/Outlook/Exchange/SharePoint/Teams/Entra), Nextcloud, Salesforce, `ServiceNow`, Slack, Box, Dropbox, Jira, Confluence, GitHub, and GitLab
     Source {
         #[command(subcommand)]
         action: SourceAction,
@@ -4224,6 +4301,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
         || (cmd_kind == "workload-backup" && value.get("aborted").is_some())
         || ((cmd_kind == "workload-restore" || cmd_kind == "workload-export")
             && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "source-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "por-verify"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "verify-erasure"
@@ -10777,9 +10856,21 @@ fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
             drive_base,
             gmail_base,
             calendar_base,
+            people_base,
+            chat_base,
+            admin_base,
             calendars,
             graph_base,
             mail_folders,
+            api_base,
+            credential_ref,
+            site,
+            organization,
+            repositories,
+            projects,
+            tables,
+            channels,
+            sync_every_secs,
             endpoint,
             username,
             app_password_ref,
@@ -10792,7 +10883,7 @@ fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
         } => {
             let kind = limnium_core::saas::SourceKind::parse(&kind).ok_or_else(|| {
                 limnium_core::VaultError::InvalidInput(format!(
-                    "unknown source kind `{kind}` (use google-workspace, microsoft-365, or nextcloud)"
+                    "unknown source kind `{kind}` (use google-workspace, microsoft-365, nextcloud,                      salesforce, servicenow, slack, box, dropbox, jira, confluence, github, gitlab)"
                 ))
             })?;
             let mut source = limnium_core::saas::SourceEndpoint::new(id, kind);
@@ -10808,9 +10899,23 @@ fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
             source.drive_base = drive_base;
             source.gmail_base = gmail_base;
             source.calendar_base = calendar_base;
+            source.people_base = people_base;
+            source.chat_base = chat_base;
+            source.admin_base = admin_base;
             source.calendars = calendars;
             source.graph_base = graph_base;
             source.mail_folders = mail_folders;
+            source.api_base = api_base;
+            if let Some(value) = credential_ref {
+                source.credential_ref = value;
+            }
+            source.site = site;
+            source.organization = organization;
+            source.repositories = repositories;
+            source.projects = projects;
+            source.tables = tables;
+            source.channels = channels;
+            source.sync_every_secs = sync_every_secs;
             source.endpoint = endpoint;
             source.username = username;
             source.app_password_ref = app_password_ref;
@@ -10853,6 +10958,37 @@ fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
         SourceAction::Status { id } => with_vault(vault_dir, |vault| -> CmdResult {
             let statuses = limnium_core::saas::source_status(vault.dir(), id.as_deref())?;
             to_json(statuses)
+        }),
+        SourceAction::Export {
+            id,
+            to,
+            format,
+            dry_run,
+            overwrite,
+            snapshot,
+        } => {
+            let format =
+                limnium_core::saas::SourceExportFormat::parse(&format).ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(format!(
+                        "unknown export format `{format}` (use native, eml, ics, json, or csv)"
+                    ))
+                })?;
+            let options = limnium_core::saas::SourceExportOptions {
+                to,
+                format,
+                dry_run,
+                overwrite,
+                snapshot,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                to_json(limnium_core::saas::export_source(vault, &id, &options)?)
+            })
+        }
+        SourceAction::Verify { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(limnium_core::saas::verify_source(vault, &id)?)
+        }),
+        SourceAction::Cost { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            to_json(limnium_core::saas::estimate_source_cost(vault.dir(), &id)?)
         }),
     }
 }
@@ -14118,7 +14254,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "recovery" => print_recovery(value),
         "target" => print_target(value),
         "setup" => print_setup(value),
-        "source" => print_source(value),
+        "source" | "source-verify" | "source-export" | "source-cost" => print_source(value),
         "workload" | "workload-backup" | "workload-restore" | "workload-export"
         | "workload-inventory" | "workload-preview" | "workload-verify" => print_workload(value),
         other => print_report(other, value),
@@ -14673,6 +14809,7 @@ fn print_source(value: &serde_json::Value) {
                 .as_str()
                 .filter(|reference| !reference.is_empty())
                 .or_else(|| source["app_password_ref"].as_str())
+                .or_else(|| source["credential_ref"].as_str())
                 .unwrap_or("?");
             println!(
                 "source {} · {} · credential {}",
@@ -14701,6 +14838,52 @@ fn print_source(value: &serde_json::Value) {
             value["files_deleted"].as_u64().unwrap_or(0),
             value["tombstones_recorded"].as_u64().unwrap_or(0),
             value["rate_limit_retries"].as_u64().unwrap_or(0),
+        );
+        return;
+    }
+    if value.get("destination").is_some() && value.get("files_exported").is_some() {
+        println!(
+            "exported source {} snapshot #{} ({}) to {} · {} file(s) · {} unchanged · {} conflict(s){}",
+            value["source"].as_str().unwrap_or("?"),
+            value["snapshot"].as_u64().unwrap_or(0),
+            value["format"].as_str().unwrap_or("?"),
+            value["destination"].as_str().unwrap_or("?"),
+            value["files_exported"].as_u64().unwrap_or(0),
+            value["files_unchanged"].as_u64().unwrap_or(0),
+            value["conflicts"].as_array().map_or(0, Vec::len),
+            if value["dry_run"].as_bool() == Some(true) {
+                " · dry-run"
+            } else {
+                ""
+            }
+        );
+        return;
+    }
+    if value.get("mirror_files").is_some() && value.get("ok").is_some() {
+        println!(
+            "verify source {} snapshot #{} · {} file(s) · {} tracked · {} · {}",
+            value["source"].as_str().unwrap_or("?"),
+            value["snapshot"].as_u64().unwrap_or(0),
+            value["mirror_files"].as_u64().unwrap_or(0),
+            value["tracked_items"].as_u64().unwrap_or(0),
+            value["checked_bytes"].as_u64().unwrap_or(0),
+            if value["ok"].as_bool() == Some(true) {
+                "ok"
+            } else {
+                "FAILED"
+            }
+        );
+        return;
+    }
+    if value.get("hot_monthly_usd").is_some() && value.get("source").is_some() {
+        println!(
+            "source {} · {} file(s) · {} bytes · hot ${:.4}/mo · warm ${:.4}/mo · cold ${:.4}/mo",
+            value["source"].as_str().unwrap_or("?"),
+            value["files"].as_u64().unwrap_or(0),
+            value["bytes"].as_u64().unwrap_or(0),
+            value["hot_monthly_usd"].as_f64().unwrap_or(0.0),
+            value["warm_monthly_usd"].as_f64().unwrap_or(0.0),
+            value["cold_monthly_usd"].as_f64().unwrap_or(0.0),
         );
         return;
     }
@@ -20286,7 +20469,12 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Verify { .. } => "verify",
         Cmd::Providers(_) => "providers",
         Cmd::Provider { .. } => "provider",
-        Cmd::Source { .. } => "source",
+        Cmd::Source { action } => match action {
+            SourceAction::Verify { .. } => "source-verify",
+            SourceAction::Export { .. } => "source-export",
+            SourceAction::Cost { .. } => "source-cost",
+            _ => "source",
+        },
         Cmd::Workload { action } => match action {
             WorkloadAction::Backup { .. } => "workload-backup",
             WorkloadAction::Restore { .. } => "workload-restore",
