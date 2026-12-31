@@ -2869,12 +2869,33 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<ServeSubcommand>,
     },
-    /// Run a read-only Model Context Protocol (MCP) server on stdio
-    /// (JSON-RPC 2.0) exposing read-only vault tools through the
-    /// `limniumd` daemon IPC: `search`, `versions`, `list`, `read_text`,
-    /// `restore_plan`, `snapshots`, `verify_status`, `anchor_status`,
-    /// `health` (#203).
-    Mcp,
+    /// Run the governed Model Context Protocol (MCP) server on stdio or
+    /// HTTP with scoped tokens, approvals, audit trail, and tools for
+    /// search, verify, restore planning/restore, rollback, checkpoints,
+    /// and agent inventory (#203, #296); also manages MCP tokens and
+    /// audit verification.
+    #[command(args_conflicts_with_subcommands = true)]
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+        /// Scoped MCP bearer token (`$LIMNIUM_MCP_TOKEN`). Required when
+        /// tokens are configured in `<vault>/mcp-tokens.json`; with no
+        /// tokens configured the server runs read-only as `local`.
+        #[arg(long)]
+        token: Option<String>,
+        /// Serve MCP over HTTP (`POST /mcp`, bearer auth, `GET /health`)
+        /// on this address (e.g. `127.0.0.1:8787`) instead of stdio.
+        #[arg(long, value_name = "ADDR")]
+        http: Option<String>,
+        /// Approval lifetime in seconds for destructive-tool
+        /// confirmations (default 900 = 15 minutes).
+        #[arg(long = "approval-ttl-secs")]
+        approval_ttl_secs: Option<u64>,
+        /// Allow binding a non-loopback plain-HTTP MCP address (not
+        /// recommended: plain HTTP has no transport encryption).
+        #[arg(long = "allow-remote")]
+        allow_remote: bool,
+    },
     /// Mount a snapshot read-only over FUSE at an empty directory (opt-in
     /// `fuse` Cargo feature; Linux /dev/fuse + fuse3, macOS macFUSE;
     /// Windows: use `serve --webdav`)
@@ -2899,13 +2920,20 @@ enum Cmd {
         #[arg(long = "allow-root")]
         allow_root: bool,
     },
-    /// Snapshot a source locally (staging vault = offline queue) and push
+    /// Governed agentic operations and push mode: with no subcommand,
+    /// snapshot a source locally (staging vault = offline queue) and push
     /// new slabs + manifests to a `limnium serve` endpoint (idempotent,
-    /// offline-tolerant). Pass the endpoint URL as the global `--vault`.
+    /// offline-tolerant; pass the endpoint URL as the global `--vault`);
+    /// subcommands provide agent inventory, pre-change checkpoints
+    /// (guard/watch), destructive-change diff, byte-exact rewind with
+    /// vault-backed undo, and audit verification (#296).
+    #[command(args_conflicts_with_subcommands = true)]
     Agent {
-        /// Source tree to snapshot and push.
+        #[command(subcommand)]
+        action: Option<AgentAction>,
+        /// Source tree to snapshot and push (push mode).
         #[arg(long)]
-        source: PathBuf,
+        source: Option<PathBuf>,
         /// Bearer token for the serve endpoint.
         #[arg(long)]
         token: Option<String>,
@@ -3572,6 +3600,169 @@ enum Cmd {
 }
 
 #[derive(Clone, Subcommand)]
+enum McpAction {
+    /// Manage scoped MCP tokens: add (prints the bearer secret once),
+    /// list metadata (never secrets or hashes), or revoke by label.
+    Token {
+        #[command(subcommand)]
+        action: McpTokenAction,
+    },
+    /// Show the governance audit trail or verify its SHA-256 hash chain.
+    Audit {
+        /// Verify the hash chain instead of listing entries.
+        #[arg(long)]
+        verify: bool,
+        /// Newest N entries to list (default 20).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum McpTokenAction {
+    /// Create a scoped token; prints the bearer secret exactly once.
+    /// With no capability flag the token is read-only.
+    Add {
+        /// Token label (letters, digits, `-`, `_`, `.`).
+        label: String,
+        /// Allow read tools.
+        #[arg(long)]
+        read: bool,
+        /// Allow the non-destructive write tool (`checkpoint`).
+        #[arg(long)]
+        write: bool,
+        /// Allow destructive tools (`restore`, `rollback`); implies `--write`.
+        #[arg(long)]
+        destructive: bool,
+        /// Restrict to these tool names (repeatable; empty = every tool
+        /// allowed by the capability flags).
+        #[arg(long = "tool", value_name = "NAME")]
+        tools: Vec<String>,
+        /// Restrict vault reads/writes to this snapshot-relative path
+        /// prefix (e.g. `docs/`).
+        #[arg(long = "path", value_name = "PREFIX")]
+        path_prefix: Option<String>,
+        /// Restrict to these snapshot sequence numbers (repeatable;
+        /// empty = all snapshots).
+        #[arg(long = "snapshot")]
+        snapshots: Vec<u64>,
+        /// Restrict checkpoint/rollback/restore to these workspace roots
+        /// (repeatable; empty = any path outside the vault).
+        #[arg(long = "workspace", value_name = "DIR")]
+        workspaces: Vec<PathBuf>,
+        /// Absolute expiry time in unix milliseconds.
+        #[arg(long = "expires-ms")]
+        expires_ms: Option<u64>,
+        /// Expiry relative to now in seconds (mutually exclusive with
+        /// `--expires-ms`).
+        #[arg(long = "expires-in-secs")]
+        expires_in_secs: Option<u64>,
+    },
+    /// List scoped MCP token metadata (never secrets or hashes).
+    List,
+    /// Revoke a scoped MCP token by label.
+    Revoke {
+        /// Token label to revoke.
+        label: String,
+    },
+}
+
+/// Actions for governed agentic operations (`limnium agent ...`, #296).
+#[derive(Clone, Subcommand)]
+enum AgentAction {
+    /// Discover local AI agent configs/prompt/tool/permission files under
+    /// `--root` directories (default: `$HOME`), classify each agent's
+    /// required risk and data access (never env values), and optionally
+    /// register the redacted inventory in the vault.
+    Inventory {
+        /// Directory to search for agent configs (repeatable; default
+        /// `$HOME`).
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// Workspace paths to classify as accessible to discovered agents
+        /// (repeatable).
+        #[arg(long = "workspace", value_name = "DIR")]
+        workspaces: Vec<PathBuf>,
+        /// Persist the redacted inventory in `<vault>/agents/registry.json`.
+        #[arg(long)]
+        register: bool,
+        /// Override the clock (unix milliseconds; tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+    },
+    /// Create a pre-change checkpoint (Agent Guard) of one or more
+    /// workspace directories. `--watch` polls and creates a new
+    /// checkpoint whenever the workspace tree digest changes.
+    Guard {
+        /// Workspace directory to checkpoint (repeatable; required).
+        #[arg(long = "workspace", value_name = "DIR", required = true)]
+        workspaces: Vec<PathBuf>,
+        /// Agent label recorded with the checkpoint.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Free-form checkpoint label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Watch mode: poll and checkpoint detected changes.
+        #[arg(long)]
+        watch: bool,
+        /// Seconds between watch polls (default 1; only with `--watch`).
+        #[arg(long = "interval-secs")]
+        interval_secs: Option<u64>,
+        /// Stop watch mode after N cycles (default 1 with `--watch`;
+        /// 0 = run until interrupted).
+        #[arg(long)]
+        cycles: Option<u32>,
+        /// Override the clock (unix milliseconds; tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+    },
+    /// Compare a checkpoint against the live workspace(s): added,
+    /// deleted, and modified paths, byte impact, and destructive-change
+    /// detection. Records an `agent_anomaly` alert when policy enables it.
+    Diff {
+        /// Checkpoint id.
+        checkpoint: String,
+        /// Override the clock (unix milliseconds; tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+    },
+    /// Roll workspace(s) back to a pre-agent checkpoint byte-exactly
+    /// (Agent Rewind). Without `--confirm <plan_id>` this prints the
+    /// dry-run diff/impact plan and changes nothing; execution creates a
+    /// vault-backed undo checkpoint first.
+    Rewind {
+        /// Checkpoint id (or an undo checkpoint id to undo a rollback).
+        checkpoint: String,
+        /// Print the dry-run plan (the default when `--confirm` is omitted).
+        #[arg(long)]
+        dry_run: bool,
+        /// Exact plan id from the dry run; executes the rewind when it
+        /// still matches the current workspace state.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Override the clock (unix milliseconds; tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+    },
+    /// List Agent Guard checkpoints and the registered agent inventory.
+    Status {
+        /// Override the clock (unix milliseconds; tests/scripts).
+        #[arg(long = "now-ms")]
+        now_ms: Option<u64>,
+    },
+    /// List the governance audit trail or verify its hash chain.
+    Audit {
+        /// Verify the hash chain instead of listing entries.
+        #[arg(long)]
+        verify: bool,
+        /// Newest N entries to list (default 20).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
 enum ImportAction {
     /// Attach and/or import a restic repository.
     Restic {
@@ -3950,6 +4141,10 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "verify-erasure"
             && value.get("clean").and_then(serde_json::Value::as_bool) == Some(false))
+        || ((cmd_kind == "mcp-audit" || cmd_kind == "agent-audit")
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "agent-rewind"
+            && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -4036,17 +4231,57 @@ fn run_cli() -> ExitCode {
         return man_cmd(out);
     }
 
-    // `mcp` speaks JSON-RPC over stdio until stdin reaches EOF and sends
-    // every tool call through the daemon IPC socket; stdout carries
-    // protocol messages only.
-    if matches!(&cli.cmd, Cmd::Mcp) {
-        return match limnium_cli::mcp::serve_stdio(&vault_dir) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{}", error_line(&error.to_string()));
-                ExitCode::FAILURE
+    // `mcp` speaks JSON-RPC over stdio (or HTTP) and sends every tool
+    // call through the daemon IPC socket; stdout carries protocol
+    // messages only. `mcp token ...` and `mcp audit ...` are local vault
+    // management commands.
+    if let Cmd::Mcp {
+        action,
+        token,
+        http,
+        approval_ttl_secs,
+        allow_remote,
+    } = &cli.cmd
+    {
+        match action {
+            Some(McpAction::Token { action }) => {
+                return finish_cmd_result(mcp_token_cmd(&vault_dir, action), json, "mcp-token");
             }
-        };
+            Some(McpAction::Audit { verify, limit }) => {
+                return finish_cmd_result(
+                    mcp_audit_cmd(&vault_dir, *verify, *limit),
+                    json,
+                    "mcp-audit",
+                );
+            }
+            None => {
+                let token = token.clone().or_else(|| {
+                    std::env::var(limnium_cli::mcp::TOKEN_ENV)
+                        .ok()
+                        .filter(|value| !value.is_empty())
+                });
+                let options = limnium_cli::mcp::McpOptions {
+                    token,
+                    approval_ttl_ms: approval_ttl_secs
+                        .map_or(limnium_core::agentgov::DEFAULT_APPROVAL_TTL_MS, |secs| {
+                            secs.saturating_mul(1000)
+                        }),
+                    now_ms: None,
+                };
+                let result = if let Some(addr) = http {
+                    limnium_cli::mcp::serve_http(&vault_dir, addr, &options, *allow_remote)
+                } else {
+                    limnium_cli::mcp::serve_stdio_with(&vault_dir, &options)
+                };
+                return match result {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("{}", error_line(&error.to_string()));
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+        }
     }
 
     let cmd_kind = cmd_kind(&cli.cmd);
@@ -5079,6 +5314,507 @@ fn print_index(value: &serde_json::Value) {
     }
 }
 
+fn finish_cmd_result(result: CmdResult, json: bool, cmd_kind: &str) -> ExitCode {
+    match result {
+        Ok(value) => {
+            if json {
+                println!("{value}");
+            } else {
+                print_human(cmd_kind, &value);
+            }
+            if value_failed(cmd_kind, &value) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(error) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "error": error.to_string()})
+                );
+            } else {
+                eprintln!("{}", error_line(&error.to_string()));
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn mcp_token_cmd(vault_dir: &Path, action: &McpTokenAction) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        McpTokenAction::Add {
+            label,
+            read,
+            write,
+            destructive,
+            tools,
+            path_prefix,
+            snapshots,
+            workspaces,
+            expires_ms,
+            expires_in_secs,
+        } => {
+            if expires_ms.is_some() && expires_in_secs.is_some() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--expires-ms and --expires-in-secs are mutually exclusive".to_string(),
+                ));
+            }
+            let now = limnium_core::now_ms();
+            let expires = match (expires_ms, expires_in_secs) {
+                (Some(ms), _) => Some(*ms),
+                (None, Some(secs)) => Some(now.saturating_add(secs.saturating_mul(1_000))),
+                (None, None) => None,
+            };
+            let scope = limnium_core::agentgov::McpTokenScope {
+                read: *read || (!*write && !*destructive),
+                write: *write || *destructive,
+                destructive: *destructive,
+                tools: tools.clone(),
+                path_prefix: path_prefix.clone().unwrap_or_default(),
+                snapshots: snapshots.clone(),
+                workspaces: workspaces
+                    .iter()
+                    .map(|workspace| workspace.to_string_lossy().to_string())
+                    .collect(),
+            };
+            let mut store = limnium_core::agentgov::McpTokenStore::load(vault_dir)?;
+            let secret = store.add_token(label, scope, expires, now)?;
+            store.save(vault_dir)?;
+            let record = store.tokens.get(label.trim()).cloned();
+            Ok(serde_json::json!({
+                "label": label.trim(),
+                "token": secret,
+                "scope": record.as_ref().map(|record| record.scope.clone()),
+                "expires_ms": expires,
+                "created_ms": now,
+                "note": "Store this bearer token now: only its SHA-256 hash is kept in the vault.",
+            }))
+        }
+        McpTokenAction::List => {
+            let store = limnium_core::agentgov::McpTokenStore::load(vault_dir)?;
+            let tokens = store.listing(limnium_core::now_ms());
+            Ok(serde_json::json!({"count": tokens.len(), "tokens": tokens}))
+        }
+        McpTokenAction::Revoke { label } => {
+            let mut store = limnium_core::agentgov::McpTokenStore::load(vault_dir)?;
+            if !store.revoke_token(label) {
+                return Err(limnium_core::VaultError::InvalidInput(format!(
+                    "no MCP token labelled `{label}`"
+                )));
+            }
+            store.save(vault_dir)?;
+            Ok(serde_json::json!({"revoked": label.trim()}))
+        }
+    }
+}
+
+fn mcp_audit_cmd(vault_dir: &Path, verify: bool, limit: Option<usize>) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    if verify {
+        return to_json(limnium_core::agentgov::verify_audit(vault_dir)?);
+    }
+    let limit = limit.unwrap_or(20).clamp(1, 500);
+    let entries = limnium_core::agentgov::load_audit(vault_dir, Some(limit))?;
+    Ok(serde_json::json!({"count": entries.len(), "entries": entries}))
+}
+
+#[allow(clippy::too_many_lines)]
+fn agent_governance_cmd(vault_dir: &Path, action: AgentAction) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        AgentAction::Inventory {
+            roots,
+            workspaces,
+            register,
+            now_ms,
+        } => {
+            let now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            let policy = limnium_core::policy::Policy::load(vault_dir)?
+                .map(|policy| policy.agents)
+                .unwrap_or_default();
+            let report = limnium_core::agentgov::discover_agents(&roots, &workspaces, &policy);
+            if register {
+                let registry = limnium_core::agentgov::register_inventory(vault_dir, &report, now)?;
+                Ok(serde_json::json!({"report": report, "registry": registry}))
+            } else {
+                to_json(report)
+            }
+        }
+        AgentAction::Guard {
+            workspaces,
+            agent,
+            label,
+            watch,
+            interval_secs,
+            cycles,
+            now_ms,
+        } => {
+            let base_now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            if !watch {
+                let manifest = limnium_core::agentgov::create_checkpoint(
+                    vault_dir,
+                    &workspaces,
+                    agent.as_deref(),
+                    limnium_core::agentgov::CheckpointKind::Guard,
+                    label.as_deref(),
+                    None,
+                    base_now,
+                )?;
+                return to_json(manifest);
+            }
+            let interval = std::time::Duration::from_secs(interval_secs.unwrap_or(1).max(1));
+            let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(1_000);
+            let max_cycles = cycles.unwrap_or(1);
+            let mut checkpoints: Vec<serde_json::Value> = Vec::new();
+            let mut last_digest: Option<String> = None;
+            let mut cycle = 0u32;
+            loop {
+                let now = base_now.saturating_add(u64::from(cycle).saturating_mul(interval_ms));
+                let digest = limnium_core::agentgov::live_tree_digest(&workspaces)?;
+                if last_digest.as_deref() != Some(digest.as_str()) {
+                    let kind = if checkpoints.is_empty() {
+                        if agent.is_some() {
+                            limnium_core::agentgov::CheckpointKind::Guard
+                        } else {
+                            limnium_core::agentgov::CheckpointKind::Watch
+                        }
+                    } else {
+                        limnium_core::agentgov::CheckpointKind::Watch
+                    };
+                    let manifest = limnium_core::agentgov::create_checkpoint(
+                        vault_dir,
+                        &workspaces,
+                        agent.as_deref(),
+                        kind,
+                        label.as_deref(),
+                        None,
+                        now,
+                    )?;
+                    checkpoints.push(to_json(manifest)?);
+                    last_digest = Some(digest);
+                }
+                cycle += 1;
+                if max_cycles != 0 && cycle >= max_cycles {
+                    break;
+                }
+                std::thread::sleep(interval);
+            }
+            Ok(serde_json::json!({
+                "watch": true,
+                "cycles": cycle,
+                "checkpoints": checkpoints,
+                "last_digest": last_digest,
+            }))
+        }
+        AgentAction::Diff { checkpoint, now_ms } => {
+            let now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            let plan = limnium_core::agentgov::diff_checkpoint(vault_dir, &checkpoint, now)?;
+            let alerted = limnium_core::agentgov::alert_destructive_change(vault_dir, &plan, now);
+            let mut value = to_json(&plan)?;
+            if let Some(object) = value.as_object_mut() {
+                object.insert("alert_raised".to_string(), serde_json::Value::Bool(alerted));
+            }
+            Ok(value)
+        }
+        AgentAction::Rewind {
+            checkpoint,
+            dry_run,
+            confirm,
+            now_ms,
+        } => {
+            let now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            if dry_run && confirm.is_some() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "--dry-run and --confirm are mutually exclusive".to_string(),
+                ));
+            }
+            let confirm = if dry_run { None } else { confirm.as_deref() };
+            match limnium_core::agentgov::rewind(vault_dir, &checkpoint, confirm, now)? {
+                limnium_core::agentgov::RewindOutcome::DryRun(plan) => {
+                    let alerted =
+                        limnium_core::agentgov::alert_destructive_change(vault_dir, &plan, now);
+                    let mut value = to_json(&plan)?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("executed".to_string(), serde_json::Value::Bool(false));
+                        object.insert("dry_run".to_string(), serde_json::Value::Bool(true));
+                        object.insert("alert_raised".to_string(), serde_json::Value::Bool(alerted));
+                    }
+                    Ok(value)
+                }
+                limnium_core::agentgov::RewindOutcome::Executed(report) => to_json(&report),
+            }
+        }
+        AgentAction::Status { now_ms } => {
+            let now = now_ms.unwrap_or_else(limnium_core::now_ms);
+            let checkpoints = limnium_core::agentgov::list_checkpoints(vault_dir)?;
+            let registry = limnium_core::agentgov::load_registry(vault_dir)?;
+            Ok(serde_json::json!({
+                "now_ms": now,
+                "checkpoints": checkpoints,
+                "latest_by_workspace": limnium_core::agentgov::latest_checkpoints(vault_dir),
+                "registry": registry,
+            }))
+        }
+        AgentAction::Audit { verify, limit } => mcp_audit_cmd(vault_dir, verify, limit),
+    }
+}
+
+fn print_mcp_token(value: &serde_json::Value) {
+    if let Some(token) = value["token"].as_str() {
+        println!(
+            "MCP token `{}` created",
+            value["label"].as_str().unwrap_or("?")
+        );
+        println!("  token: {token}");
+        let scope = &value["scope"];
+        println!(
+            "  scope: read={} write={} destructive={} tools={} path={} snapshots={} workspaces={}",
+            scope["read"],
+            scope["write"],
+            scope["destructive"],
+            scope["tools"].as_array().map_or(0, Vec::len),
+            if scope["path_prefix"].as_str().unwrap_or("").is_empty() {
+                "all"
+            } else {
+                scope["path_prefix"].as_str().unwrap_or("")
+            },
+            if scope["snapshots"].as_array().is_some_and(Vec::is_empty) {
+                "all".to_string()
+            } else {
+                format!("{:?}", scope["snapshots"])
+            },
+            scope["workspaces"].as_array().map_or(0, Vec::len),
+        );
+        if let Some(expires) = value["expires_ms"].as_u64() {
+            println!("  expires: {expires}");
+        }
+        println!("  store the token now: only its SHA-256 hash is kept in the vault");
+        return;
+    }
+    if let Some(revoked) = value["revoked"].as_str() {
+        println!("MCP token `{revoked}` revoked");
+        return;
+    }
+    let tokens = value["tokens"].as_array().cloned().unwrap_or_default();
+    if tokens.is_empty() {
+        println!("no MCP tokens configured (the server runs read-only as `local`)");
+        return;
+    }
+    println!("MCP tokens: {}", tokens.len());
+    for token in &tokens {
+        println!(
+            "  {} · read={} write={} destructive={} · path={} · snapshots={} · expired={}",
+            token["label"].as_str().unwrap_or("?"),
+            token["read"],
+            token["write"],
+            token["destructive"],
+            if token["path_prefix"].as_str().unwrap_or("").is_empty() {
+                "all"
+            } else {
+                token["path_prefix"].as_str().unwrap_or("")
+            },
+            token["snapshots"].as_array().map_or(0, Vec::len),
+            token["expired"],
+        );
+    }
+}
+
+fn print_agent_audit(value: &serde_json::Value) {
+    if value.get("entries").is_none() && value.get("ok").is_some() {
+        println!(
+            "governance audit chain: {} · {} entry(ies){}",
+            if value["ok"].as_bool().unwrap_or(false) {
+                "OK"
+            } else {
+                "FAILED"
+            },
+            value["entries"],
+            value["head_hash"]
+                .as_str()
+                .map(|hash| format!(" · head {}", &hash[..hash.len().min(16)]))
+                .unwrap_or_default(),
+        );
+        if let Some(error) = value["error"].as_str() {
+            println!("  {error}");
+        }
+        return;
+    }
+    let entries = value["entries"].as_array().cloned().unwrap_or_default();
+    println!("governance audit: {} entry(ies)", entries.len());
+    for entry in &entries {
+        println!(
+            "  #{:<4} {} · {} · {} {} → {}/{}",
+            entry["seq"],
+            limnium_cli::fmtutil::fmt_time(entry["ts_ms"].as_u64().unwrap_or(0)),
+            entry["principal"].as_str().unwrap_or("?"),
+            entry["tool"].as_str().unwrap_or("?"),
+            entry["decision"].as_str().unwrap_or("?"),
+            entry["outcome"].as_str().unwrap_or("?"),
+            entry["action"].as_str().unwrap_or("?"),
+        );
+        if let Some(detail) = entry["detail"].as_str() {
+            println!("       {detail}");
+        }
+    }
+}
+
+fn print_agent_inventory(value: &serde_json::Value) {
+    let report = value.get("report").unwrap_or(value);
+    let agents = report["agents"].as_array().cloned().unwrap_or_default();
+    println!(
+        "agent inventory: {} agent config(s) · {} file(s) scanned · risk low={} medium={} high={}",
+        agents.len(),
+        report["files_scanned"],
+        report["risk_counts"]["low"],
+        report["risk_counts"]["medium"],
+        report["risk_counts"]["high"],
+    );
+    for agent in &agents {
+        println!(
+            "  {} · risk {} · {} · mcp=[{}] · allowed={}{}",
+            agent["kind"].as_str().unwrap_or("?"),
+            agent["risk"].as_str().unwrap_or("?"),
+            agent["config_path"].as_str().unwrap_or("?"),
+            agent["mcp_servers"]
+                .as_array()
+                .map(|list| list
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","))
+                .unwrap_or_default(),
+            agent["policy_allowed"],
+            if agent["permission"]["shell"].as_bool().unwrap_or(false) {
+                " · shell"
+            } else {
+                ""
+            },
+        );
+        for reason in agent["risk_reasons"].as_array().into_iter().flatten() {
+            println!("      reason: {}", reason.as_str().unwrap_or("?"));
+        }
+    }
+    if value.get("registry").is_some() && value.get("report").is_some() {
+        println!("  registered in <vault>/agents/registry.json");
+    }
+}
+
+fn print_agent_checkpoint(value: &serde_json::Value) {
+    if let Some(checkpoints) = value["checkpoints"].as_array() {
+        if value["watch"].as_bool() == Some(true) {
+            println!(
+                "agent guard watch: {} cycle(s) · {} checkpoint(s) created",
+                value["cycles"],
+                checkpoints.len()
+            );
+            for checkpoint in checkpoints {
+                println!(
+                    "  {} · {} file(s) · {} · digest {}",
+                    checkpoint["id"].as_str().unwrap_or("?"),
+                    checkpoint["total_files"],
+                    fmt_bytes(checkpoint["total_bytes"].as_u64().unwrap_or(0)),
+                    checkpoint["digest"].as_str().unwrap_or("?"),
+                );
+            }
+            return;
+        }
+        println!(
+            "agent status: {} checkpoint(s) · registry {}",
+            checkpoints.len(),
+            if value["registry"].is_null() {
+                "not registered".to_string()
+            } else {
+                "present".to_string()
+            }
+        );
+        for checkpoint in checkpoints {
+            println!(
+                "  {} · {} · {} file(s) · {} · workspaces {}",
+                checkpoint["id"].as_str().unwrap_or("?"),
+                checkpoint["kind"].as_str().unwrap_or("?"),
+                checkpoint["total_files"],
+                fmt_bytes(checkpoint["total_bytes"].as_u64().unwrap_or(0)),
+                checkpoint["workspaces"].as_array().map_or(0, Vec::len),
+            );
+        }
+        return;
+    }
+    println!(
+        "checkpoint {} · {} file(s) · {} · digest {}",
+        value["id"].as_str().unwrap_or("?"),
+        value["total_files"],
+        fmt_bytes(value["total_bytes"].as_u64().unwrap_or(0)),
+        value["digest"].as_str().unwrap_or("?"),
+    );
+    for workspace in value["workspaces"].as_array().into_iter().flatten() {
+        println!(
+            "  workspace {} · {} entries",
+            workspace["root"].as_str().unwrap_or("?"),
+            workspace["files"].as_array().map_or(0, Vec::len),
+        );
+    }
+}
+
+fn print_agent_diff(value: &serde_json::Value) {
+    println!(
+        "agent diff · checkpoint {} · destructive={} · severity {} · +{} added, -{} deleted, ~{} modified · plan {}",
+        value["checkpoint_id"].as_str().unwrap_or("?"),
+        value["destructive"],
+        value["severity"].as_str().unwrap_or("?"),
+        value["total_added"],
+        value["total_deleted"],
+        value["total_modified"],
+        value["plan_id"].as_str().unwrap_or("?"),
+    );
+    for reason in value["destructive_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!("  reason: {}", reason.as_str().unwrap_or("?"));
+    }
+    for workspace in value["workspaces"].as_array().into_iter().flatten() {
+        println!("  workspace {}", workspace["root"].as_str().unwrap_or("?"));
+        for (key, marker) in [("added", "+"), ("deleted", "-"), ("modified", "~")] {
+            for path in workspace[key].as_array().into_iter().flatten() {
+                println!("    {marker} {}", path.as_str().unwrap_or("?"));
+            }
+        }
+    }
+}
+
+fn print_agent_rewind(value: &serde_json::Value) {
+    if value["executed"].as_bool() == Some(true) || value["undo_checkpoint_id"].is_string() {
+        println!(
+            "agent rewind executed · checkpoint {} · undo checkpoint {} · restored {} file(s), removed {} · {} · verified={}",
+            value["checkpoint_id"].as_str().unwrap_or("?"),
+            value["undo_checkpoint_id"].as_str().unwrap_or("?"),
+            value["restored_files"],
+            value["removed_files"],
+            fmt_bytes(value["restored_bytes"].as_u64().unwrap_or(0)),
+            value["verified"],
+        );
+        return;
+    }
+    println!(
+        "agent rewind dry-run · checkpoint {} · destructive={} · plan {} (nothing modified)",
+        value["checkpoint_id"].as_str().unwrap_or("?"),
+        value["destructive"],
+        value["plan_id"].as_str().unwrap_or("?"),
+    );
+    for reason in value["destructive_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        println!("  reason: {}", reason.as_str().unwrap_or("?"));
+    }
+    println!("  run again with --confirm <plan_id> to execute (creates an undo checkpoint first)");
+}
+
 fn print_classify_scan(value: &serde_json::Value) {
     println!(
         "classification scan: {} file(s), {} read · {} finding(s) in {} file(s) · {} snapshot(s) · {} live root(s)",
@@ -6080,6 +6816,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             "mount is handled before dispatch".to_string(),
         )),
         Cmd::Agent {
+            action,
             source,
             token,
             tag,
@@ -6090,25 +6827,38 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             burst_bytes,
             pause_windows,
             tls,
-        } => agent_cmd(
-            vault_dir,
-            json,
-            &AgentCliArgs {
-                source,
-                token,
-                tag,
-                staging,
-                interval,
-                limits: limnium_cli::serve::merge_limit_flags(
-                    &limnium_core::RateLimitConfig::default(),
-                    upload_bps,
-                    download_bps,
-                    burst_bytes,
-                    &pause_windows,
-                )?,
-                tls: tls.to_options(),
-            },
-        ),
+        } => {
+            if let Some(action) = action {
+                agent_governance_cmd(vault_dir, action)
+            } else {
+                let source = source.ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(
+                        "agent push mode requires --source <DIR>, or use an `agent` subcommand \
+                         (inventory, guard, diff, rewind, status, audit)"
+                            .to_string(),
+                    )
+                })?;
+                agent_cmd(
+                    vault_dir,
+                    json,
+                    &AgentCliArgs {
+                        source,
+                        token,
+                        tag,
+                        staging,
+                        interval,
+                        limits: limnium_cli::serve::merge_limit_flags(
+                            &limnium_core::RateLimitConfig::default(),
+                            upload_bps,
+                            download_bps,
+                            burst_bytes,
+                            &pause_windows,
+                        )?,
+                        tls: tls.to_options(),
+                    },
+                )
+            }
+        }
         Cmd::Prune { policy, dry_run } => {
             prune_cmd(vault_dir, policy.into_policy(), dry_run, identity)
         }
@@ -6398,7 +7148,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
             webhook.as_deref(),
         ),
         // Handled in `run_cli` before any vault/daemon dispatch.
-        Cmd::Mcp => Err(limnium_core::VaultError::InvalidInput(
+        Cmd::Mcp { .. } => Err(limnium_core::VaultError::InvalidInput(
             "mcp is handled before vault dispatch".to_string(),
         )),
         Cmd::Completions { .. } | Cmd::Man { .. } => Err(limnium_core::VaultError::InvalidInput(
@@ -14093,6 +14843,12 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "classify-status" => print_classify_status(value),
         "classify-report" => print_classify_report(value),
         "classify-redact" => println!("{}", value["text"].as_str().unwrap_or("")),
+        "mcp-token" => print_mcp_token(value),
+        "mcp-audit" | "agent-audit" => print_agent_audit(value),
+        "agent-inventory" => print_agent_inventory(value),
+        "agent-guard" | "agent-status" => print_agent_checkpoint(value),
+        "agent-diff" => print_agent_diff(value),
+        "agent-rewind" => print_agent_rewind(value),
         "import" => print_import(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
@@ -19410,9 +20166,21 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Diff { .. } => "diff",
         Cmd::Sync { .. } => "sync",
         Cmd::Serve { .. } => "serve",
-        Cmd::Mcp => "mcp",
+        Cmd::Mcp { action, .. } => match action {
+            Some(McpAction::Token { .. }) => "mcp-token",
+            Some(McpAction::Audit { .. }) => "mcp-audit",
+            None => "mcp",
+        },
         Cmd::Mount { .. } => "mount",
-        Cmd::Agent { .. } => "agent",
+        Cmd::Agent { action, .. } => match action {
+            None => "agent",
+            Some(AgentAction::Inventory { .. }) => "agent-inventory",
+            Some(AgentAction::Guard { .. }) => "agent-guard",
+            Some(AgentAction::Diff { .. }) => "agent-diff",
+            Some(AgentAction::Rewind { .. }) => "agent-rewind",
+            Some(AgentAction::Status { .. }) => "agent-status",
+            Some(AgentAction::Audit { .. }) => "agent-audit",
+        },
         Cmd::Prune { .. } => "prune",
         Cmd::Gc { .. } => "gc",
         Cmd::Cache { .. } => "cache",

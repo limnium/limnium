@@ -6,6 +6,7 @@
 //! GUI consumes the daemon's IPC, never this crate directly.
 
 pub mod agent;
+pub mod agentgov;
 pub mod ai;
 pub mod airgap;
 pub mod anomaly;
@@ -118,6 +119,18 @@ pub mod worm;
 pub use agent::{
     push_vault_to_serve, push_vault_to_serve_with_identity, push_vault_to_serve_with_tls,
     run_agent, AgentOptions, AgentReport,
+};
+pub use agentgov::{
+    alert_destructive_change, append_audit, args_digest, check_agent_action_policy,
+    create_checkpoint, diff_checkpoint, discover_agents, list_checkpoints, live_tree_digest,
+    load_audit, load_checkpoint, load_registry, record_governance_alert, register_inventory,
+    rewind, verify_audit, AgentEntry, AgentInventoryReport, AgentPermission, AgentRegistry,
+    ApprovalError, ApprovalRecord, ApprovalStore, AuditEntry, AuditVerification, CheckpointFile,
+    CheckpointKind, CheckpointManifest, CheckpointSummary, FileKind, McpPrincipal, McpTokenListing,
+    McpTokenRecord, McpTokenScope, McpTokenStore, RewindOutcome, RewindPlan, RewindReport,
+    TokenAuthError, WorkspaceDiff, WorkspaceEntry, AGENTS_DIR, APPROVALS_FILE, APPROVAL_PREFIX,
+    AUDIT_FILE, AUDIT_GENESIS_HASH, CHECKPOINTS_DIR, DEFAULT_APPROVAL_TTL_MS, REGISTRY_FILE,
+    TOKENS_FILE, TOKEN_PREFIX,
 };
 pub use ai::{
     answer_question, ask_space_context, ask_vault_context, build_ask_prompt,
@@ -269,9 +282,9 @@ pub use photos::{
 pub use pit::{DiffChange, DiffEntry, DiffReport, LsReport, SyncReport};
 pub use policy::{
     available_space_bytes, check_min_free_space, dedup_reclaimed_bytes, enforce_min_free_space,
-    migrate_from_vault, resolve_policy, ClassificationPolicy, DlpAction, GuardrailEvaluation,
-    PlanOptions, Policy, PolicyExplanation, PolicyOrigin, PolicyProjection, ResolvedPolicy,
-    TierBytes,
+    migrate_from_vault, resolve_policy, AgentPolicy, AgentRisk, ClassificationPolicy, DlpAction,
+    GuardrailEvaluation, PlanOptions, Policy, PolicyExplanation, PolicyOrigin, PolicyProjection,
+    ResolvedPolicy, TierBytes,
 };
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use por_protocol::{

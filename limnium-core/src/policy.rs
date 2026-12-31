@@ -907,6 +907,142 @@ impl ClassificationPolicy {
     }
 }
 
+/// Risk level of a discovered or registered AI agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRisk {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl AgentRisk {
+    /// Canonical wire name (`low`, `medium`, `high`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AgentRisk::Low => "low",
+            AgentRisk::Medium => "medium",
+            AgentRisk::High => "high",
+        }
+    }
+
+    /// Parse a risk level (case-insensitive; `minimal`/`none` map to
+    /// `low`, `critical`/`severe` map to `high`).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "low" | "minimal" | "none" => Some(AgentRisk::Low),
+            "medium" | "moderate" | "med" => Some(AgentRisk::Medium),
+            "high" | "critical" | "severe" => Some(AgentRisk::High),
+            _ => None,
+        }
+    }
+
+    /// Numeric rank for threshold comparisons.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            AgentRisk::Low => 0,
+            AgentRisk::Medium => 1,
+            AgentRisk::High => 2,
+        }
+    }
+}
+
+fn default_agent_max_risk() -> AgentRisk {
+    AgentRisk::High
+}
+
+/// Governance policy for agentic AI operations (#296): MCP write and
+/// destructive tools, agent workspaces, and destructive-change alerts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // independent governance toggles
+pub struct AgentPolicy {
+    /// Enable agent governance rules (inventory policy gating, blocked
+    /// paths/workspaces, destructive-action policy).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Highest agent risk level allowed by inventory/registration
+    /// (`low` | `medium` | `high`; default `high`). Higher-risk agents
+    /// are still reported but marked `policy_allowed: false`.
+    #[serde(default = "default_agent_max_risk")]
+    pub max_risk: AgentRisk,
+    /// Refuse destructive agent/MCP actions (`restore`, `rollback`)
+    /// outright.
+    #[serde(default)]
+    pub block_destructive: bool,
+    /// Destructive actions require an explicit `confirm` approval bound
+    /// to the exact tool, arguments, and plan id (default `true`).
+    #[serde(default = "default_true")]
+    pub require_confirmation: bool,
+    /// Automatically create a checkpoint before write/destructive MCP
+    /// tools (default `true`).
+    #[serde(default = "default_true")]
+    pub auto_checkpoint: bool,
+    /// Allowed workspace roots for agent/MCP checkpoints and rollbacks
+    /// (empty = any path outside the vault).
+    #[serde(default)]
+    pub allowed_workspaces: Vec<String>,
+    /// Path patterns refused for agent/MCP writes (`blocked_paths`),
+    /// matched as prefix or glob.
+    #[serde(default)]
+    pub blocked_paths: Vec<String>,
+    /// Record `agent_anomaly` / `agent_blocked` alerts (default `true`).
+    #[serde(default = "default_true")]
+    pub alert_on_destructive: bool,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_risk: default_agent_max_risk(),
+            block_destructive: false,
+            require_confirmation: true,
+            auto_checkpoint: true,
+            allowed_workspaces: Vec::new(),
+            blocked_paths: Vec::new(),
+            alert_on_destructive: true,
+        }
+    }
+}
+
+impl AgentPolicy {
+    /// Whether every field equals the default (omitted from canonical
+    /// default JSON).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Validate path lists.
+    pub fn validate(&self) -> Result<()> {
+        for (index, path) in self.allowed_workspaces.iter().enumerate() {
+            if path.trim().is_empty() {
+                return Err(VaultError::Corrupt(format!(
+                    "agents: allowed_workspaces[{index}] must not be empty"
+                )));
+            }
+            if path.split(['/', '\\']).any(|part| part == "..") {
+                return Err(VaultError::Corrupt(format!(
+                    "agents: allowed_workspaces[{index}] must not contain `..`"
+                )));
+            }
+        }
+        for (index, pattern) in self.blocked_paths.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(VaultError::Corrupt(format!(
+                    "agents: blocked_paths[{index}] must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The complete declarative policy (`<vault>/policy.json`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -945,6 +1081,10 @@ pub struct Policy {
     /// canonical JSON when default (disabled).
     #[serde(default, skip_serializing_if = "ClassificationPolicy::is_default")]
     pub classification: ClassificationPolicy,
+    /// Governed agentic operations policy (#296). Omitted from canonical
+    /// JSON when default (disabled).
+    #[serde(default, skip_serializing_if = "AgentPolicy::is_default")]
+    pub agents: AgentPolicy,
 }
 
 impl Default for Policy {
@@ -966,6 +1106,7 @@ impl Default for Policy {
             worm: WormPolicy::default(),
             anomaly: AnomalyThresholds::default(),
             classification: ClassificationPolicy::default(),
+            agents: AgentPolicy::default(),
         }
     }
 }
@@ -1096,6 +1237,7 @@ impl Policy {
         self.worm.validate_against(&self.placement.providers)?;
         self.anomaly.validate()?;
         self.classification.validate()?;
+        self.agents.validate()?;
 
         let book = self.price_book();
         for (tier, provider_id) in &self.placement.tier_providers {
@@ -1492,6 +1634,22 @@ impl Policy {
                     self.classification.unexpected_paths.len(),
                     self.classification.stale_after_days,
                     self.classification.alert_on_exfiltration,
+                ),
+            },
+            SectionExplanation {
+                section: "agents".to_string(),
+                summary: format!(
+                    "enabled={} · max_risk={} · block_destructive={} · require_confirmation={} · \
+                     auto_checkpoint={} · allowed_workspaces={} · blocked_paths={} · \
+                     alert_on_destructive={}",
+                    self.agents.enabled,
+                    self.agents.max_risk.as_str(),
+                    self.agents.block_destructive,
+                    self.agents.require_confirmation,
+                    self.agents.auto_checkpoint,
+                    self.agents.allowed_workspaces.len(),
+                    self.agents.blocked_paths.len(),
+                    self.agents.alert_on_destructive,
                 ),
             },
         ];
