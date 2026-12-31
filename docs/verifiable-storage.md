@@ -13,7 +13,8 @@ what waits on engine work.
 | `verify --deep --repair` (self-healing EC repair) | **surfaced** (scrub `full`/`sample` route through the engine; JSON `deep` report follows `deep-repair-v1.schema.json`) | `limnifs_core::deep_repair` (0.4.7+) |
 | `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |
 | Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers + credential-aware engine `S3Locator` with SigV4 for `s3://`, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `S3Locator`, `open_manifest_only_store_with_locator_and_cache` |
-| Signature verification / signing-mldsa | opt-in per owner policy (never default) | `signing-mldsa` feature |
+| Signature verification / signing-mldsa | **surfaced behind opt-in** (never default): `limnium backup --ml-dsa` or `vault.toml` `signing.mldsa = true` with an ML-DSA-65 signing key (`key generate-signing --ml-dsa`); Ed25519 manifests still verify; `keys/signers.json` pins both schemes | `signing-mldsa` feature (enabled for the opt-in path) |
+| Post-quantum key envelopes | **surfaced**: `limnium key generate --pq` (hybrid `MLKEM768-X25519` identity), `limnium key add --recipient <hybrid>` (mixed v3 readers), `limnium key rotate --pq` (v2 hybrid `vault.key`, old readers fail with a version error); defaults stay v1 X25519 | `key-wrap-pq` feature (enabled for the opt-in path) |
 
 ## Selective disclosure
 

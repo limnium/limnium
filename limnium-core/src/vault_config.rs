@@ -82,6 +82,19 @@ impl EncryptionProfile {
     }
 }
 
+/// Signing profile configuration (`[signing]` in `vault.toml`, or the
+/// top-level dotted `signing.mldsa = true` form). Opt-in ML-DSA-65
+/// manifest profile (#218): `mldsa = false` (the default) keeps Ed25519
+/// manifest signatures. Existing Ed25519 manifests continue to verify
+/// when the ML-DSA profile is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningConfig {
+    /// Sign new snapshot manifests with ML-DSA-65 (opt-in; requires an
+    /// ML-DSA-65 signing key and `--ml-dsa` or this flag).
+    #[serde(default)]
+    pub mldsa: bool,
+}
+
 /// Parsed and validated `vault.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultConfig {
@@ -93,6 +106,9 @@ pub struct VaultConfig {
     /// [`RemoteReadConfig`].
     #[serde(default)]
     pub remote: RemoteReadConfig,
+    /// Opt-in ML-DSA manifest signing profile (#218).
+    #[serde(default)]
+    pub signing: SigningConfig,
 }
 
 impl Default for VaultConfig {
@@ -103,6 +119,7 @@ impl Default for VaultConfig {
             encryption_profile: EncryptionProfile::None,
             tiers: TierPolicy::default(),
             remote: RemoteReadConfig::default(),
+            signing: SigningConfig::default(),
         }
     }
 }
@@ -140,7 +157,7 @@ impl VaultConfig {
                 let name = header.strip_suffix(']').map(str::trim).ok_or_else(|| {
                     VaultError::Corrupt(format!("vault.toml:{lineno}: malformed section header"))
                 })?;
-                if !matches!(name, "vault" | "tiers" | "remote") {
+                if !matches!(name, "vault" | "tiers" | "remote" | "signing") {
                     return Err(VaultError::Corrupt(format!(
                         "vault.toml:{lineno}: unknown section [{name}]"
                     )));
@@ -155,6 +172,14 @@ impl VaultConfig {
             })?;
             let key = key.trim();
             let value = value.trim();
+            // Accept the literal dotted form `signing.mldsa = true` at
+            // the top of the file as well as the `[signing]` table.
+            if section.is_empty() {
+                if let Some(dotted) = key.strip_prefix("signing.") {
+                    apply_entry(&mut config, "signing", dotted.trim(), value, lineno)?;
+                    continue;
+                }
+            }
             apply_entry(&mut config, &section, key, value, lineno)?;
         }
         config.validate()?;
@@ -213,7 +238,11 @@ impl VaultConfig {
              # AWS-style INI credentials file path for s3:// locators (empty: AWS env vars only; never secret values).\n\
              s3_credentials_file = \"{}\"\n\
              # Profile inside the S3 credentials file (empty: AWS_PROFILE / default).\n\
-             s3_profile = \"{}\"\n",
+             s3_profile = \"{}\"\n\
+             \n\
+             [signing]\n\
+             # Opt-in ML-DSA-65 manifest signing profile (#218; default false keeps Ed25519).\n\
+             mldsa = {}\n",
             self.band_target_bytes,
             self.locator_class.as_str(),
             self.encryption_profile.as_str(),
@@ -228,7 +257,8 @@ impl VaultConfig {
             s3_region,
             s3_endpoint,
             s3_credentials_file,
-            s3_profile
+            s3_profile,
+            self.signing.mldsa
         )
     }
 
@@ -343,6 +373,9 @@ fn apply_entry(
             let text = parse_string(value, lineno, key)?;
             config.remote.s3_profile = (!text.is_empty()).then_some(text);
         }
+        ("signing", "mldsa") => {
+            config.signing.mldsa = parse_bool(value, lineno, key)?;
+        }
         ("", _) => {
             return Err(VaultError::Corrupt(format!(
                 "vault.toml:{lineno}: key `{key}` appears before any section"
@@ -385,6 +418,16 @@ fn parse_string(value: &str, lineno: usize, key: &str) -> Result<String> {
         )));
     }
     Ok(inner.to_string())
+}
+
+fn parse_bool(value: &str, lineno: usize, key: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(VaultError::Corrupt(format!(
+            "vault.toml:{lineno}: `{key}` must be `true` or `false`, got `{other}`"
+        ))),
+    }
 }
 
 fn parse_u64(value: &str, lineno: usize, key: &str) -> Result<u64> {

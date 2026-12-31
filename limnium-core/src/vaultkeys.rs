@@ -1,14 +1,17 @@
-//! Vault key model: one 32-byte vault master key wrapped to N X25519
-//! recipients, cheap rotation over the tiny envelope files only, and
-//! Ed25519 manifest signatures (`limnifs_core::signing`).
+//! Vault key model: one 32-byte vault master key wrapped to N
+//! recipients (X25519 or hybrid `MLKEM768-X25519`), cheap rotation over
+//! the tiny envelope files only, and manifest signatures (Ed25519
+//! default; opt-in ML-DSA-65 profile, #218).
 //!
 //! On-disk layout:
 //!
 //! ```text
 //! vault.key             engine envelope file (`limnifs_core::vault_crypto`):
-//!                       LVKE header + one HPKE X25519 envelope per recipient
+//!                       LVKE header + one record per recipient, version 1
+//!                       (X25519), 2 (hybrid X25519+ML-KEM-768) or 3 (mixed)
 //! keys/state.json       public metadata: AEAD/key-wrap names, generation, timestamps
-//! keys/signers.json     pinned Ed25519 public keys trusted for manifest signatures
+//! keys/signers.json     pinned signer public keys (Ed25519 bare hex; ML-DSA
+//!                       scheme-prefixed `ml-dsa-65:<hex>`) trusted for signatures
 //! keys/<recipient>.json legacy per-recipient JSON envelopes (pre-engine layout;
 //!                       read for compatibility and migrated to `vault.key`)
 //! ```
@@ -19,11 +22,19 @@
 //! `--signing-key` (or `$LIMNIUM_IDENTITY` / `$LIMNIUM_SIGNING_KEY`),
 //! never inside the vault.
 //!
-//! Rotation (`rewrap`, `key remove`) rewraps only the tiny `vault.key`
-//! envelopes — never slab bytes and never the master key itself (the
-//! same master key must keep opening previously sealed drops). The
-//! generation counter is bumped in `keys/state.json`; removed
-//! recipients lose their envelope and can no longer unwrap.
+//! Rotation (`rewrap`, `key remove`, `key rotate --pq`) rewraps only
+//! the tiny `vault.key` envelopes — never slab bytes and never the
+//! master key itself (the same master key must keep opening previously
+//! sealed drops). The generation counter is bumped in
+//! `keys/state.json`; removed recipients lose their envelope and can no
+//! longer unwrap.
+//!
+//! Post-quantum envelopes (#218): hybrid recipients use the engine's
+//! `MLKEM768-X25519` KEM (envelope version 2, all-hybrid; version 3
+//! mixes classical X25519 and hybrid recipients in one file). A
+//! version-2/3 hybrid envelope is rejected with a clean version error
+//! by an X25519-only identity or an old reader; defaults stay v1
+//! X25519 until the operator runs `limnium key rotate --pq`.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -31,8 +42,17 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use limnifs_core::aead::AEAD_XCHACHA20_POLY1305;
+use limnifs_core::external_key::{
+    ExternalKeyAlgorithm, ExternalKeyRecipient, KEY_REFERENCE_MAX_LEN,
+};
 use limnifs_core::key_wrap::{unwrap_key, KeyPair, WrappedKey};
-use limnifs_core::signing::{self, SignatureBundle, SigningKeyPair};
+use limnifs_core::key_wrap_pq::{
+    unwrap_key_hybrid, HybridKeyPair, HybridPublicKey, HybridWrappedKey, HYBRID_ENCAPS_KEY_LEN,
+    HYBRID_KEM_CIPHERTEXT_LEN,
+};
+use limnifs_core::signing::{
+    self, ManifestSignature, PrivateKeyMaterial, SignScheme, SigningKeyPair,
+};
 use limnifs_core::vault_crypto::{self, VaultKey};
 use serde::{Deserialize, Serialize};
 
@@ -42,44 +62,270 @@ use crate::error::{Result, VaultError};
 pub const MASTER_KEY_LEN: usize = 32;
 /// Length of an X25519 public/secret key in bytes.
 pub const PUBLIC_KEY_LEN: usize = 32;
+/// Length of a hybrid `MLKEM768-X25519` encapsulation key
+/// (`ek_PQ || ek_T`, 1216 bytes).
+pub const HYBRID_PUBLIC_KEY_LEN: usize = HYBRID_ENCAPS_KEY_LEN;
 /// Directory (under the vault root) holding key state and envelopes.
 pub const KEYS_DIR: &str = "keys";
 /// Envelope/state schema version.
 pub const KEY_SCHEMA_VERSION: u32 = 1;
 /// AEAD algorithm name recorded in key metadata.
 pub const AEAD_ALGORITHM: &str = "xchacha20-poly1305";
-/// Key-wrap algorithm name recorded in envelope metadata.
+/// Key-wrap algorithm name recorded in envelope metadata for v1 X25519
+/// envelopes.
 pub const WRAP_ALGORITHM: &str = "x25519-hkdf-sha256-xchacha20-poly1305";
+/// Key-wrap algorithm name for hybrid X25519 + ML-KEM-768 (v2) envelopes.
+pub const PQ_WRAP_ALGORITHM: &str = "mlkem768-x25519-hkdf-sha256-xchacha20-poly1305";
+/// Key-wrap algorithm name for mixed v3 envelopes (X25519 and hybrid
+/// recipients in one `vault.key`).
+pub const MIXED_WRAP_ALGORITHM: &str = "mixed-x25519-mlkem768-hkdf-sha256-xchacha20-poly1305";
+/// Identity-file algorithm name for X25519 recipients.
+pub const IDENTITY_ALGORITHM_X25519: &str = "x25519";
+/// Identity-file algorithm name for hybrid `MLKEM768-X25519` recipients.
+pub const IDENTITY_ALGORITHM_HYBRID: &str = "mlkem768-x25519";
 
 const STATE_FILE: &str = "state.json";
 const SIGNERS_FILE: &str = "signers.json";
 const RECIPIENT_ID_BYTES: usize = 8;
 const ENVELOPE_MAGIC: &[u8; 4] = b"LVKE";
-const ENVELOPE_VERSION: u8 = 1;
+/// Envelope-file version byte: X25519-only (v1) envelopes.
+const ENVELOPE_VERSION_V1: u8 = 1;
+/// Envelope-file version byte: hybrid X25519 + ML-KEM-768 (v2) envelopes.
+const ENVELOPE_VERSION_HYBRID: u8 = 2;
+/// Envelope-file version byte: mixed-algorithm (v3) envelopes.
+const ENVELOPE_VERSION_MIXED: u8 = 3;
 const ENVELOPE_HEADER_LEN: usize = 4 + 1 + 1 + 4;
 const ENVELOPE_RECORD_FIXED: usize = 32 + 32 + 4;
-/// Serialized bytes one recipient adds to `vault.key` (public + ephemeral
-/// + length + 48-byte wrapped key).
-const ENVELOPE_RECORD_LEN: u64 = 116;
+/// Recipient key-wrap algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RecipientAlgorithm {
+    /// Classical X25519 (v1 envelopes).
+    X25519,
+    /// Hybrid `MLKEM768-X25519` (v2 envelopes; FIPS 203 ML-KEM-768 +
+    /// X25519 under the `MLKEM768-X25519` combiner).
+    MlKem768X25519,
+}
 
-/// One recipient envelope parsed from the engine `vault.key` file.
+impl RecipientAlgorithm {
+    /// Identity-file / metadata algorithm name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519 => IDENTITY_ALGORITHM_X25519,
+            Self::MlKem768X25519 => IDENTITY_ALGORITHM_HYBRID,
+        }
+    }
+
+    /// Wrap algorithm name recorded in key listings.
+    #[must_use]
+    pub const fn wrap_algorithm(self) -> &'static str {
+        match self {
+            Self::X25519 => WRAP_ALGORITHM,
+            Self::MlKem768X25519 => PQ_WRAP_ALGORITHM,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            IDENTITY_ALGORITHM_X25519 => Some(Self::X25519),
+            IDENTITY_ALGORITHM_HYBRID => Some(Self::MlKem768X25519),
+            _ => None,
+        }
+    }
+}
+
+/// A recipient public key: classical X25519 (32 bytes) or hybrid
+/// `MLKEM768-X25519` (1216-byte encapsulation key `ek_PQ || ek_T`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecipientKey {
+    /// Classical X25519 public key.
+    X25519([u8; 32]),
+    /// Hybrid `MLKEM768-X25519` encapsulation key.
+    MlKem768X25519(Box<HybridPublicKey>),
+}
+
+impl RecipientKey {
+    /// Parse a recipient public key from hex: optional `x25519:` or
+    /// `mlkem768-x25519:` prefix, or bare hex classified by length
+    /// (32 bytes X25519, 1216 bytes hybrid).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed hex, an unsupported length, or an
+    /// invalid ML-KEM-768 encapsulation key.
+    pub fn parse(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let (algorithm, hex_part) = if let Some(rest) = trimmed.strip_prefix("x25519:") {
+            (Some(RecipientAlgorithm::X25519), rest)
+        } else if let Some(rest) = trimmed.strip_prefix("mlkem768-x25519:") {
+            (Some(RecipientAlgorithm::MlKem768X25519), rest)
+        } else {
+            (None, trimmed)
+        };
+        let bytes = hex_decode(hex_part)?;
+        match (algorithm, bytes.len()) {
+            (Some(RecipientAlgorithm::X25519) | None, 32) => {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                Ok(Self::X25519(out))
+            }
+            (Some(RecipientAlgorithm::MlKem768X25519) | None, HYBRID_PUBLIC_KEY_LEN) => {
+                let key = HybridPublicKey::from_bytes(&bytes)
+                    .map_err(|e| corrupt(format!("hybrid recipient public key: {e}")))?;
+                Ok(Self::MlKem768X25519(Box::new(key)))
+            }
+            (_, len) => Err(corrupt(format!(
+                "recipient public key must be {PUBLIC_KEY_LEN} bytes (x25519) or \
+                 {HYBRID_PUBLIC_KEY_LEN} bytes (mlkem768-x25519), got {len} bytes"
+            ))),
+        }
+    }
+
+    /// Algorithm of this recipient key.
+    #[must_use]
+    pub const fn algorithm(&self) -> RecipientAlgorithm {
+        match self {
+            Self::X25519(_) => RecipientAlgorithm::X25519,
+            Self::MlKem768X25519(_) => RecipientAlgorithm::MlKem768X25519,
+        }
+    }
+
+    /// Raw public-key bytes (`32` X25519, `1216` hybrid).
+    #[must_use]
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::X25519(key) => key.to_vec(),
+            Self::MlKem768X25519(key) => key.to_bytes().to_vec(),
+        }
+    }
+
+    /// Lowercase hex of [`Self::public_key_bytes`].
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex_encode(&self.public_key_bytes())
+    }
+
+    /// Short display id (first 8 bytes of the public key, hex).
+    #[must_use]
+    pub fn recipient_id(&self) -> String {
+        recipient_id(self)
+    }
+
+    /// The X25519 public key, when this is a classical recipient.
+    #[must_use]
+    pub fn x25519_bytes(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::X25519(key) => Some(*key),
+            Self::MlKem768X25519(_) => None,
+        }
+    }
+
+    /// The hybrid encapsulation key, when this is a hybrid recipient.
+    #[must_use]
+    pub fn hybrid(&self) -> Option<&HybridPublicKey> {
+        match self {
+            Self::X25519(_) => None,
+            Self::MlKem768X25519(key) => Some(key.as_ref()),
+        }
+    }
+
+    fn sort_key(&self) -> Vec<u8> {
+        self.public_key_bytes()
+    }
+}
+
+/// One wrapped recipient key inside a parsed `vault.key` file.
+#[derive(Clone, Debug)]
+enum EngineWrap {
+    X25519(WrappedKey),
+    Hybrid(HybridWrappedKey),
+}
+
+/// One recipient envelope parsed from the engine `vault.key` file (any
+/// envelope version).
+#[derive(Clone, Debug)]
 struct EngineEnvelope {
-    recipient: [u8; 32],
-    wrapped: WrappedKey,
+    recipient: RecipientKey,
+    wrapped: EngineWrap,
+    /// Non-secret external-key reference (version 3 only; `None` for
+    /// product-written vaults).
+    key_reference: Option<String>,
+    /// True when parsed from a version-3 mixed record (the record
+    /// carries the algorithm id and reference length prefix).
+    mixed: bool,
+}
+
+/// A recipient entry carried through envelope rewrites: the key plus
+/// any version-3 external key reference to preserve.
+#[derive(Clone, Debug)]
+struct RecipientEntry {
+    key: RecipientKey,
+    key_reference: Option<String>,
+}
+
+impl EngineEnvelope {
+    fn into_entry(self) -> RecipientEntry {
+        RecipientEntry {
+            key: self.recipient,
+            key_reference: self.key_reference,
+        }
+    }
+
+    fn algorithm(&self) -> RecipientAlgorithm {
+        self.recipient.algorithm()
+    }
+
+    /// Serialized size of this recipient record (excluding the 42-byte
+    /// header and 32-byte trailing checksum).
+    fn record_len(&self) -> u64 {
+        let (public_len, transcript_len, wrapped_len, fixed_prefix) = match &self.wrapped {
+            EngineWrap::X25519(wrapped) => {
+                (PUBLIC_KEY_LEN, PUBLIC_KEY_LEN, wrapped.ciphertext.len(), 4)
+            }
+            EngineWrap::Hybrid(wrapped) => (
+                HYBRID_ENCAPS_KEY_LEN,
+                HYBRID_KEM_CIPHERTEXT_LEN,
+                wrapped.ciphertext.len(),
+                4,
+            ),
+        };
+        let ref_len = self.key_reference.as_ref().map_or(0, String::len);
+        if self.mixed {
+            // Version 3 record: alg(1) + ref_len(2) + ref + public_key +
+            // transcript + wrapped_len(4) + wrapped.
+            (1 + 2 + ref_len + public_len + transcript_len + 4 + wrapped_len) as u64
+        } else {
+            // v1/v2 record: public/ek + transcript + len(4) + wrapped.
+            (fixed_prefix + public_len + transcript_len + wrapped_len) as u64
+        }
+    }
+}
+
+fn read_le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn read_le_u16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
 }
 
 /// Parse `<vault>/vault.key` bytes using the engine's documented LVKE
-/// layout (checksum verified with BLAKE3). Kept in the product only so
-/// recipient listing and `key unwrap` hex output do not need key
-/// material; unwrap/write/rewrap go through the engine helpers.
-fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, Vec<EngineEnvelope>)> {
+/// layout (versions 1 X25519, 2 hybrid X25519+ML-KEM-768, 3 mixed;
+/// checksum verified with BLAKE3). Kept in the product so recipient
+/// listing, `key unwrap` hex output, and clean version errors do not
+/// need key material; envelope writes go through the engine helpers.
+fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, u8, Vec<EngineEnvelope>)> {
     if bytes.len() < ENVELOPE_HEADER_LEN + 32 || &bytes[..4] != ENVELOPE_MAGIC {
         return Err(corrupt("vault.key: bad magic or truncated header"));
     }
-    if bytes[4] != ENVELOPE_VERSION {
+    let version = bytes[4];
+    if !matches!(
+        version,
+        ENVELOPE_VERSION_V1 | ENVELOPE_VERSION_HYBRID | ENVELOPE_VERSION_MIXED
+    ) {
         return Err(corrupt(format!(
-            "vault.key: unsupported envelope version {}",
-            bytes[4]
+            "vault.key: unsupported envelope version {version} (supported: 1 X25519, \
+             2 hybrid X25519 + ML-KEM-768, 3 mixed)"
         )));
     }
     let body_len = bytes.len() - 32;
@@ -88,50 +334,192 @@ fn parse_engine_vault_key(bytes: &[u8]) -> Result<(u8, Vec<EngineEnvelope>)> {
         return Err(corrupt("vault.key: checksum mismatch"));
     }
     let aead_id = bytes[5];
-    let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
-    if count > (body_len - ENVELOPE_HEADER_LEN) / ENVELOPE_RECORD_FIXED {
+    let count = read_le_u32(&bytes[6..10]) as usize;
+    let min_record = if version == ENVELOPE_VERSION_MIXED {
+        1 + 2
+    } else {
+        ENVELOPE_RECORD_FIXED
+    };
+    if count > (body_len - ENVELOPE_HEADER_LEN) / min_record {
         return Err(corrupt("vault.key: recipient count exceeds file length"));
     }
     let mut pos = ENVELOPE_HEADER_LEN;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        if pos + ENVELOPE_RECORD_FIXED > body_len {
-            return Err(corrupt("vault.key: truncated envelope"));
-        }
-        let mut recipient = [0u8; 32];
-        recipient.copy_from_slice(&bytes[pos..pos + 32]);
-        pos += 32;
-        let mut ephemeral_public = [0u8; 32];
-        ephemeral_public.copy_from_slice(&bytes[pos..pos + 32]);
-        pos += 32;
-        let len = usize::try_from(u32::from_le_bytes([
-            bytes[pos],
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-        ]))
-        .map_err(|_| corrupt("vault.key: wrapped key length exceeds usize"))?;
-        pos += 4;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| corrupt("vault.key: wrapped key length overflow"))?;
-        if end > body_len {
-            return Err(corrupt("vault.key: truncated wrapped key"));
-        }
-        let ciphertext = bytes[pos..end].to_vec();
-        pos = end;
-        out.push(EngineEnvelope {
-            recipient,
-            wrapped: WrappedKey {
-                ephemeral_public,
-                ciphertext,
-            },
-        });
+        let envelope = match version {
+            ENVELOPE_VERSION_V1 => parse_v1_record(bytes, &mut pos, body_len)?,
+            ENVELOPE_VERSION_HYBRID => parse_hybrid_record(bytes, &mut pos, body_len)?,
+            _ => parse_mixed_record(bytes, &mut pos, body_len)?,
+        };
+        out.push(envelope);
     }
     if pos != body_len {
         return Err(corrupt("vault.key: trailing bytes after envelopes"));
     }
-    Ok((aead_id, out))
+    Ok((version, aead_id, out))
+}
+
+fn take_slice<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    body_len: usize,
+    what: &str,
+) -> Result<&'a [u8]> {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| corrupt(format!("vault.key: {what} length overflow")))?;
+    if end > body_len {
+        return Err(corrupt(format!("vault.key: truncated {what}")));
+    }
+    let slice = &bytes[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn take_wrapped_len(bytes: &[u8], pos: &mut usize, body_len: usize) -> Result<usize> {
+    let raw = take_slice(bytes, pos, 4, body_len, "wrapped key length")?;
+    usize::try_from(read_le_u32(raw))
+        .map_err(|_| corrupt("vault.key: wrapped key length exceeds usize"))
+}
+
+fn parse_v1_record(bytes: &[u8], pos: &mut usize, body_len: usize) -> Result<EngineEnvelope> {
+    let recipient_slice = take_slice(bytes, pos, 32, body_len, "envelope")?;
+    let mut recipient = [0u8; 32];
+    recipient.copy_from_slice(recipient_slice);
+    let ephemeral_slice = take_slice(bytes, pos, 32, body_len, "envelope")?;
+    let mut ephemeral_public = [0u8; 32];
+    ephemeral_public.copy_from_slice(ephemeral_slice);
+    let len = take_wrapped_len(bytes, pos, body_len)?;
+    let ciphertext = take_slice(bytes, pos, len, body_len, "wrapped key")?.to_vec();
+    Ok(EngineEnvelope {
+        recipient: RecipientKey::X25519(recipient),
+        wrapped: EngineWrap::X25519(WrappedKey {
+            ephemeral_public,
+            ciphertext,
+        }),
+        key_reference: None,
+        mixed: false,
+    })
+}
+
+fn parse_hybrid_record(bytes: &[u8], pos: &mut usize, body_len: usize) -> Result<EngineEnvelope> {
+    let ek_slice = take_slice(
+        bytes,
+        pos,
+        HYBRID_ENCAPS_KEY_LEN,
+        body_len,
+        "hybrid envelope",
+    )?;
+    let recipient = HybridPublicKey::from_bytes(ek_slice)
+        .map_err(|e| corrupt(format!("vault.key: hybrid recipient key: {e}")))?;
+    let kem_ciphertext = take_slice(
+        bytes,
+        pos,
+        HYBRID_KEM_CIPHERTEXT_LEN,
+        body_len,
+        "hybrid KEM ciphertext",
+    )?
+    .to_vec();
+    let len = take_wrapped_len(bytes, pos, body_len)?;
+    let ciphertext = take_slice(bytes, pos, len, body_len, "wrapped key")?.to_vec();
+    Ok(EngineEnvelope {
+        recipient: RecipientKey::MlKem768X25519(Box::new(recipient)),
+        wrapped: EngineWrap::Hybrid(HybridWrappedKey {
+            kem_ciphertext,
+            ciphertext,
+        }),
+        key_reference: None,
+        mixed: false,
+    })
+}
+
+/// Parse one version-3 mixed record:
+/// `alg u8 | ref_len u16 LE | ref | public_key | transcript |
+/// wrapped_len u32 LE | wrapped`.
+fn parse_mixed_record(bytes: &[u8], pos: &mut usize, body_len: usize) -> Result<EngineEnvelope> {
+    let alg_slice = take_slice(bytes, pos, 1, body_len, "mixed envelope record")?;
+    let algorithm = match alg_slice[0] {
+        1 => ExternalKeyAlgorithm::X25519,
+        2 => ExternalKeyAlgorithm::MlKem768X25519,
+        other => {
+            return Err(corrupt(format!(
+                "vault.key: mixed envelope record has unknown algorithm id {other}"
+            )))
+        }
+    };
+    let ref_len_slice = take_slice(bytes, pos, 2, body_len, "mixed envelope record")?;
+    let ref_len = usize::from(read_le_u16(ref_len_slice));
+    if ref_len > KEY_REFERENCE_MAX_LEN {
+        return Err(corrupt(format!(
+            "vault.key: key reference must be at most {KEY_REFERENCE_MAX_LEN} bytes, got {ref_len}"
+        )));
+    }
+    let ref_slice = take_slice(bytes, pos, ref_len, body_len, "mixed envelope record")?;
+    let key_reference = if ref_len == 0 {
+        None
+    } else {
+        Some(
+            std::str::from_utf8(ref_slice)
+                .map_err(|_| corrupt("vault.key: key reference is not valid UTF-8"))?
+                .to_owned(),
+        )
+    };
+    match algorithm {
+        ExternalKeyAlgorithm::X25519 => {
+            let pk = take_slice(bytes, pos, 32, body_len, "mixed envelope record")?;
+            let mut recipient = [0u8; 32];
+            recipient.copy_from_slice(pk);
+            let eph = take_slice(bytes, pos, 32, body_len, "mixed envelope record")?;
+            let mut ephemeral_public = [0u8; 32];
+            ephemeral_public.copy_from_slice(eph);
+            let len = take_wrapped_len(bytes, pos, body_len)?;
+            let ciphertext = take_slice(bytes, pos, len, body_len, "wrapped key")?.to_vec();
+            Ok(EngineEnvelope {
+                recipient: RecipientKey::X25519(recipient),
+                wrapped: EngineWrap::X25519(WrappedKey {
+                    ephemeral_public,
+                    ciphertext,
+                }),
+                key_reference,
+                mixed: true,
+            })
+        }
+        ExternalKeyAlgorithm::MlKem768X25519 => {
+            let ek = take_slice(
+                bytes,
+                pos,
+                HYBRID_ENCAPS_KEY_LEN,
+                body_len,
+                "mixed envelope record",
+            )?;
+            let recipient = HybridPublicKey::from_bytes(ek)
+                .map_err(|e| corrupt(format!("vault.key: hybrid recipient key: {e}")))?;
+            let kem_ciphertext = take_slice(
+                bytes,
+                pos,
+                HYBRID_KEM_CIPHERTEXT_LEN,
+                body_len,
+                "mixed envelope record",
+            )?
+            .to_vec();
+            let len = take_wrapped_len(bytes, pos, body_len)?;
+            let ciphertext = take_slice(bytes, pos, len, body_len, "wrapped key")?.to_vec();
+            Ok(EngineEnvelope {
+                recipient: RecipientKey::MlKem768X25519(Box::new(recipient)),
+                wrapped: EngineWrap::Hybrid(HybridWrappedKey {
+                    kem_ciphertext,
+                    ciphertext,
+                }),
+                key_reference,
+                mixed: true,
+            })
+        }
+        other => Err(corrupt(format!(
+            "vault.key: mixed envelope record has unsupported algorithm {}",
+            other.name()
+        ))),
+    }
 }
 
 fn generate_vault_key() -> Result<VaultKey> {
@@ -202,28 +590,41 @@ fn hex_nibble(byte: u8) -> Result<u8> {
     }
 }
 
-/// Parse a recipient public key from hex (an optional `x25519:` prefix
-/// is accepted).
+/// Parse a classical X25519 recipient public key from hex (an optional
+/// `x25519:` prefix is accepted). Hybrid `mlkem768-x25519` keys are
+/// parsed by [`parse_recipient_key`].
+///
+/// # Errors
+///
+/// Returns an error for malformed hex or a wrong length.
 pub fn parse_public_key(text: &str) -> Result<[u8; 32]> {
-    let trimmed = text.trim();
-    let hex_part = trimmed.strip_prefix("x25519:").unwrap_or(trimmed);
-    let bytes = hex_decode(hex_part)?;
-    if bytes.len() != PUBLIC_KEY_LEN {
-        return Err(corrupt(format!(
-            "recipient public key must be {PUBLIC_KEY_LEN} bytes ({} hex chars), got {} bytes",
-            PUBLIC_KEY_LEN * 2,
-            bytes.len()
-        )));
+    match RecipientKey::parse(text)? {
+        RecipientKey::X25519(key) => Ok(key),
+        RecipientKey::MlKem768X25519(_) => Err(corrupt(format!(
+            "recipient public key must be {PUBLIC_KEY_LEN} bytes ({} hex chars); \
+             this is a hybrid mlkem768-x25519 key — use `parse_recipient_key`",
+            PUBLIC_KEY_LEN * 2
+        ))),
     }
-    let mut out = [0u8; PUBLIC_KEY_LEN];
-    out.copy_from_slice(&bytes);
-    Ok(out)
+}
+
+/// Parse a recipient public key (classical X25519 or hybrid
+/// `MLKEM768-X25519`) from hex, with an optional `x25519:` /
+/// `mlkem768-x25519:` prefix or bare hex classified by length.
+///
+/// # Errors
+///
+/// Returns an error for malformed hex, an unsupported length, or an
+/// invalid ML-KEM-768 encapsulation key.
+pub fn parse_recipient_key(text: &str) -> Result<RecipientKey> {
+    RecipientKey::parse(text)
 }
 
 /// Short display id of a recipient public key (first 8 bytes, hex).
 #[must_use]
-pub fn recipient_id(public: &[u8; 32]) -> String {
-    hex_encode(&public[..RECIPIENT_ID_BYTES])
+pub fn recipient_id(public: &RecipientKey) -> String {
+    let bytes = public.public_key_bytes();
+    hex_encode(&bytes[..RECIPIENT_ID_BYTES.min(bytes.len())])
 }
 
 fn temp_sibling(path: &Path) -> PathBuf {
@@ -267,15 +668,23 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// X25519 recipient identity: the secret stays with the user.
+#[derive(Clone)]
+enum RecipientIdentityInner {
+    X25519([u8; 32]),
+    MlKem768X25519(Box<HybridKeyPair>),
+}
+
+/// Recipient identity: X25519 (default) or hybrid `MLKEM768-X25519`.
+/// The secret stays with the user.
 #[derive(Clone)]
 pub struct RecipientIdentity {
-    secret: [u8; 32],
+    inner: RecipientIdentityInner,
 }
 
 impl fmt::Debug for RecipientIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecipientIdentity")
+            .field("algorithm", &self.algorithm().as_str())
             .field("public_key", &self.public_key_hex())
             .finish()
     }
@@ -291,7 +700,8 @@ pub struct IdentityDocument {
 }
 
 impl RecipientIdentity {
-    /// Generate a fresh X25519 identity from the OS CSPRNG.
+    /// Generate a fresh classical X25519 identity from the OS CSPRNG
+    /// (the default, unchanged).
     ///
     /// # Errors
     ///
@@ -300,40 +710,107 @@ impl RecipientIdentity {
         Ok(Self::from_secret_bytes(random_32()?))
     }
 
-    /// Construct from raw secret bytes.
+    /// Generate a fresh hybrid `MLKEM768-X25519` identity from the OS
+    /// CSPRNG (the PQ post-quantum recipient path, `key generate --pq`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS random source fails.
+    pub fn generate_pq() -> Result<Self> {
+        Self::from_pq_seed(random_32()?)
+    }
+
+    /// Construct an X25519 identity from raw secret bytes.
     #[must_use]
     pub fn from_secret_bytes(secret: [u8; 32]) -> Self {
         // Normalize through the engine's clamping so the stored bytes
         // are canonical for this key.
         let keypair = KeyPair::from_secret_bytes(secret);
         Self {
-            secret: keypair.secret_bytes(),
+            inner: RecipientIdentityInner::X25519(keypair.secret_bytes()),
         }
     }
 
-    /// Raw secret bytes.
+    /// Construct a hybrid `MLKEM768-X25519` identity from its 32-byte
+    /// seed (`seed_full = SHAKE256(seed, 96)` derives the ML-KEM-768
+    /// and X25519 halves).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine key derivation fails.
+    pub fn from_pq_seed(seed: [u8; 32]) -> Result<Self> {
+        let keypair = HybridKeyPair::from_seed(&seed)
+            .map_err(|e| corrupt(format!("hybrid identity: {e}")))?;
+        Ok(Self {
+            inner: RecipientIdentityInner::MlKem768X25519(Box::new(keypair)),
+        })
+    }
+
+    /// Identity algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> RecipientAlgorithm {
+        match self.inner {
+            RecipientIdentityInner::X25519(_) => RecipientAlgorithm::X25519,
+            RecipientIdentityInner::MlKem768X25519(_) => RecipientAlgorithm::MlKem768X25519,
+        }
+    }
+
+    /// Whether this is a post-quantum hybrid identity.
+    #[must_use]
+    pub const fn is_pq(&self) -> bool {
+        matches!(self.inner, RecipientIdentityInner::MlKem768X25519(_))
+    }
+
+    /// Raw secret bytes: the X25519 secret or the hybrid 32-byte seed.
     #[must_use]
     pub fn secret_bytes(&self) -> [u8; 32] {
-        self.secret
+        match &self.inner {
+            RecipientIdentityInner::X25519(secret) => *secret,
+            RecipientIdentityInner::MlKem768X25519(keypair) => keypair.seed(),
+        }
     }
 
-    /// Raw X25519 public key.
+    /// Recipient public key (X25519 or hybrid `MLKEM768-X25519`).
     #[must_use]
-    pub fn public_key(&self) -> [u8; 32] {
-        let mut out = [0u8; PUBLIC_KEY_LEN];
-        out.copy_from_slice(KeyPair::from_secret_bytes(self.secret).public().as_bytes());
-        out
+    pub fn public_key(&self) -> RecipientKey {
+        match &self.inner {
+            RecipientIdentityInner::X25519(secret) => {
+                let mut out = [0u8; PUBLIC_KEY_LEN];
+                out.copy_from_slice(KeyPair::from_secret_bytes(*secret).public().as_bytes());
+                RecipientKey::X25519(out)
+            }
+            RecipientIdentityInner::MlKem768X25519(keypair) => {
+                RecipientKey::MlKem768X25519(Box::new(keypair.public_key()))
+            }
+        }
     }
 
-    /// Public key as lowercase hex — the recipient id printed to users.
+    /// Public key as lowercase hex — the recipient id printed to users
+    /// (64 chars for X25519, 2432 chars for hybrid).
     #[must_use]
     pub fn public_key_hex(&self) -> String {
-        hex_encode(&self.public_key())
+        self.public_key().to_hex()
     }
 
-    /// Engine key pair for envelope unwrap / wrap helpers.
+    /// Engine X25519 key pair for classical envelope helpers: the
+    /// X25519 secret for a classical identity, or the hybrid key's
+    /// X25519 half for a hybrid identity (matching the engine's
+    /// cross-version compatibility rule).
     fn keypair(&self) -> KeyPair {
-        KeyPair::from_secret_bytes(self.secret)
+        match &self.inner {
+            RecipientIdentityInner::X25519(secret) => KeyPair::from_secret_bytes(*secret),
+            RecipientIdentityInner::MlKem768X25519(keypair) => {
+                KeyPair::from_secret_bytes(keypair.x25519_secret_bytes())
+            }
+        }
+    }
+
+    /// The engine hybrid key pair, when this is a hybrid identity.
+    fn hybrid_keypair(&self) -> Option<&HybridKeyPair> {
+        match &self.inner {
+            RecipientIdentityInner::X25519(_) => None,
+            RecipientIdentityInner::MlKem768X25519(keypair) => Some(keypair.as_ref()),
+        }
     }
 
     /// Serializable identity document.
@@ -341,9 +818,9 @@ impl RecipientIdentity {
     pub fn document(&self) -> IdentityDocument {
         IdentityDocument {
             version: KEY_SCHEMA_VERSION,
-            algorithm: "x25519".to_string(),
+            algorithm: self.algorithm().as_str().to_string(),
             public_key: self.public_key_hex(),
-            secret_key: hex_encode(&self.secret),
+            secret_key: hex_encode(&self.secret_bytes()),
         }
     }
 
@@ -358,22 +835,23 @@ impl RecipientIdentity {
         atomic_write_private(path, text.as_bytes())
     }
 
-    /// Load an identity saved by [`Self::save`].
+    /// Load an identity saved by [`Self::save`] (X25519 or hybrid
+    /// `MLKEM768-X25519`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is unreadable, malformed, or not an
-    /// X25519 identity.
+    /// Returns an error if the file is unreadable, malformed, uses an
+    /// unknown algorithm, or its public key does not match the secret.
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
         let doc: IdentityDocument = serde_json::from_str(&text)?;
-        if doc.algorithm != "x25519" {
-            return Err(corrupt(format!(
-                "identity file {} is not an x25519 identity (algorithm {:?})",
+        let algorithm = RecipientAlgorithm::from_name(&doc.algorithm).ok_or_else(|| {
+            corrupt(format!(
+                "identity file {} is not an x25519 identity or an mlkem768-x25519 identity (algorithm {:?})",
                 path.display(),
                 doc.algorithm
-            )));
-        }
+            ))
+        })?;
         let secret = hex_decode(&doc.secret_key)?;
         if secret.len() != 32 {
             return Err(corrupt(format!(
@@ -384,7 +862,10 @@ impl RecipientIdentity {
         }
         let mut raw = [0u8; 32];
         raw.copy_from_slice(&secret);
-        let identity = Self::from_secret_bytes(raw);
+        let identity = match algorithm {
+            RecipientAlgorithm::X25519 => Self::from_secret_bytes(raw),
+            RecipientAlgorithm::MlKem768X25519 => Self::from_pq_seed(raw)?,
+        };
         if !doc.public_key.is_empty() && identity.public_key_hex() != doc.public_key.to_lowercase()
         {
             return Err(corrupt(format!(
@@ -396,22 +877,182 @@ impl RecipientIdentity {
     }
 }
 
-/// Ed25519 manifest-signing identity (secret stays with the user).
+/// Manifest signature scheme of a signing identity or pinned signer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignerScheme {
+    /// Ed25519 (scheme id 1, the default; `.limsig` v1 layout).
+    Ed25519,
+    /// ML-DSA-65 (FIPS 204, scheme id 2; `.limsig` v2 layout).
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204, scheme id 3; `.limsig` v2 layout).
+    MlDsa87,
+}
+
+impl SignerScheme {
+    /// Scheme name used in `keys/signers.json` prefixes and metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::MlDsa65 => "ml-dsa-65",
+            Self::MlDsa87 => "ml-dsa-87",
+        }
+    }
+
+    /// Raw public-key length in bytes.
+    #[must_use]
+    pub const fn public_key_len(self) -> usize {
+        match self {
+            Self::Ed25519 => PUBLIC_KEY_LEN,
+            Self::MlDsa65 => SignScheme::MlDsa65.public_key_len(),
+            Self::MlDsa87 => SignScheme::MlDsa87.public_key_len(),
+        }
+    }
+
+    /// Whether this is a post-quantum (ML-DSA) scheme.
+    #[must_use]
+    pub const fn is_pq(self) -> bool {
+        !matches!(self, Self::Ed25519)
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ed25519" => Some(Self::Ed25519),
+            "ml-dsa-65" => Some(Self::MlDsa65),
+            "ml-dsa-87" => Some(Self::MlDsa87),
+            _ => None,
+        }
+    }
+
+    fn from_engine(scheme: SignScheme) -> Self {
+        match scheme {
+            SignScheme::Ed25519 => Self::Ed25519,
+            SignScheme::MlDsa65 => Self::MlDsa65,
+            SignScheme::MlDsa87 => Self::MlDsa87,
+        }
+    }
+}
+
+/// A pinned manifest signer public key: scheme plus raw scheme-sized
+/// public-key bytes (Ed25519 32, ML-DSA-65 1952, ML-DSA-87 2592).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SignerKey {
+    scheme: SignerScheme,
+    public_key: Vec<u8>,
+}
+
+impl SignerKey {
+    /// The signer's scheme.
+    #[must_use]
+    pub const fn scheme(&self) -> SignerScheme {
+        self.scheme
+    }
+
+    /// Raw scheme-specific public-key bytes.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// Public key as lowercase hex.
+    #[must_use]
+    pub fn public_key_hex(&self) -> String {
+        hex_encode(&self.public_key)
+    }
+
+    /// Build a signer key from a verified engine [`ManifestSignature`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the signature's public-key length does not
+    /// match its scheme.
+    pub fn from_manifest_signature(signature: &ManifestSignature) -> Result<Self> {
+        let scheme = SignerScheme::from_engine(signature.scheme);
+        if signature.public_key.len() != scheme.public_key_len() {
+            return Err(corrupt(format!(
+                "manifest signature: {} public key must be {} bytes, got {}",
+                scheme.as_str(),
+                scheme.public_key_len(),
+                signature.public_key.len()
+            )));
+        }
+        Ok(Self {
+            scheme,
+            public_key: signature.public_key.clone(),
+        })
+    }
+
+    /// Wire form in `keys/signers.json`: bare 64-char hex for Ed25519
+    /// (unchanged legacy form) and `<scheme>:<hex>` for ML-DSA.
+    #[must_use]
+    pub fn to_wire(&self) -> String {
+        match self.scheme {
+            SignerScheme::Ed25519 => self.public_key_hex(),
+            _ => format!("{}:{}", self.scheme.as_str(), self.public_key_hex()),
+        }
+    }
+
+    /// Parse a `keys/signers.json` entry (bare Ed25519 hex or
+    /// `<scheme>:<hex>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown scheme, malformed hex, or a
+    /// wrong key length.
+    pub fn parse_wire(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        let (scheme, hex_part) = if let Some((scheme_name, rest)) = trimmed.split_once(':') {
+            let scheme = SignerScheme::from_name(scheme_name).ok_or_else(|| {
+                corrupt(format!(
+                    "signers: unknown signature scheme `{scheme_name}` (supported: ed25519, ml-dsa-65, ml-dsa-87)"
+                ))
+            })?;
+            (scheme, rest)
+        } else {
+            (SignerScheme::Ed25519, trimmed)
+        };
+        let bytes = hex_decode(hex_part)?;
+        if bytes.len() != scheme.public_key_len() {
+            return Err(corrupt(format!(
+                "signers: {} public key must be {} bytes, got {}",
+                scheme.as_str(),
+                scheme.public_key_len(),
+                bytes.len()
+            )));
+        }
+        Ok(Self {
+            scheme,
+            public_key: bytes,
+        })
+    }
+}
+
+#[derive(Clone)]
+enum SigningKeyMaterial {
+    Ed25519(Box<SigningKeyPair>),
+    MlDsa(Box<signing::MlDsaKeyPair>),
+}
+
+/// Manifest-signing identity (secret stays with the user). Defaults to
+/// Ed25519; the ML-DSA-65 profile is opt-in (`key generate-signing
+/// --ml-dsa`, `--ml-dsa` / `signing.mldsa = true`).
 #[derive(Clone)]
 pub struct SigningIdentity {
-    keypair: SigningKeyPair,
+    inner: SigningKeyMaterial,
 }
 
 impl fmt::Debug for SigningIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SigningIdentity")
-            .field("public_key", &hex_encode(&self.public_key()))
+            .field("scheme", &self.scheme().as_str())
+            .field("public_key", &self.public_key_hex())
             .finish()
     }
 }
 
 impl SigningIdentity {
-    /// Generate a fresh Ed25519 identity from the OS CSPRNG.
+    /// Generate a fresh Ed25519 identity from the OS CSPRNG (the
+    /// default, unchanged).
     ///
     /// # Errors
     ///
@@ -420,59 +1061,137 @@ impl SigningIdentity {
         Ok(Self::from_seed_bytes(random_32()?))
     }
 
+    /// Generate a fresh ML-DSA-65 signing identity (FIPS 204, pure Rust
+    /// via the engine's `signing-mldsa` feature) from the OS CSPRNG.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the OS random source or key generation fails.
+    pub fn generate_pq() -> Result<Self> {
+        let seed = random_32()?;
+        Self::from_mldsa_seed(&seed)
+    }
+
     /// Construct from a 32-byte Ed25519 seed.
     #[must_use]
     pub fn from_seed_bytes(seed: [u8; 32]) -> Self {
         Self {
-            keypair: SigningKeyPair::from_bytes(seed),
+            inner: SigningKeyMaterial::Ed25519(Box::new(SigningKeyPair::from_bytes(seed))),
         }
     }
 
-    /// The 32-byte seed.
-    #[must_use]
-    pub fn seed_bytes(&self) -> [u8; 32] {
-        self.keypair.to_bytes()
+    /// Construct an ML-DSA-65 identity from a 32-byte FIPS 204 seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the engine key derivation fails.
+    pub fn from_mldsa_seed(seed: &[u8; 32]) -> Result<Self> {
+        let keypair = signing::MlDsaKeyPair::from_seed(SignScheme::MlDsa65, seed)
+            .map_err(|e| corrupt(format!("ML-DSA-65 signing key: {e}")))?;
+        Ok(Self {
+            inner: SigningKeyMaterial::MlDsa(Box::new(keypair)),
+        })
     }
 
-    /// Raw Ed25519 public key.
+    /// Signature scheme of this identity.
     #[must_use]
-    pub fn public_key(&self) -> [u8; 32] {
-        let mut out = [0u8; PUBLIC_KEY_LEN];
-        out.copy_from_slice(self.keypair.public().as_bytes());
-        out
+    pub fn scheme(&self) -> SignerScheme {
+        match &self.inner {
+            SigningKeyMaterial::Ed25519(_) => SignerScheme::Ed25519,
+            SigningKeyMaterial::MlDsa(keypair) => SignerScheme::from_engine(keypair.scheme()),
+        }
     }
 
-    /// Public key as lowercase hex.
+    /// Whether this identity signs with a post-quantum (ML-DSA) scheme.
+    #[must_use]
+    pub fn is_pq(&self) -> bool {
+        self.scheme().is_pq()
+    }
+
+    /// The 32-byte Ed25519 seed (`None` for ML-DSA identities, which
+    /// serialize as their FIPS 204 private key).
+    #[must_use]
+    pub fn seed_bytes(&self) -> Option<[u8; 32]> {
+        match &self.inner {
+            SigningKeyMaterial::Ed25519(keypair) => Some(keypair.to_bytes()),
+            SigningKeyMaterial::MlDsa(_) => None,
+        }
+    }
+
+    /// Raw scheme-specific public-key bytes (32 Ed25519, 1952 ML-DSA-65).
+    #[must_use]
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        match &self.inner {
+            SigningKeyMaterial::Ed25519(keypair) => keypair.public().as_bytes().to_vec(),
+            SigningKeyMaterial::MlDsa(keypair) => keypair.public_bytes(),
+        }
+    }
+
+    /// Public key as lowercase hex (64 chars Ed25519; 3904 ML-DSA-65).
     #[must_use]
     pub fn public_key_hex(&self) -> String {
-        hex_encode(&self.public_key())
+        hex_encode(&self.public_key_bytes())
     }
 
-    /// PKCS#8 PEM encoding of the secret key (engine canonical form).
+    /// The pinned-signer form of this identity's public key.
     #[must_use]
-    pub fn to_pem(&self) -> String {
-        signing::encode_private_pkcs8_pem(&self.keypair.to_bytes())
+    pub fn signer_key(&self) -> SignerKey {
+        SignerKey {
+            scheme: self.scheme(),
+            public_key: self.public_key_bytes(),
+        }
     }
 
-    /// Save the signing identity as PKCS#8 PEM with owner-only permissions.
+    /// PEM encoding of the secret key (Ed25519 PKCS#8, or the
+    /// scheme-tagged `ML-DSA-65 PRIVATE KEY` form).
     ///
     /// # Errors
     ///
-    /// Returns an error if the filesystem write fails.
+    /// Returns an error if the engine PEM encoding fails.
+    pub fn to_pem(&self) -> Result<String> {
+        match &self.inner {
+            SigningKeyMaterial::Ed25519(keypair) => {
+                Ok(signing::encode_private_pkcs8_pem(&keypair.to_bytes()))
+            }
+            SigningKeyMaterial::MlDsa(keypair) => Ok(signing::encode_private_key_pem(
+                keypair.scheme(),
+                &keypair.to_bytes(),
+            )
+            .map_err(|e| corrupt(format!("signing key PEM: {e}")))?),
+        }
+    }
+
+    /// Save the signing identity as PEM with owner-only permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding or the filesystem write fails.
     pub fn save_pem(&self, path: &Path) -> Result<()> {
-        atomic_write_private(path, self.to_pem().as_bytes())
+        let pem = self.to_pem()?;
+        atomic_write_private(path, pem.as_bytes())
     }
 
-    /// Load a PKCS#8 PEM signing identity.
+    /// Load a PEM signing identity (Ed25519 PKCS#8 or scheme-tagged
+    /// ML-DSA-65/87).
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is unreadable or not an Ed25519 PKCS#8 key.
+    /// Returns an error if the file is unreadable or not a supported
+    /// signing key.
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)?;
-        let seed = signing::decode_private_pkcs8_pem(&text)
+        let material = signing::decode_private_key_pem(&text)
             .map_err(|e| corrupt(format!("signing key {}: {e}", path.display())))?;
-        Ok(Self::from_seed_bytes(seed))
+        match material {
+            PrivateKeyMaterial::Ed25519(seed) => Ok(Self::from_seed_bytes(seed)),
+            PrivateKeyMaterial::MlDsa { scheme, bytes } => {
+                let keypair = signing::MlDsaKeyPair::from_bytes(scheme, &bytes)
+                    .map_err(|e| corrupt(format!("signing key {}: {e}", path.display())))?;
+                Ok(Self {
+                    inner: SigningKeyMaterial::MlDsa(Box::new(keypair)),
+                })
+            }
+        }
     }
 
     /// Sign the BLAKE3 digest of the thin manifest bytes.
@@ -480,26 +1199,81 @@ impl SigningIdentity {
     /// # Errors
     ///
     /// Returns an error if the engine signing call fails.
-    pub fn sign_manifest_bytes(&self, manifest_bytes: &[u8]) -> Result<SignatureBundle> {
+    pub fn sign_manifest_bytes(&self, manifest_bytes: &[u8]) -> Result<ManifestSignature> {
         sign_manifest(self, manifest_bytes)
+    }
+}
+
+/// Enforce the opt-in ML-DSA manifest profile policy (#218): the
+/// default profile signs with Ed25519; `signing.mldsa = true` /
+/// `--ml-dsa` requires an ML-DSA signing key, and an ML-DSA signing
+/// key requires the opt-in.
+///
+/// # Errors
+///
+/// Returns an error describing how to opt in (or how to generate the
+/// matching key).
+pub fn validate_signing_profile(identity: &SigningIdentity, mldsa_enabled: bool) -> Result<()> {
+    match (identity.is_pq(), mldsa_enabled) {
+        (false, false) | (true, true) => Ok(()),
+        (true, false) => Err(corrupt(format!(
+            "{} signing requires the opt-in ML-DSA manifest profile: pass --ml-dsa or set \
+             `signing.mldsa = true` in vault.toml (default stays Ed25519)",
+            identity.scheme().as_str()
+        ))),
+        (false, true) => Err(corrupt(format!(
+            "the ML-DSA manifest profile requires an ML-DSA-65 signing key, but the supplied \
+             signing key is {}; generate one with `limnium key generate-signing --ml-dsa`",
+            identity.scheme().as_str()
+        ))),
     }
 }
 
 /// Sign `manifest_bytes` with `identity`: the engine signs a 32-byte
 /// root, so we sign `BLAKE3(manifest_bytes)` (`hash_section`) — any
-/// byte change to the manifest changes the signed digest.
+/// byte change to the manifest changes the signed digest. Ed25519
+/// identities produce the byte-exact legacy v1 `.limsig`; ML-DSA
+/// identities produce the scheme-tagged v2 `.limsig`.
 ///
 /// # Errors
 ///
 /// Returns an error if the engine signing call fails.
-pub fn sign_manifest(identity: &SigningIdentity, manifest_bytes: &[u8]) -> Result<SignatureBundle> {
+pub fn sign_manifest(
+    identity: &SigningIdentity,
+    manifest_bytes: &[u8],
+) -> Result<ManifestSignature> {
     let digest = limnifs_core::hash_section(manifest_bytes);
-    signing::sign(&identity.keypair, &digest)
-        .map_err(|e| corrupt(format!("manifest signing failed: {e}")))
+    match &identity.inner {
+        SigningKeyMaterial::Ed25519(keypair) => signing::sign(keypair, &digest)
+            .map(ManifestSignature::from)
+            .map_err(|e| corrupt(format!("manifest signing failed: {e}"))),
+        SigningKeyMaterial::MlDsa(keypair) => signing::sign_mldsa(keypair, &digest)
+            .map_err(|e| corrupt(format!("manifest signing failed: {e}"))),
+    }
+}
+
+/// Decode and cryptographically verify one `.limsig` sidecar — legacy
+/// v1 Ed25519 or scheme-tagged v2 ML-DSA — without checking the signed
+/// digest or trust pinning. Anchors, witness tree heads, and WORM
+/// audit entries share this verifier.
+///
+/// # Errors
+///
+/// Returns an error if the sidecar is malformed, uses an unsupported
+/// scheme (or a build without `signing-mldsa`), or the signature is
+/// invalid.
+pub fn verify_limsig(sig_bytes: &[u8]) -> Result<ManifestSignature> {
+    let signature =
+        signing::decode_limsig(sig_bytes).map_err(|e| corrupt(format!("signature: {e}")))?;
+    signing::verify_manifest_signature(&signature)
+        .map_err(|e| corrupt(format!("signature verification failed: {e}")))?;
+    Ok(signature)
 }
 
 /// Verify a `.limsig` sidecar against `manifest_bytes` and the pinned
-/// trusted signer keys. Returns the signer public key on success.
+/// trusted signer keys. Accepts legacy Ed25519 v1 sidecars and
+/// scheme-tagged ML-DSA sidecars (transition compatibility). Returns
+/// the verified signer key on success.
 ///
 /// # Errors
 ///
@@ -509,55 +1283,58 @@ pub fn sign_manifest(identity: &SigningIdentity, manifest_bytes: &[u8]) -> Resul
 pub fn verify_manifest_signature(
     manifest_bytes: &[u8],
     sig_bytes: &[u8],
-    trusted: &[[u8; 32]],
-) -> Result<[u8; 32]> {
-    let bundle = SignatureBundle::from_limsig(sig_bytes)
+    trusted: &[SignerKey],
+) -> Result<SignerKey> {
+    let signature = signing::decode_limsig(sig_bytes)
         .map_err(|e| corrupt(format!("manifest signature: {e}")))?;
-    signing::verify(&bundle)
+    signing::verify_manifest_signature(&signature)
         .map_err(|e| corrupt(format!("manifest signature verification failed: {e}")))?;
     let digest = limnifs_core::hash_section(manifest_bytes);
-    if bundle.manifest_root != digest {
+    if signature.manifest_root != digest {
         return Err(corrupt(
             "manifest signature does not cover these manifest bytes",
         ));
     }
-    if !trusted.contains(&bundle.public_key) {
+    let signer = SignerKey::from_manifest_signature(&signature)?;
+    if !trusted.contains(&signer) {
         return Err(corrupt(format!(
             "manifest signed by untrusted key {} (not in keys/{SIGNERS_FILE})",
-            hex_encode(&bundle.public_key)
+            signer.public_key_hex()
         )));
     }
-    Ok(bundle.public_key)
+    Ok(signer)
 }
 
-/// Pin `public` as a trusted manifest signer in `<vault>/keys/signers.json`.
+/// Pin `signer` as a trusted manifest signer in
+/// `<vault>/keys/signers.json`.
 ///
 /// # Errors
 ///
 /// Returns an error if the signer file cannot be serialized or written.
-pub fn register_signer(vault_dir: &Path, public: &[u8; 32]) -> Result<()> {
+pub fn register_signer(vault_dir: &Path, signer: &SignerKey) -> Result<()> {
     let dir = vault_dir.join(KEYS_DIR);
     create_private_dir(&dir)?;
     let mut signers = trusted_signers(vault_dir)?;
-    if !signers.contains(public) {
-        signers.push(*public);
-        signers.sort_unstable();
+    if !signers.contains(signer) {
+        signers.push(signer.clone());
+        signers.sort();
+        signers.dedup();
     }
     let document = SignerDocument {
         version: KEY_SCHEMA_VERSION,
-        signers: signers.iter().map(|key| hex_encode(key)).collect(),
+        signers: signers.iter().map(SignerKey::to_wire).collect(),
     };
     let text = serde_json::to_string_pretty(&document)?;
     atomic_write_private(&dir.join(SIGNERS_FILE), text.as_bytes())
 }
 
 /// Trusted manifest signer public keys pinned in the vault (empty when
-/// none have been registered).
+/// none have been registered). Legacy bare-hex entries are Ed25519.
 ///
 /// # Errors
 ///
 /// Returns an error if the signer file exists but is malformed.
-pub fn trusted_signers(vault_dir: &Path) -> Result<Vec<[u8; 32]>> {
+pub fn trusted_signers(vault_dir: &Path) -> Result<Vec<SignerKey>> {
     let path = vault_dir.join(KEYS_DIR).join(SIGNERS_FILE);
     if !path.exists() {
         return Ok(Vec::new());
@@ -566,9 +1343,9 @@ pub fn trusted_signers(vault_dir: &Path) -> Result<Vec<[u8; 32]>> {
     let document: SignerDocument = serde_json::from_str(&text)?;
     let mut out = Vec::with_capacity(document.signers.len());
     for entry in &document.signers {
-        out.push(parse_public_key(entry)?);
+        out.push(SignerKey::parse_wire(entry)?);
     }
-    out.sort_unstable();
+    out.sort();
     out.dedup();
     Ok(out)
 }
@@ -716,6 +1493,8 @@ pub struct RecipientInfo {
     pub recipient_id: String,
     pub created_ms: u64,
     pub wrap_algorithm: String,
+    /// Recipient key algorithm: `x25519` or `mlkem768-x25519`.
+    pub algorithm: String,
     pub generation: u64,
     pub envelope_bytes: u64,
 }
@@ -730,6 +1509,10 @@ pub struct KeyListing {
     pub aead: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_wrap: Option<String>,
+    /// `vault.key` envelope version byte (`1` X25519, `2` hybrid
+    /// X25519+ML-KEM-768, `3` mixed); absent for legacy JSON envelopes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope_version: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1131,7 +1914,8 @@ pub fn recover_threshold_key(share_texts: &[String]) -> Result<RecoveredThreshol
 
 fn unwrap_envelope(envelope: &RecipientEnvelope, identity: &RecipientIdentity) -> Result<[u8; 32]> {
     let recipient = envelope.recipient_bytes()?;
-    if recipient != identity.public_key() {
+    let keypair = identity.keypair();
+    if keypair.public().as_bytes() != &recipient {
         return Err(corrupt(format!(
             "identity {} does not match envelope recipient {}",
             identity.public_key_hex(),
@@ -1139,7 +1923,7 @@ fn unwrap_envelope(envelope: &RecipientEnvelope, identity: &RecipientIdentity) -
         )));
     }
     let wrapped = envelope.wrapped_key()?;
-    let plain = unwrap_key(&identity.secret_bytes(), &wrapped)
+    let plain = unwrap_key(&keypair.secret_bytes(), &wrapped)
         .map_err(|e| corrupt(format!("unwrap failed for {}: {e}", envelope.recipient)))?;
     if plain.len() != MASTER_KEY_LEN {
         return Err(corrupt(format!(
@@ -1151,6 +1935,227 @@ fn unwrap_envelope(envelope: &RecipientEnvelope, identity: &RecipientIdentity) -
     let mut master = [0u8; MASTER_KEY_LEN];
     master.copy_from_slice(&plain);
     Ok(master)
+}
+
+/// On-disk `vault.key` format chosen by the recipient set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvelopeFormat {
+    /// Version 1: X25519-only envelopes (the default, unchanged).
+    V1,
+    /// Version 2: all-hybrid `MLKEM768-X25519` envelopes.
+    HybridV2,
+    /// Version 3: mixed X25519 + hybrid records in one file.
+    MixedV3,
+}
+
+impl EnvelopeFormat {
+    fn wrap_algorithm(self) -> &'static str {
+        match self {
+            Self::V1 => WRAP_ALGORITHM,
+            Self::HybridV2 => PQ_WRAP_ALGORITHM,
+            Self::MixedV3 => MIXED_WRAP_ALGORITHM,
+        }
+    }
+}
+
+/// Choose the envelope format from the recipient algorithms: all X25519
+/// stays v1 (default paths unchanged), all hybrid is v2, and a mix of
+/// classical + hybrid readers uses the version-3 mixed format.
+fn choose_envelope_format(keys: &[RecipientKey]) -> EnvelopeFormat {
+    let has_pq = keys
+        .iter()
+        .any(|key| key.algorithm() == RecipientAlgorithm::MlKem768X25519);
+    let has_x25519 = keys
+        .iter()
+        .any(|key| key.algorithm() == RecipientAlgorithm::X25519);
+    match (has_x25519, has_pq) {
+        (true, false) => EnvelopeFormat::V1,
+        (false, true) => EnvelopeFormat::HybridV2,
+        _ => EnvelopeFormat::MixedV3,
+    }
+}
+
+fn envelope_set_wrap_algorithm(envelopes: &[EngineEnvelope]) -> String {
+    let keys: Vec<RecipientKey> = envelopes.iter().map(|e| e.recipient.clone()).collect();
+    if keys.is_empty() {
+        return MIXED_WRAP_ALGORITHM.to_string();
+    }
+    choose_envelope_format(&keys).wrap_algorithm().to_string()
+}
+
+fn sort_entries(entries: &mut Vec<RecipientEntry>) {
+    entries.sort_by_key(|entry| entry.key.sort_key());
+    entries.dedup_by(|a, b| a.key == b.key);
+}
+
+/// Write `vault.key` in the format the recipient set requires, through
+/// the engine helpers. Returns the chosen format and bytes written.
+fn write_engine_envelopes(
+    dir: &Path,
+    key: &VaultKey,
+    entries: &[RecipientEntry],
+) -> Result<(EnvelopeFormat, u64)> {
+    if entries.is_empty() {
+        return Err(corrupt("vault.key: at least one recipient is required"));
+    }
+    let keys: Vec<RecipientKey> = entries.iter().map(|entry| entry.key.clone()).collect();
+    let mut format = choose_envelope_format(&keys);
+    // Preserve external-key reference metadata by keeping the mixed
+    // layout whenever a record carries one.
+    if entries.iter().any(|entry| entry.key_reference.is_some()) {
+        format = EnvelopeFormat::MixedV3;
+    }
+    let len = match format {
+        EnvelopeFormat::V1 => {
+            let recipients = keys
+                .iter()
+                .map(|key| {
+                    key.x25519_bytes().ok_or_else(|| {
+                        corrupt("vault.key: X25519 envelope requires X25519 recipients")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            vault_crypto::write_vault_key_envelopes(dir, key, &recipients)?
+        }
+        EnvelopeFormat::HybridV2 => {
+            let recipients = keys
+                .iter()
+                .map(|key| {
+                    key.hybrid().cloned().ok_or_else(|| {
+                        corrupt("vault.key: hybrid envelope requires mlkem768-x25519 recipients")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            vault_crypto::write_vault_key_envelopes_hybrid(dir, key, &recipients)?
+        }
+        EnvelopeFormat::MixedV3 => {
+            let recipients = entries
+                .iter()
+                .map(|entry| {
+                    let algorithm = match entry.key.algorithm() {
+                        RecipientAlgorithm::X25519 => ExternalKeyAlgorithm::X25519,
+                        RecipientAlgorithm::MlKem768X25519 => ExternalKeyAlgorithm::MlKem768X25519,
+                    };
+                    ExternalKeyRecipient::new(
+                        algorithm,
+                        entry.key.public_key_bytes(),
+                        entry.key_reference.clone(),
+                    )
+                    .map_err(|e| corrupt(format!("vault.key recipient: {e}")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            vault_crypto::write_vault_key_envelopes_external(dir, key, &recipients)?
+        }
+    };
+    Ok((format, len as u64))
+}
+
+fn finish_unwrapped(
+    plain: &[u8],
+    aead_id: u8,
+    identity: &RecipientIdentity,
+    generation: u64,
+) -> Result<UnwrappedKey> {
+    if plain.len() != MASTER_KEY_LEN {
+        return Err(corrupt(format!(
+            "unwrapped master key for {} must be {MASTER_KEY_LEN} bytes, got {}",
+            identity.public_key_hex(),
+            plain.len()
+        )));
+    }
+    let mut master_key = [0u8; MASTER_KEY_LEN];
+    master_key.copy_from_slice(plain);
+    // Validate the AEAD id exactly like the engine helper.
+    let _ = VaultKey::from_master(master_key, aead_id)?;
+    Ok(UnwrappedKey {
+        master_key,
+        recipient: identity.public_key_hex(),
+        generation,
+    })
+}
+
+/// Unwrap the matching recipient record from a parsed `vault.key` with
+/// `identity`. An X25519 identity only opens X25519 records; a hybrid
+/// identity opens its hybrid record and (matching the engine's
+/// cross-version rule) an X25519 record addressed to its X25519 half.
+/// A version-2 hybrid file rejected by an X25519 identity fails with a
+/// clean version error (old-reader behavior).
+fn unwrap_engine_envelopes(
+    version: u8,
+    aead_id: u8,
+    envelopes: &[EngineEnvelope],
+    identity: &RecipientIdentity,
+    generation: u64,
+) -> Result<UnwrappedKey> {
+    let mut matched = false;
+    let mut last_error: Option<String> = None;
+    let identity_x25519 = *identity.keypair().public().as_bytes();
+    for envelope in envelopes {
+        match (&envelope.recipient, &envelope.wrapped) {
+            (RecipientKey::X25519(recipient), EngineWrap::X25519(wrapped)) => {
+                if *recipient != identity_x25519 {
+                    continue;
+                }
+                matched = true;
+                match unwrap_key(&identity.keypair().secret_bytes(), wrapped) {
+                    Ok(plain) => {
+                        return finish_unwrapped(&plain, aead_id, identity, generation);
+                    }
+                    Err(e) => {
+                        last_error = Some(format!(
+                            "unwrap failed for {}: {e}",
+                            identity.public_key_hex()
+                        ));
+                    }
+                }
+            }
+            (RecipientKey::MlKem768X25519(recipient), EngineWrap::Hybrid(wrapped)) => {
+                let Some(hybrid) = identity.hybrid_keypair() else {
+                    continue;
+                };
+                if hybrid.public_key() != **recipient {
+                    continue;
+                }
+                matched = true;
+                match unwrap_key_hybrid(hybrid, wrapped) {
+                    Ok(plain) => {
+                        return finish_unwrapped(&plain, aead_id, identity, generation);
+                    }
+                    Err(e) => {
+                        last_error = Some(format!(
+                            "unwrap failed for {}: {e}",
+                            identity.public_key_hex()
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if matched {
+        return Err(corrupt(last_error.unwrap_or_else(|| {
+            format!("unwrap failed for {}", identity.public_key_hex())
+        })));
+    }
+    let has_x25519 = envelopes
+        .iter()
+        .any(|envelope| matches!(envelope.recipient, RecipientKey::X25519(_)));
+    match (version, identity.algorithm()) {
+        (ENVELOPE_VERSION_HYBRID, RecipientAlgorithm::X25519) => Err(corrupt(format!(
+            "vault.key: envelope version {ENVELOPE_VERSION_HYBRID} (hybrid X25519 + ML-KEM-768) \
+             requires a hybrid mlkem768-x25519 recipient identity; this identity is x25519"
+        ))),
+        (ENVELOPE_VERSION_MIXED, RecipientAlgorithm::X25519) if !has_x25519 => {
+            Err(corrupt(format!(
+                "vault.key: envelope version {ENVELOPE_VERSION_MIXED} (mixed X25519 + ML-KEM-768) \
+                 contains only hybrid recipients and requires a hybrid mlkem768-x25519 identity"
+            )))
+        }
+        _ => Err(corrupt(format!(
+            "identity {} is not a recipient of this vault",
+            identity.public_key_hex()
+        ))),
+    }
 }
 
 /// The vault's encrypted key state rooted at `<vault>/keys/`.
@@ -1198,9 +2203,8 @@ impl VaultKeyStore {
 
     /// Legacy per-recipient JSON envelope path (`keys/<hex>.json`).
     #[must_use]
-    pub fn envelope_path(&self, recipient: &[u8; 32]) -> PathBuf {
-        self.keys_dir()
-            .join(format!("{}.json", hex_encode(recipient)))
+    pub fn envelope_path(&self, recipient: &RecipientKey) -> PathBuf {
+        self.keys_dir().join(format!("{}.json", recipient.to_hex()))
     }
 
     /// The key state, or `None` for an unencrypted (legacy) vault.
@@ -1212,10 +2216,14 @@ impl VaultKeyStore {
         let path = self.state_path();
         if !path.exists() {
             if self.vault_key_path().exists() {
+                let key_wrap = self.engine_state().map_or_else(
+                    |_| MIXED_WRAP_ALGORITHM.to_string(),
+                    |(_, _, envelopes)| envelope_set_wrap_algorithm(&envelopes),
+                );
                 return Ok(Some(KeyState {
                     version: KEY_SCHEMA_VERSION,
                     aead: AEAD_ALGORITHM.to_string(),
-                    key_wrap: WRAP_ALGORITHM.to_string(),
+                    key_wrap,
                     generation: 1,
                     created_ms: 0,
                     updated_ms: 0,
@@ -1247,18 +2255,30 @@ impl VaultKeyStore {
             let state = self.state()?;
             let generation = state.as_ref().map_or(1, |s| s.generation);
             let created_ms = state.as_ref().map_or(0, |s| s.created_ms);
-            let (_, envelopes) = self.engine_envelopes()?;
+            let (_, _, envelopes) = self.engine_state()?;
             return Ok(envelopes
                 .into_iter()
-                .map(|envelope| RecipientEnvelope {
-                    version: KEY_SCHEMA_VERSION,
-                    recipient: hex_encode(&envelope.recipient),
-                    recipient_id: recipient_id(&envelope.recipient),
-                    created_ms,
-                    wrap_algorithm: WRAP_ALGORITHM.to_string(),
-                    generation,
-                    ephemeral_public: hex_encode(&envelope.wrapped.ephemeral_public),
-                    ciphertext: hex_encode(&envelope.wrapped.ciphertext),
+                .map(|envelope| {
+                    let (ephemeral_public, ciphertext) = match &envelope.wrapped {
+                        EngineWrap::X25519(wrapped) => (
+                            hex_encode(&wrapped.ephemeral_public),
+                            hex_encode(&wrapped.ciphertext),
+                        ),
+                        EngineWrap::Hybrid(wrapped) => (
+                            hex_encode(&wrapped.kem_ciphertext),
+                            hex_encode(&wrapped.ciphertext),
+                        ),
+                    };
+                    RecipientEnvelope {
+                        version: KEY_SCHEMA_VERSION,
+                        recipient: envelope.recipient.to_hex(),
+                        recipient_id: envelope.recipient.recipient_id(),
+                        created_ms,
+                        wrap_algorithm: envelope.algorithm().wrap_algorithm().to_string(),
+                        generation,
+                        ephemeral_public,
+                        ciphertext,
+                    }
                 })
                 .collect());
         }
@@ -1317,14 +2337,47 @@ impl VaultKeyStore {
         Ok(out)
     }
 
-    fn engine_envelopes(&self) -> Result<(u8, Vec<EngineEnvelope>)> {
+    fn engine_state(&self) -> Result<(u8, u8, Vec<EngineEnvelope>)> {
         let bytes = fs::read(self.vault_key_path())?;
         parse_engine_vault_key(&bytes)
     }
 
-    fn engine_recipients(&self) -> Result<Vec<[u8; 32]>> {
-        let (_, envelopes) = self.engine_envelopes()?;
-        Ok(envelopes.into_iter().map(|e| e.recipient).collect())
+    /// Unwrap the current master key with `identity`, returning the
+    /// existing recipient entries and the engine [`VaultKey`]. Works on
+    /// legacy JSON envelopes and v1/v2/v3 `vault.key` files.
+    fn master_key_with_identity(
+        &self,
+        state: &KeyState,
+        identity: &RecipientIdentity,
+    ) -> Result<(Vec<RecipientEntry>, VaultKey)> {
+        if self.vault_key_path().exists() {
+            let (version, aead_id, envelopes) = self.engine_state()?;
+            let unwrapped =
+                unwrap_engine_envelopes(version, aead_id, &envelopes, identity, state.generation)?;
+            let key = VaultKey::from_master(unwrapped.master_key, aead_id)?;
+            let entries = envelopes
+                .into_iter()
+                .map(EngineEnvelope::into_entry)
+                .collect();
+            Ok((entries, key))
+        } else {
+            let active = self.active_envelopes(state)?;
+            if active.is_empty() {
+                return Err(corrupt("vault key state has no recipient envelopes"));
+            }
+            let unwrapped = Self::unwrap_with_state(state, &active, identity)?;
+            let entries = active
+                .into_iter()
+                .map(|envelope| {
+                    Ok(RecipientEntry {
+                        key: RecipientKey::X25519(envelope.recipient_bytes()?),
+                        key_reference: None,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
+            Ok((entries, key))
+        }
     }
 
     /// Delete legacy per-recipient JSON envelopes after migrating the
@@ -1447,13 +2500,14 @@ impl VaultKeyStore {
 
     /// Initialize the vault key state: generate a fresh 32-byte master
     /// key and wrap it to each recipient in `<vault>/vault.key`. Error
-    /// if keys already exist.
+    /// if keys already exist. X25519 recipients write v1 envelopes
+    /// (unchanged default); hybrid recipients write v2; a mix writes v3.
     ///
     /// # Errors
     ///
     /// Returns an error for an empty recipient list, an already-keyed
     /// vault, CSRNG failure, or filesystem failure.
-    pub fn init(&self, recipients: &[[u8; 32]], now_ms: u64) -> Result<KeyInitReport> {
+    pub fn init(&self, recipients: &[RecipientKey], now_ms: u64) -> Result<KeyInitReport> {
         if recipients.is_empty() {
             return Err(corrupt(
                 "at least one recipient is required to initialize vault keys",
@@ -1464,20 +2518,24 @@ impl VaultKeyStore {
                 "vault already has encryption keys; use `limnium key add` or `limnium rewrap`",
             ));
         }
-        let mut unique: Vec<[u8; 32]> = recipients.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let mut entries: Vec<RecipientEntry> = recipients
+            .iter()
+            .map(|key| RecipientEntry {
+                key: key.clone(),
+                key_reference: None,
+            })
+            .collect();
+        sort_entries(&mut entries);
 
         create_private_dir(&self.keys_dir())?;
         let key = generate_vault_key()?;
-        let envelope_len =
-            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &unique)? as u64;
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         let state = KeyState {
             version: KEY_SCHEMA_VERSION,
             aead: AEAD_ALGORITHM.to_string(),
-            key_wrap: WRAP_ALGORITHM.to_string(),
+            key_wrap: format.wrap_algorithm().to_string(),
             generation: 1,
             created_ms: now_ms,
             updated_ms: now_ms,
@@ -1486,7 +2544,7 @@ impl VaultKeyStore {
         let state_len = self.write_state(&state)?;
         Ok(KeyInitReport {
             generation: state.generation,
-            recipients: unique.iter().map(|key| hex_encode(key)).collect(),
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
         })
@@ -1495,24 +2553,27 @@ impl VaultKeyStore {
     /// Add a recipient. On an unencrypted vault this initializes key
     /// state with a fresh master key; on an encrypted vault it requires
     /// an existing recipient identity and wraps the same master key to
-    /// the new recipient.
+    /// the new recipient. Adding a hybrid recipient to an X25519 vault
+    /// upgrades `vault.key` to the mixed version-3 layout so old X25519
+    /// readers keep working alongside the new PQ reader.
     ///
     /// # Errors
     ///
     /// Returns an error if the vault is already wrapped to the
     /// recipient, no identity is supplied for an encrypted vault, or
     /// the identity does not unlock the vault.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn add_recipient(
         &self,
-        recipient: &[u8; 32],
+        recipient: &RecipientKey,
         identity: Option<&RecipientIdentity>,
         now_ms: u64,
     ) -> Result<KeyAddReport> {
         if !self.vault_key_path().exists() && !self.state_path().exists() {
-            let init = self.init(&[*recipient], now_ms)?;
+            let init = self.init(std::slice::from_ref(recipient), now_ms)?;
             return Ok(KeyAddReport {
-                recipient: hex_encode(recipient),
-                recipient_id: recipient_id(recipient),
+                recipient: recipient.to_hex(),
+                recipient_id: recipient.recipient_id(),
                 generation: init.generation,
                 recipients: init.recipients,
                 bytes_written: init.bytes_written,
@@ -1528,33 +2589,19 @@ impl VaultKeyStore {
                 "adding a recipient to an encrypted vault requires --identity (or $LIMNIUM_IDENTITY)",
             )
         })?;
-        let (existing, key) = if legacy {
-            let active = self.active_envelopes(&state)?;
-            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
-            let existing = active
-                .iter()
-                .map(RecipientEnvelope::recipient_bytes)
-                .collect::<Result<Vec<_>>>()?;
-            let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
-            (existing, key)
-        } else {
-            let existing = self.engine_recipients()?;
-            let key =
-                vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())?;
-            (existing, key)
-        };
-        if existing.iter().any(|r| r == recipient) {
+        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        if entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {} is already wrapped in this vault",
-                hex_encode(recipient)
+                recipient.to_hex()
             )));
         }
-        let mut recipients = existing;
-        recipients.push(*recipient);
-        recipients.sort_unstable();
-        recipients.dedup();
-        let envelope_len =
-            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        entries.push(RecipientEntry {
+            key: recipient.clone(),
+            key_reference: None,
+        });
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if legacy {
@@ -1562,60 +2609,32 @@ impl VaultKeyStore {
         }
         let mut updated = state.clone();
         updated.updated_ms = now_ms;
+        updated.key_wrap = format.wrap_algorithm().to_string();
         let state_len = self.write_state(&updated)?;
         Ok(KeyAddReport {
-            recipient: hex_encode(recipient),
-            recipient_id: recipient_id(recipient),
+            recipient: recipient.to_hex(),
+            recipient_id: recipient.recipient_id(),
             generation: state.generation,
-            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + state_len,
             initialized: false,
         })
     }
 
-    /// Unwrap the current vault master key with `identity`.
+    /// Unwrap the current vault master key with `identity` (classical
+    /// X25519 or hybrid `MLKEM768-X25519`).
     ///
     /// # Errors
     ///
     /// Returns an error when the vault has no key state, the identity
-    /// is not a current recipient, or the envelope fails to unwrap.
+    /// is not a current recipient, the envelope version requires the
+    /// other identity algorithm, or the envelope fails to unwrap.
     pub fn unwrap(&self, identity: &RecipientIdentity) -> Result<UnwrappedKey> {
         if self.vault_key_path().exists() {
             let state = self.state()?;
             let generation = state.as_ref().map_or(1, |s| s.generation);
-            let (aead_id, envelopes) = self.engine_envelopes()?;
-            let public = identity.public_key();
-            let envelope = envelopes
-                .iter()
-                .find(|e| e.recipient == public)
-                .ok_or_else(|| {
-                    corrupt(format!(
-                        "identity {} is not a recipient of this vault",
-                        identity.public_key_hex()
-                    ))
-                })?;
-            let plain = unwrap_key(&identity.secret_bytes(), &envelope.wrapped).map_err(|e| {
-                corrupt(format!(
-                    "unwrap failed for {}: {e}",
-                    identity.public_key_hex()
-                ))
-            })?;
-            if plain.len() != MASTER_KEY_LEN {
-                return Err(corrupt(format!(
-                    "unwrapped master key for {} must be {MASTER_KEY_LEN} bytes, got {}",
-                    identity.public_key_hex(),
-                    plain.len()
-                )));
-            }
-            let mut master_key = [0u8; MASTER_KEY_LEN];
-            master_key.copy_from_slice(&plain);
-            // Validate the AEAD id exactly like the engine helper.
-            let _ = VaultKey::from_master(master_key, aead_id)?;
-            return Ok(UnwrappedKey {
-                master_key,
-                recipient: identity.public_key_hex(),
-                generation,
-            });
+            let (version, aead_id, envelopes) = self.engine_state()?;
+            return unwrap_engine_envelopes(version, aead_id, &envelopes, identity, generation);
         }
         let state = self
             .state()?
@@ -1625,20 +2644,29 @@ impl VaultKeyStore {
     }
 
     /// Load the engine [`VaultKey`] for an encrypted vault with
-    /// `identity`. Uses the engine `vault.key` helper when the engine
-    /// envelope file is present; legacy per-recipient JSON envelopes
-    /// are read and converted in memory for compatibility.
+    /// `identity`. Uses the engine `vault.key` helper picked by the
+    /// identity algorithm when the engine envelope file is present;
+    /// legacy per-recipient JSON envelopes are read and converted in
+    /// memory for compatibility.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unencrypted vault or an identity that
-    /// matches no envelope.
+    /// Returns an error for an unencrypted vault, an identity that
+    /// matches no envelope, or an envelope version the identity cannot
+    /// open (clean version error).
     pub fn load_vault_key(&self, identity: &RecipientIdentity) -> Result<VaultKey> {
         if self.vault_key_path().exists() {
-            return vault_crypto::load_vault_key_with_identity(
-                &self.vault_dir,
-                &identity.keypair(),
-            )
+            return match identity.algorithm() {
+                RecipientAlgorithm::X25519 => {
+                    vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())
+                }
+                RecipientAlgorithm::MlKem768X25519 => {
+                    let hybrid = identity.hybrid_keypair().ok_or_else(|| {
+                        corrupt("internal: hybrid identity has no hybrid key pair")
+                    })?;
+                    vault_crypto::load_vault_key_with_hybrid_identity(&self.vault_dir, hybrid)
+                }
+            }
             .map_err(VaultError::from);
         }
         if self.state_path().exists() {
@@ -1654,10 +2682,15 @@ impl VaultKeyStore {
         active: &[RecipientEnvelope],
         identity: &RecipientIdentity,
     ) -> Result<UnwrappedKey> {
-        let public = identity.public_key();
+        let keypair = identity.keypair();
+        let public = keypair.public().as_bytes().to_vec();
         let envelope = active
             .iter()
-            .find(|envelope| envelope.recipient_bytes().is_ok_and(|r| r == public))
+            .find(|envelope| {
+                envelope
+                    .recipient_bytes()
+                    .is_ok_and(|recipient| recipient.as_slice() == public.as_slice())
+            })
             .ok_or_else(|| {
                 corrupt(format!(
                     "identity {} is not a recipient of this vault",
@@ -1676,7 +2709,8 @@ impl VaultKeyStore {
     /// recipients using `identity` to unwrap the existing master key.
     /// The master key itself is preserved (previously sealed drops stay
     /// readable), only the tiny envelope file and metadata change —
-    /// never slab bytes.
+    /// never slab bytes. Preserves the envelope format: v1 stays v1
+    /// (X25519), v2 stays v2 (hybrid), v3 stays mixed.
     ///
     /// # Errors
     ///
@@ -1689,40 +2723,95 @@ impl VaultKeyStore {
             )
         })?;
         let legacy = !self.vault_key_path().exists();
-        let (recipients, envelope_len) = if legacy {
-            let active = self.active_envelopes(&state)?;
-            if active.is_empty() {
-                return Err(corrupt("vault key state has no recipient envelopes"));
-            }
-            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
-            let mut recipients = active
-                .iter()
-                .map(RecipientEnvelope::recipient_bytes)
-                .collect::<Result<Vec<_>>>()?;
-            recipients.sort_unstable();
-            recipients.dedup();
-            let key = VaultKey::from_master(unwrapped.master_key, AEAD_XCHACHA20_POLY1305)?;
-            let len =
-                vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        if entries.is_empty() {
+            return Err(corrupt("vault key state has no recipient envelopes"));
+        }
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        if legacy {
             self.remove_legacy_envelopes()?;
-            (recipients, len)
-        } else {
-            let mut recipients = self.engine_recipients()?;
-            if recipients.is_empty() {
-                return Err(corrupt("vault key state has no recipient envelopes"));
-            }
-            recipients.sort_unstable();
-            recipients.dedup();
-            let len = vault_crypto::rewrap_vault_key_envelopes(
-                &self.vault_dir,
-                &identity.keypair(),
-                &recipients,
-            )? as u64;
-            (recipients, len)
-        };
+        }
         #[cfg(unix)]
         self.restrict_envelope_file()?;
-        self.finish_rotation(&state, &recipients, now_ms, None, envelope_len)
+        self.finish_rotation(&state, &entries, now_ms, None, envelope_len, format)
+    }
+
+    /// Rotate the vault to hybrid X25519 + ML-KEM-768 (version 2)
+    /// envelopes (`limnium key rotate --pq`): every recipient is
+    /// re-wrapped with the engine's `MLKEM768-X25519` KEM under a fresh
+    /// hybrid `vault.key`, preserving the master key and bumping the
+    /// generation. `recipients` are the hybrid encapsulation keys
+    /// (`mlkem768-x25519:<hex>`); when empty, the vault's existing
+    /// hybrid recipients are reused. X25519-only identities and old
+    /// readers fail cleanly with a version error on the rotated file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the vault has no keys, `identity` cannot
+    /// unwrap the current master key, no hybrid recipient is supplied
+    /// for a classical-only vault, or a non-hybrid key is passed.
+    pub fn rotate_pq(
+        &self,
+        identity: &RecipientIdentity,
+        recipients: &[RecipientKey],
+        now_ms: u64,
+    ) -> Result<KeyRotationReport> {
+        let state = self.state()?.ok_or_else(|| {
+            corrupt(
+                "vault has no encryption keys; run `limnium init --recipient` or `limnium key add`",
+            )
+        })?;
+        let legacy = !self.vault_key_path().exists();
+        let (existing, key) = self.master_key_with_identity(&state, identity)?;
+        let mut hybrid: Vec<RecipientKey> = if recipients.is_empty() {
+            let existing_keys: Vec<RecipientKey> =
+                existing.iter().map(|entry| entry.key.clone()).collect();
+            if existing_keys.is_empty()
+                || existing_keys
+                    .iter()
+                    .any(|key| key.algorithm() != RecipientAlgorithm::MlKem768X25519)
+            {
+                return Err(corrupt(
+                    "vault has no hybrid recipients; pass --recipient <mlkem768-x25519:hex> \
+                     for every recipient to rotate to ML-KEM-768 envelopes",
+                ));
+            }
+            existing_keys
+        } else {
+            recipients.to_vec()
+        };
+        if hybrid.is_empty() {
+            return Err(corrupt(
+                "at least one hybrid mlkem768-x25519 recipient key is required",
+            ));
+        }
+        for key in &hybrid {
+            if key.algorithm() != RecipientAlgorithm::MlKem768X25519 {
+                return Err(corrupt(format!(
+                    "recipient {} (id {}) is a {} key; ML-KEM-768 rotation requires \
+                     mlkem768-x25519 hybrid recipient keys",
+                    key.to_hex(),
+                    key.recipient_id(),
+                    key.algorithm().as_str()
+                )));
+            }
+        }
+        let mut entries: Vec<RecipientEntry> = hybrid
+            .drain(..)
+            .map(|key| RecipientEntry {
+                key,
+                key_reference: None,
+            })
+            .collect();
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        if legacy {
+            self.remove_legacy_envelopes()?;
+        }
+        #[cfg(unix)]
+        self.restrict_envelope_file()?;
+        self.finish_rotation(&state, &entries, now_ms, None, envelope_len, format)
     }
 
     /// Remove a recipient and rewrap the remaining envelopes so the
@@ -1736,7 +2825,7 @@ impl VaultKeyStore {
     /// is the last one.
     pub fn remove_recipient(
         &self,
-        recipient: &[u8; 32],
+        recipient: &RecipientKey,
         identity: &RecipientIdentity,
         now_ms: u64,
     ) -> Result<KeyRotationReport> {
@@ -1744,50 +2833,27 @@ impl VaultKeyStore {
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
         let legacy = !self.vault_key_path().exists();
-        let target = hex_encode(recipient);
-        let (active, legacy_master) = if legacy {
-            let active = self.active_envelopes(&state)?;
-            let unwrapped = Self::unwrap_with_state(&state, &active, identity)?;
-            let recipients = active
-                .iter()
-                .map(RecipientEnvelope::recipient_bytes)
-                .collect::<Result<Vec<_>>>()?;
-            (recipients, Some(unwrapped.master_key))
-        } else {
-            let _ =
-                vault_crypto::load_vault_key_with_identity(&self.vault_dir, &identity.keypair())?;
-            (self.engine_recipients()?, None)
-        };
-        if !active.iter().any(|key| key == recipient) {
+        let target = recipient.to_hex();
+        let (mut entries, key) = self.master_key_with_identity(&state, identity)?;
+        if !entries.iter().any(|entry| entry.key == *recipient) {
             return Err(corrupt(format!(
                 "recipient {target} is not wrapped in this vault"
             )));
         }
-        let mut remaining: Vec<[u8; 32]> =
-            active.into_iter().filter(|key| key != recipient).collect();
-        if remaining.is_empty() {
+        entries.retain(|entry| entry.key != *recipient);
+        if entries.is_empty() {
             return Err(corrupt(
                 "refusing to remove the last recipient: the vault master key would be unrecoverable",
             ));
         }
-        remaining.sort_unstable();
-        remaining.dedup();
-        let envelope_len = if let Some(master) = legacy_master {
-            let key = VaultKey::from_master(master, AEAD_XCHACHA20_POLY1305)?;
-            let len =
-                vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &remaining)? as u64;
+        sort_entries(&mut entries);
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
+        if legacy {
             self.remove_legacy_envelopes()?;
-            len
-        } else {
-            vault_crypto::rewrap_vault_key_envelopes(
-                &self.vault_dir,
-                &identity.keypair(),
-                &remaining,
-            )? as u64
-        };
+        }
         #[cfg(unix)]
         self.restrict_envelope_file()?;
-        self.finish_rotation(&state, &remaining, now_ms, Some(target), envelope_len)
+        self.finish_rotation(&state, &entries, now_ms, Some(target), envelope_len, format)
     }
 
     /// The vault identity from `vault.idx` (records the same id as
@@ -1802,7 +2868,7 @@ impl VaultKeyStore {
 
     /// Split the vault master key into `shares` threshold shares that
     /// recover with any `threshold` of them. Requires a current
-    /// recipient identity to unwrap the master key.
+    /// recipient identity to unwrap the master key (X25519 or hybrid).
     ///
     /// # Errors
     ///
@@ -1830,7 +2896,9 @@ impl VaultKeyStore {
     /// Reconstruct the master key from threshold shares and wrap it to
     /// `new_recipient` in addition to the existing recipients, without
     /// needing any existing identity. The share set must belong to this
-    /// vault's index id.
+    /// vault's index id. Preserves the envelope format of the surviving
+    /// recipients (v1, v2, or mixed v3 when the new identity has a
+    /// different algorithm).
     ///
     /// # Errors
     ///
@@ -1839,7 +2907,7 @@ impl VaultKeyStore {
     pub fn recover_with_shares(
         &self,
         share_texts: &[String],
-        new_recipient: &[u8; 32],
+        new_recipient: &RecipientKey,
         now_ms: u64,
     ) -> Result<ThresholdRecoverReport> {
         let vault_id = self.vault_index_id()?;
@@ -1855,26 +2923,35 @@ impl VaultKeyStore {
             .state()?
             .ok_or_else(|| corrupt("vault has no encryption keys"))?;
         let legacy = !self.vault_key_path().exists();
-        let (aead_id, mut recipients) = if legacy {
+        let (aead_id, mut entries) = if legacy {
             let active = self.active_envelopes(&state)?;
-            let recipients = active
-                .iter()
-                .map(RecipientEnvelope::recipient_bytes)
+            let entries = active
+                .into_iter()
+                .map(|envelope| {
+                    Ok(RecipientEntry {
+                        key: RecipientKey::X25519(envelope.recipient_bytes()?),
+                        key_reference: None,
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
-            (AEAD_XCHACHA20_POLY1305, recipients)
+            (AEAD_XCHACHA20_POLY1305, entries)
         } else {
-            let (aead_id, envelopes) = self.engine_envelopes()?;
+            let (_, aead_id, envelopes) = self.engine_state()?;
             (
                 aead_id,
-                envelopes.into_iter().map(|e| e.recipient).collect(),
+                envelopes
+                    .into_iter()
+                    .map(EngineEnvelope::into_entry)
+                    .collect(),
             )
         };
-        recipients.push(*new_recipient);
-        recipients.sort_unstable();
-        recipients.dedup();
+        entries.push(RecipientEntry {
+            key: new_recipient.clone(),
+            key_reference: None,
+        });
+        sort_entries(&mut entries);
         let key = VaultKey::from_master(recovered.master_key, aead_id)?;
-        let envelope_len =
-            vault_crypto::write_vault_key_envelopes(&self.vault_dir, &key, &recipients)? as u64;
+        let (format, envelope_len) = write_engine_envelopes(&self.vault_dir, &key, &entries)?;
         #[cfg(unix)]
         self.restrict_envelope_file()?;
         if legacy {
@@ -1882,15 +2959,16 @@ impl VaultKeyStore {
         }
         let mut updated = state;
         updated.updated_ms = now_ms;
+        updated.key_wrap = format.wrap_algorithm().to_string();
         let state_len = self.write_state(&updated)?;
         Ok(ThresholdRecoverReport {
             vault_id: hex_encode(&vault_id),
             threshold: recovered.threshold,
             shares_used: recovered.shares_used,
-            recipient: hex_encode(new_recipient),
-            recipient_id: recipient_id(new_recipient),
+            recipient: new_recipient.to_hex(),
+            recipient_id: new_recipient.recipient_id(),
             generation: updated.generation,
-            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + state_len,
         })
     }
@@ -1898,16 +2976,17 @@ impl VaultKeyStore {
     fn finish_rotation(
         &self,
         state: &KeyState,
-        recipients: &[[u8; 32]],
+        entries: &[RecipientEntry],
         now_ms: u64,
         removed: Option<String>,
         envelope_len: u64,
+        format: EnvelopeFormat,
     ) -> Result<KeyRotationReport> {
         let generation = state.generation + 1;
         let new_state = KeyState {
             version: KEY_SCHEMA_VERSION,
             aead: state.aead.clone(),
-            key_wrap: state.key_wrap.clone(),
+            key_wrap: format.wrap_algorithm().to_string(),
             generation,
             created_ms: state.created_ms,
             updated_ms: now_ms,
@@ -1916,7 +2995,7 @@ impl VaultKeyStore {
         let state_len = self.write_state(&new_state)?;
         Ok(KeyRotationReport {
             generation,
-            recipients: recipients.iter().map(|key| hex_encode(key)).collect(),
+            recipients: entries.iter().map(|entry| entry.key.to_hex()).collect(),
             bytes_written: envelope_len + state_len,
             envelope_bytes: self.envelope_bytes()?,
             removed,
@@ -1924,7 +3003,7 @@ impl VaultKeyStore {
     }
 
     /// Public listing of key metadata (recipients, timestamps, wrap
-    /// algorithm, generation) — never key material.
+    /// algorithm, generation, envelope version) — never key material.
     ///
     /// # Errors
     ///
@@ -1936,21 +3015,26 @@ impl VaultKeyStore {
                 generation: None,
                 aead: None,
                 key_wrap: None,
+                envelope_version: None,
                 created_ms: None,
                 updated_ms: None,
                 recipients: Vec::new(),
             });
         };
+        let mut envelope_version = None;
         let recipients: Vec<RecipientInfo> = if self.vault_key_path().exists() {
-            self.engine_recipients()?
+            let (version, _, envelopes) = self.engine_state()?;
+            envelope_version = Some(version);
+            envelopes
                 .into_iter()
-                .map(|recipient| RecipientInfo {
-                    recipient: hex_encode(&recipient),
-                    recipient_id: recipient_id(&recipient),
+                .map(|envelope| RecipientInfo {
+                    recipient: envelope.recipient.to_hex(),
+                    recipient_id: envelope.recipient.recipient_id(),
                     created_ms: state.created_ms,
-                    wrap_algorithm: WRAP_ALGORITHM.to_string(),
+                    wrap_algorithm: envelope.algorithm().wrap_algorithm().to_string(),
+                    algorithm: envelope.algorithm().as_str().to_string(),
                     generation: state.generation,
-                    envelope_bytes: ENVELOPE_RECORD_LEN,
+                    envelope_bytes: envelope.record_len(),
                 })
                 .collect()
         } else {
@@ -1961,6 +3045,7 @@ impl VaultKeyStore {
                     recipient_id: envelope.recipient_id.clone(),
                     created_ms: envelope.created_ms,
                     wrap_algorithm: envelope.wrap_algorithm.clone(),
+                    algorithm: RecipientAlgorithm::X25519.as_str().to_string(),
                     generation: envelope.generation,
                     envelope_bytes: serde_json::to_string_pretty(envelope)
                         .map_or(0, |text| text.len() as u64),
@@ -1972,6 +3057,7 @@ impl VaultKeyStore {
             generation: Some(state.generation),
             aead: Some(state.aead),
             key_wrap: Some(state.key_wrap),
+            envelope_version,
             created_ms: Some(state.created_ms),
             updated_ms: Some(state.updated_ms),
             recipients,

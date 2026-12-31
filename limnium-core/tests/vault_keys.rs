@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use limnium_core::vaultkeys::{
-    parse_public_key, parse_threshold_share, recover_threshold_key, split_threshold_shares,
-    trusted_signers, RecipientIdentity, SigningIdentity, VaultKeyStore, MASTER_KEY_LEN,
-    WRAP_ALGORITHM,
+    parse_public_key, parse_recipient_key, parse_threshold_share, recover_threshold_key,
+    split_threshold_shares, trusted_signers, RecipientIdentity, SigningIdentity, VaultKeyStore,
+    MASTER_KEY_LEN, WRAP_ALGORITHM,
 };
 use limnium_core::{SnapshotOptions, Vault};
 
@@ -377,7 +377,7 @@ fn manifest_signing_verifies_and_rejects_tampering() {
     assert!(
         trusted_signers(&vault_dir)
             .expect("trusted")
-            .contains(&signer.public_key()),
+            .contains(&signer.signer_key()),
         "signer pinned on first signed snapshot"
     );
 
@@ -461,8 +461,16 @@ fn identity_files_round_trip_and_parse_prefix() {
 
     let prefixed = format!("x25519:{}", alice.public_key_hex());
     assert_eq!(
-        parse_public_key(&prefixed).expect("prefixed key"),
+        parse_recipient_key(&prefixed).expect("prefixed key"),
         alice.public_key()
+    );
+    assert_eq!(
+        parse_recipient_key(&alice.public_key_hex()).expect("bare hex"),
+        alice.public_key()
+    );
+    assert_eq!(
+        parse_public_key(&prefixed).expect("x25519 key"),
+        alice.public_key().x25519_bytes().expect("x25519")
     );
     assert!(parse_public_key("not-hex").is_err());
     assert!(parse_public_key("abcd").is_err());
@@ -471,7 +479,7 @@ fn identity_files_round_trip_and_parse_prefix() {
     let signer = SigningIdentity::generate().expect("signer");
     signer.save_pem(&signer_path).expect("save pem");
     let loaded_signer = SigningIdentity::load(&signer_path).expect("load pem");
-    assert_eq!(loaded_signer.public_key(), signer.public_key());
+    assert_eq!(loaded_signer.signer_key(), signer.signer_key());
     assert_eq!(loaded_signer.seed_bytes(), signer.seed_bytes());
 }
 

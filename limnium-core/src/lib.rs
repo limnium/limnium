@@ -313,7 +313,8 @@ pub use vault::{
     VerifyOutcome,
 };
 pub use vault_config::{
-    EncryptionProfile, LocatorClass, VaultConfig, DEFAULT_BAND_TARGET_BYTES, VAULT_CONFIG_FILE,
+    EncryptionProfile, LocatorClass, SigningConfig, VaultConfig, DEFAULT_BAND_TARGET_BYTES,
+    VAULT_CONFIG_FILE,
 };
 pub use webdav::WebDavBridge;
 pub use webdav_client::{

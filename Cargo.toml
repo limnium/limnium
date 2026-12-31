@@ -136,11 +136,17 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # new dependency and no C). `key-wrap` + `signing` are the product-side
 # vault encryption primitives for issue #5 (HPKE X25519 envelopes,
 # Ed25519 manifests).
-# `signing-mldsa` (ML-DSA-65/87 manifest signatures) and `key-wrap-pq`
-# (hybrid X25519+ML-KEM-768 key wrap) stay opt-in per the owner's policy
-# until the product exposes post-quantum paths; they are deliberately
-# not enabled here.
-limnifs-core = { version = "0.4.11", features = ["http", "http-tls", "s3-auth", "key-wrap", "signing"] }
+# `key-wrap-pq` (hybrid X25519+ML-KEM-768 key wrap, pure-Rust fips203
+# + sha3, MSRV 1.85) backs the opt-in post-quantum envelopes of #218:
+# hybrid recipient identities (`limnium key generate --pq`), mixed-reader
+# v3 envelopes (`limnium key add`), and `limnium key rotate --pq` (v2
+# `vault.key`). `signing-mldsa` (ML-DSA-65/87 manifest signatures,
+# pure-Rust fips204) backs the opt-in ML-DSA manifest profile (#218):
+# `signing.mldsa = true` / `--ml-dsa` with an ML-DSA-65 signing key.
+# Both post-quantum profiles stay OPT-IN at runtime per the owner's
+# policy — default vaults keep v1 X25519 envelopes and Ed25519 manifest
+# signatures, and verification accepts both schemes for the transition.
+limnifs-core = { version = "0.4.11", features = ["http", "http-tls", "s3-auth", "key-wrap", "key-wrap-pq", "signing", "signing-mldsa"] }
 # `xattr` turns on host extended-attribute capture (macOS com.apple.*
 # resource forks/FinderInfo, user.* xattrs) during snapshot surveys
 # (#19, #23). The crate is MIT/Apache-2.0 and pure Rust.

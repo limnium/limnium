@@ -13,7 +13,7 @@ use limnium_cli::ipc::{self, Request};
 use limnium_core::duplicates::{ChunkSizes, DuplicateOptions, DuplicatePolicy, DuplicateReport};
 use limnium_core::space::{CleanupCandidate, CleanupPlan, ReclaimOptions, ScanOptions};
 use limnium_core::vaultkeys::{
-    parse_public_key, RecipientIdentity, SigningIdentity, VaultKeyStore,
+    parse_recipient_key, RecipientIdentity, SigningIdentity, VaultKeyStore,
 };
 use limnium_core::{
     anomaly, policy as policy_engine, worm, FidelityMode, PathRule, RestoreOptions,
@@ -814,17 +814,26 @@ impl FidelityArg {
 
 #[derive(Clone, Subcommand)]
 enum KeyAction {
-    /// Generate an X25519 recipient identity; prints its public key.
+    /// Generate a recipient identity; prints its public key (X25519
+    /// by default, hybrid MLKEM768-X25519 with `--pq`).
     Generate {
         /// Write the identity (including secret key) to this file.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Generate a post-quantum hybrid MLKEM768-X25519 identity.
+        #[arg(long)]
+        pq: bool,
     },
-    /// Generate an Ed25519 manifest-signing identity (PKCS#8 PEM).
+    /// Generate a manifest-signing identity (Ed25519 PKCS#8 PEM by
+    /// default; ML-DSA-65 with `--ml-dsa`).
     GenerateSigning {
         /// Write the signing identity PEM to this file.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Generate an ML-DSA-65 (FIPS 204) signing identity for the
+        /// opt-in ML-DSA manifest profile (#218).
+        #[arg(long = "ml-dsa")]
+        ml_dsa: bool,
     },
     /// Wrap the vault master key to another recipient.
     Add {
@@ -869,6 +878,24 @@ enum KeyAction {
         /// Write a newly generated recipient identity here (owner-only) and wrap the recovered key to it.
         #[arg(long)]
         out: PathBuf,
+        /// Generate a hybrid MLKEM768-X25519 recipient identity for the
+        /// recovered vault (writes a v2 hybrid `vault.key` when every
+        /// surviving recipient is hybrid).
+        #[arg(long)]
+        pq: bool,
+    },
+    /// Rotate recipient envelopes. `--pq` re-wraps every recipient with
+    /// hybrid X25519 + ML-KEM-768 envelopes in a version-2 `vault.key`
+    /// (pass `--recipient <mlkem768-x25519:hex>` for each recipient;
+    /// old X25519 readers fail with a clean version error).
+    Rotate {
+        /// Rotate to hybrid X25519 + ML-KEM-768 (MLKEM768-X25519) envelopes.
+        #[arg(long)]
+        pq: bool,
+        /// Hybrid recipient public key (`mlkem768-x25519:<hex>` or bare
+        /// 1216-byte hex; repeatable). Required for a classical-only vault.
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
     },
     /// Seal (or roll back) path-confidential metadata (#253): wrap
     /// `snapshots/*.lim` and `catalog.json` in AEAD envelopes keyed
@@ -2051,9 +2078,17 @@ enum Cmd {
         /// default: configured policy or `preferred` on Windows).
         #[arg(long = "windows-vss", value_name = "POLICY")]
         windows_vss: Option<String>,
-        /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest.
+        /// Ed25519 signing identity (PKCS#8 PEM) for the thin manifest;
+        /// pass an ML-DSA-65 PEM (`key generate-signing --ml-dsa`) with
+        /// `--ml-dsa` for the opt-in ML-DSA manifest profile (#218).
         #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
         signing_key: Option<PathBuf>,
+        /// Opt-in ML-DSA-65 manifest profile (#218): sign new snapshot
+        /// manifests with ML-DSA-65 (requires an ML-DSA-65 signing key;
+        /// equivalent to `signing.mldsa = true` in vault.toml). Default
+        /// stays Ed25519; Ed25519 manifests still verify.
+        #[arg(long = "ml-dsa")]
+        ml_dsa: bool,
         /// Multi-host shared-vault mode (#7): coordinate with other
         /// hosts snapshotting into the same vault through the engine
         /// CAS oplog and shared `limnium.lock` instead of taking the
@@ -4385,6 +4420,7 @@ fn backup_cmd(
     chunk_kb: Option<u32>,
     profile: Option<String>,
     signing_key: Option<&Path>,
+    ml_dsa: bool,
     multi_host: bool,
     identity: Option<&Path>,
     apfs_snapshot: bool,
@@ -4441,7 +4477,26 @@ fn backup_cmd(
             "pre-snapshot hook failed; snapshot of {tag} skipped (on_pre_failure=abort)"
         )));
     }
-    let signing = signing_key.map(SigningIdentity::load).transpose()?;
+    // Opt-in ML-DSA manifest profile (#218): `--ml-dsa` or vault.toml
+    // `signing.mldsa = true`; the default stays Ed25519.
+    let mldsa_enabled = ml_dsa
+        || limnium_core::VaultConfig::load_or_default(vault_dir)?
+            .signing
+            .mldsa;
+    let signing = match signing_key.map(SigningIdentity::load).transpose()? {
+        Some(identity) => {
+            limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)?;
+            Some(identity)
+        }
+        None if mldsa_enabled => {
+            return Err(limnium_core::VaultError::Corrupt(
+                "the ML-DSA manifest profile (`--ml-dsa` / `signing.mldsa = true`) requires \
+                 --signing-key with an ML-DSA-65 PEM (`limnium key generate-signing --ml-dsa`)"
+                    .to_string(),
+            ));
+        }
+        None => None,
+    };
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
         profile,
@@ -4528,6 +4583,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         chunk_kb,
         profile,
         signing_key,
+        ml_dsa,
         multi_host,
         apfs_snapshot,
         exclude,
@@ -4557,6 +4613,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         chunk_kb,
         profile,
         signing_key.as_deref(),
+        ml_dsa,
         multi_host,
         identity,
         apfs_snapshot,
@@ -7719,36 +7776,50 @@ fn init_vault(vault_dir: &Path, recipients: &[String]) -> CmdResult {
     limnium_cli::setup::init_vault(vault_dir, recipients)
 }
 
-fn generate_identity_cmd(out: Option<PathBuf>) -> CmdResult {
-    let identity = RecipientIdentity::generate()?;
+fn generate_identity_cmd(out: Option<PathBuf>, pq: bool) -> CmdResult {
+    let identity = if pq {
+        RecipientIdentity::generate_pq()?
+    } else {
+        RecipientIdentity::generate()?
+    };
     let public = identity.public_key_hex();
+    let algorithm = identity.algorithm().as_str();
     if let Some(path) = out {
         identity.save(&path)?;
         Ok(serde_json::json!({
             "public_key": public,
+            "algorithm": algorithm,
             "identity_file": path.to_string_lossy(),
         }))
     } else {
         Ok(serde_json::json!({
             "public_key": public,
+            "algorithm": algorithm,
             "identity": identity.document(),
         }))
     }
 }
 
-fn generate_signing_cmd(out: Option<PathBuf>) -> CmdResult {
-    let identity = SigningIdentity::generate()?;
+fn generate_signing_cmd(out: Option<PathBuf>, ml_dsa: bool) -> CmdResult {
+    let identity = if ml_dsa {
+        SigningIdentity::generate_pq()?
+    } else {
+        SigningIdentity::generate()?
+    };
     let public = identity.public_key_hex();
+    let algorithm = identity.scheme().as_str();
     if let Some(path) = out {
         identity.save_pem(&path)?;
         Ok(serde_json::json!({
             "public_key": public,
+            "algorithm": algorithm,
             "identity_file": path.to_string_lossy(),
         }))
     } else {
         Ok(serde_json::json!({
             "public_key": public,
-            "pem": identity.to_pem(),
+            "algorithm": algorithm,
+            "pem": identity.to_pem()?,
         }))
     }
 }
@@ -7789,11 +7860,11 @@ fn require_identity<'a>(
 
 fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdResult {
     match action {
-        KeyAction::Generate { out } => generate_identity_cmd(out),
-        KeyAction::GenerateSigning { out } => generate_signing_cmd(out),
+        KeyAction::Generate { out, pq } => generate_identity_cmd(out, pq),
+        KeyAction::GenerateSigning { out, ml_dsa } => generate_signing_cmd(out, ml_dsa),
         KeyAction::Add { recipient } => {
             ensure_vault_dir(vault_dir)?;
-            let public = parse_public_key(&recipient)?;
+            let public = parse_recipient_key(&recipient)?;
             let identity = identity.map(RecipientIdentity::load).transpose()?;
             let report = VaultKeyStore::new(vault_dir).add_recipient(
                 &public,
@@ -7804,7 +7875,7 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
         }
         KeyAction::Remove { recipient } => {
             ensure_vault_dir(vault_dir)?;
-            let public = parse_public_key(&recipient)?;
+            let public = parse_recipient_key(&recipient)?;
             let identity = RecipientIdentity::load(require_identity(identity, "key remove")?)?;
             let report = VaultKeyStore::new(vault_dir).remove_recipient(
                 &public,
@@ -7830,7 +7901,27 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
             share,
             share_files,
             out,
-        } => key_recover_cmd(vault_dir, share, &share_files, &out),
+            pq,
+        } => key_recover_cmd(vault_dir, share, &share_files, &out, pq),
+        KeyAction::Rotate { pq, recipients } => {
+            ensure_vault_dir(vault_dir)?;
+            let identity = RecipientIdentity::load(require_identity(identity, "key rotate")?)?;
+            let store = VaultKeyStore::new(vault_dir);
+            if pq {
+                let keys = recipients
+                    .iter()
+                    .map(|recipient| parse_recipient_key(recipient))
+                    .collect::<limnium_core::Result<Vec<_>>>()?;
+                to_json(store.rotate_pq(&identity, &keys, limnium_core::now_ms())?)
+            } else {
+                if !recipients.is_empty() {
+                    return Err(limnium_core::VaultError::Corrupt(
+                        "--recipient requires --pq (hybrid ML-KEM-768 rotation)".to_string(),
+                    ));
+                }
+                to_json(store.rewrap(&identity, limnium_core::now_ms())?)
+            }
+        }
         KeyAction::SealMetadata { dry_run, rollback } => {
             ensure_vault_dir(vault_dir)?;
             let identity =
@@ -7993,6 +8084,7 @@ fn key_recover_cmd(
     share: Vec<String>,
     share_files: &[PathBuf],
     out: &Path,
+    pq: bool,
 ) -> CmdResult {
     ensure_vault_dir(vault_dir)?;
     if out.exists() {
@@ -8012,7 +8104,11 @@ fn key_recover_cmd(
                 .map(str::to_string),
         );
     }
-    let new_identity = RecipientIdentity::generate()?;
+    let new_identity = if pq {
+        RecipientIdentity::generate_pq()?
+    } else {
+        RecipientIdentity::generate()?
+    };
     let public = new_identity.public_key();
     let report = VaultKeyStore::new(vault_dir).recover_with_shares(
         &texts,
@@ -8030,6 +8126,7 @@ fn key_recover_cmd(
         "recipients": report.recipients,
         "bytes_written": report.bytes_written,
         "public_key": new_identity.public_key_hex(),
+        "algorithm": new_identity.algorithm().as_str(),
         "identity_file": out.to_string_lossy(),
     }))
 }
@@ -12715,6 +12812,7 @@ fn print_snapshot_table(value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_key_report(value: &serde_json::Value) {
     if let Some(sealed) = value["sealed_after"].as_bool() {
         let mode = if value["rollback"].as_bool().unwrap_or(false) {
@@ -12788,12 +12886,16 @@ fn print_key_report(value: &serde_json::Value) {
         );
         if let Some(list) = value["recipients"].as_array() {
             for entry in list {
+                let algorithm = entry["algorithm"]
+                    .as_str()
+                    .map_or_else(String::new, |name| format!(" · {name}"));
                 println!(
-                    "  · {} (id {}) · generation {} · created {} · {}",
+                    "  · {} (id {}) · generation {} · created {}{} · {}",
                     entry["recipient"].as_str().unwrap_or("?"),
                     entry["recipient_id"].as_str().unwrap_or("?"),
                     entry["generation"],
                     entry["created_ms"],
+                    algorithm,
                     entry["wrap_algorithm"].as_str().unwrap_or("?"),
                 );
             }

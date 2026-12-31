@@ -362,7 +362,7 @@ mod tests {
         assert_eq!(receipt.tree_size, 1);
         let signer = verify_receipt(&receipt).expect("receipt verifies");
         assert_eq!(
-            vaultkeys_hex(&signer),
+            signer.public_key_hex(),
             info["public_key"].as_str().expect("public key")
         );
 
@@ -439,9 +439,5 @@ mod tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn vaultkeys_hex(hash: &[u8; 32]) -> String {
-        limnium_core::vaultkeys::hex_encode(hash)
     }
 }

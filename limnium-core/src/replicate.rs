@@ -244,10 +244,19 @@ pub fn copy_snapshots_into_vault(
 }
 
 fn resolve_signing(target_dir: &Path, options: &CopyOptions) -> Result<Option<SigningIdentity>> {
-    match options.signing.as_ref() {
-        Some(identity) => Ok(Some(identity.clone())),
-        None => target_signing_identity(target_dir),
+    let identity = match options.signing.as_ref() {
+        Some(identity) => Some(identity.clone()),
+        None => target_signing_identity(target_dir)?,
+    };
+    if let Some(identity) = &identity {
+        // Opt-in ML-DSA manifest profile (#218): the target vault's
+        // `signing.mldsa` must agree with the signer's scheme.
+        let mldsa_enabled = crate::vault_config::VaultConfig::load_or_default(target_dir)?
+            .signing
+            .mldsa;
+        vaultkeys::validate_signing_profile(identity, mldsa_enabled)?;
     }
+    Ok(identity)
 }
 
 fn refuse_conflicts(plan: &CopyPlan) -> Result<()> {
@@ -911,7 +920,7 @@ fn select_one(entries: &[SnapshotEntry], selector: &str) -> Result<SnapshotEntry
 fn read_source_manifest(
     source_dir: &Path,
     entry: &SnapshotEntry,
-    trusted: &[[u8; 32]],
+    trusted: &[vaultkeys::SignerKey],
 ) -> Result<Vec<u8>> {
     let snapshots_dir = source_dir.join("snapshots");
     let bytes = fs::read(snapshots_dir.join(&entry.manifest)).map_err(|e| {
