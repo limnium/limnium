@@ -393,7 +393,7 @@ pub struct HoldReport {
 }
 
 /// Result of scanning a restored tree for suspicious artifacts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RestoreTargetScan {
     pub root: String,
     pub files: usize,

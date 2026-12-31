@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+pub mod identity;
 pub mod saas;
+#[allow(unused_imports)]
+pub use identity::{MockGoogleDirectory, MockGraph, MockLdap, MockOkta};
 #[allow(unused_imports)]
 pub use saas::{MockGoogleWorkspace, MockMicrosoft365, MockNextcloud};
 pub mod cloud_workloads;
@@ -2422,6 +2425,9 @@ trait MockHttpState {
     fn auth_exempt(&self, _path: &str) -> bool {
         false
     }
+    fn authorization_value(&self, token: &str) -> String {
+        format!("Bearer {token}")
+    }
 }
 
 fn spawn_http_mock<S: MockHttpState + Send + 'static>(
@@ -2460,7 +2466,10 @@ fn spawn_http_mock<S: MockHttpState + Send + 'static>(
                 }
                 if !exempt {
                     if let Some(token) = auth_token {
-                        let expected = format!("Bearer {token}");
+                        let expected = {
+                            let guard = state.lock().expect("mock http state");
+                            guard.authorization_value(&token)
+                        };
                         if request.authorization.as_deref() != Some(expected.as_str()) {
                             let _ = respond_json(
                                 &mut stream,

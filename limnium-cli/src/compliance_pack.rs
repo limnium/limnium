@@ -2017,6 +2017,7 @@ mod tests {
                 },
                 trusted_signers: 0,
             },
+            recovery: crate::compliance::DrillEvidence::default(),
         }
     }
 }

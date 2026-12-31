@@ -2899,6 +2899,471 @@ enum PorAction {
     },
 }
 
+#[derive(Clone, Debug, Subcommand)]
+enum CleanroomAction {
+    /// Run the clean-room recovery orchestration.
+    Run {
+        /// Snapshot sequence number (default: latest).
+        seq: Option<u64>,
+        /// Operator-supplied clean-room profile JSON file.
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Recovery target: local-sandbox, qemu-vm, container, or mock.
+        #[arg(long)]
+        target: Option<String>,
+        /// Network policy: none, isolated, or airgap (anything else is refused).
+        #[arg(long)]
+        network: Option<String>,
+        /// Operator-supplied isolated host identifier.
+        #[arg(long)]
+        host: Option<String>,
+        /// Parent directory for the isolated sandbox (outside the vault).
+        #[arg(long = "scratch-dir")]
+        scratch_dir: Option<PathBuf>,
+        /// Container image for the container target.
+        #[arg(long = "container-image")]
+        container_image: Option<String>,
+        /// Keep the sandbox after the run for inspection.
+        #[arg(long)]
+        keep_scratch: bool,
+        /// Skip the attestation drill during clean-room recovery.
+        #[arg(long)]
+        no_drill: bool,
+        /// Restrict drift checks to this snapshot-relative path (repeatable).
+        #[arg(long = "verify-path")]
+        verify_paths: Vec<String>,
+        /// Refuse to restore more logical bytes than this.
+        #[arg(long = "max-restore-bytes")]
+        max_restore_bytes: Option<u64>,
+        /// Deterministic seed for drift sampling and the drill.
+        #[arg(long, default_value_t = limnium_core::resilience::cleanroom::DEFAULT_CLEANROOM_SEED)]
+        seed: u64,
+        /// Files content-verified for drift.
+        #[arg(long = "drift-sample", default_value_t = limnium_core::resilience::cleanroom::DEFAULT_DRIFT_SAMPLE)]
+        drift_sample: usize,
+        /// Optional RPO target literal (`90`, `5m`, `1h`, `1d`).
+        #[arg(long = "rpo-target")]
+        rpo_target: Option<String>,
+        /// Optional RTO target literal (`90`, `5m`, `1h`).
+        #[arg(long = "rto-target")]
+        rto_target: Option<String>,
+        /// Plan only: validate and estimate, create nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Restore from an air-gap export set directory (contains vault/ + export.json).
+        #[arg(long = "from-airgap")]
+        from_airgap: Option<PathBuf>,
+        /// Attest and sign the drill report (JSON + Markdown, trend point).
+        #[arg(long)]
+        attest: bool,
+        /// Ed25519 signing identity for `--attest` (default: vault signing key).
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+        /// Write the attested JSON report here (default: <vault>/drills/).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the attested Markdown report here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum CanaryAction {
+    /// Plant canary (honeytoken) files in a protected source tree and save the manifest in the vault.
+    Plant {
+        /// Source directory to plant canaries in.
+        dir: PathBuf,
+        /// Number of canary files to plant (1-64).
+        #[arg(long, default_value_t = 4)]
+        count: usize,
+        /// Deterministic planting seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// List the vault's canary manifest.
+    List,
+    /// Scan a snapshot or restored directory for canary violations and ransomware indicators.
+    Scan {
+        /// Snapshot sequence number (default: latest).
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Scan a restored directory instead of the vault.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Override anomaly thresholds with a JSON file.
+        #[arg(long)]
+        thresholds: Option<PathBuf>,
+        /// Quarantine the compromised snapshot and pin the clean recovery point.
+        #[arg(long)]
+        quarantine: bool,
+        /// Do not raise the ransomware/anomaly alert.
+        #[arg(long)]
+        no_alert: bool,
+        /// Skip the snapshot-delta anomaly analysis.
+        #[arg(long)]
+        no_anomaly: bool,
+        /// Report only: no quarantine, hold, or alert writes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Reason recorded with a quarantine.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum QuarantineAction {
+    /// List quarantined snapshots and current legal holds.
+    List,
+    /// Quarantine compromised snapshot sequence numbers and pin the clean recovery point.
+    Apply {
+        /// Snapshot sequence numbers (positional, comma-separated).
+        #[arg(value_delimiter = ',')]
+        seqs: Vec<u64>,
+        /// Snapshot sequence numbers (repeatable / comma-separated).
+        #[arg(long = "seq", value_delimiter = ',')]
+        seq_opts: Vec<u64>,
+        /// Why the snapshots are quarantined.
+        #[arg(long)]
+        reason: String,
+        /// Recommended clean recovery snapshot to pin.
+        #[arg(long = "clean-recovery")]
+        clean_recovery: Option<u64>,
+        /// Report what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Release a quarantine and clear its legal holds.
+    Release {
+        /// Snapshot sequence numbers (positional, comma-separated).
+        #[arg(value_delimiter = ',')]
+        seqs: Vec<u64>,
+        /// Snapshot sequence numbers (repeatable / comma-separated).
+        #[arg(long = "seq", value_delimiter = ',')]
+        seq_opts: Vec<u64>,
+        /// Release reason.
+        #[arg(long, default_value = "operator release")]
+        reason: String,
+        /// Report what would change without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ImmutableAction {
+    /// Evaluate the 3-2-1-1-0 state: copies, media, offsite, offline, immutable, independent, zero errors.
+    Status,
+    /// Configure the offline air-gap volume, rotation, independent copy, and recovery SLA targets.
+    Configure {
+        /// Marked removable volume for the offline air-gap copy.
+        #[arg(long = "airgap-volume")]
+        airgap_volume: Option<PathBuf>,
+        /// Air-gap export sets to keep on rotation.
+        #[arg(long)]
+        rotate: Option<u32>,
+        /// Post-export verification mode: sample, full, or none.
+        #[arg(long = "airgap-verify")]
+        airgap_verify: Option<String>,
+        /// Operator label for the offline media.
+        #[arg(long = "offline-media")]
+        offline_media: Option<String>,
+        /// Provider name or label for the independent copy.
+        #[arg(long = "independent-copy")]
+        independent_copy: Option<String>,
+        /// Recovery SLA RTO target literal (`90`, `5m`, `1h`).
+        #[arg(long = "sla-rto")]
+        sla_rto: Option<String>,
+        /// Recovery SLA RPO target literal (`90`, `5m`, `1h`, `1d`).
+        #[arg(long = "sla-rpo")]
+        sla_rpo: Option<String>,
+        /// Clear the configured air-gap volume.
+        #[arg(long = "clear-airgap")]
+        clear_airgap: bool,
+    },
+    /// List the built-in WORM / Object Lock retention presets.
+    Presets,
+    /// Preview or apply a WORM / Object Lock preset to policy.json.
+    Preset {
+        /// Preset name (immutable-30d, immutable-90d, immutable-1y, immutable-3y, immutable-7y).
+        #[arg(long)]
+        name: String,
+        /// Write the preset into policy.json (otherwise preview only).
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Verify an air-gap export set and record the outcome in resilience.json.
+    VerifyMedia {
+        /// Marked removable volume.
+        #[arg(long)]
+        to: PathBuf,
+        /// Export set name (default: newest complete set).
+        #[arg(long)]
+        set: Option<String>,
+        /// Verify mode: sample, full, or none.
+        #[arg(long, default_value = "sample")]
+        verify: String,
+        /// Deterministic seed for sampled verification.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Rotate air-gap sets, keeping the newest N complete sets.
+    RotateMedia {
+        /// Marked removable volume.
+        #[arg(long)]
+        to: PathBuf,
+        /// Number of complete sets to keep.
+        #[arg(long, default_value_t = 7)]
+        keep: u32,
+    },
+    /// Export to air-gap media, verify, restore from the exported copy and the live vault, prove byte-identical trees, and record WORM manifest locks.
+    Roundtrip {
+        /// Marked removable volume.
+        #[arg(long)]
+        to: PathBuf,
+        /// Snapshot sequence number (default: latest).
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Rotate to keep this many complete sets after the export.
+        #[arg(long)]
+        rotate: Option<u32>,
+        /// Export verification mode: sample, full, or none.
+        #[arg(long, default_value = "sample")]
+        verify: String,
+        /// Deterministic seed for sampled verification.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Do not record local WORM manifest locks.
+        #[arg(long)]
+        no_locks: bool,
+    },
+    /// Print (and optionally write) the restore-from-airgap runbook.
+    Runbook {
+        /// Write the runbook Markdown to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Record local WORM manifest locks for snapshots under the active policy.
+    Lock {
+        /// Plan only: no ledger writes.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum IdentityAction {
+    /// Configure a read-only identity source (credential references only).
+    Add {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Provider: ad, entra, okta, or google.
+        #[arg(long)]
+        kind: String,
+        /// API root (`scheme://host[:port]`) or `ldap://host[:port]`.
+        #[arg(long = "base-url")]
+        base_url: Option<String>,
+        /// AD bind DN.
+        #[arg(long = "bind-dn")]
+        bind_dn: Option<String>,
+        /// AD bind password reference (`env:`/`file:`/`keychain:`).
+        #[arg(long = "password-ref")]
+        password_ref: Option<String>,
+        /// AD search base DN.
+        #[arg(long = "base-dn")]
+        base_dn: Option<String>,
+        /// Bearer/API token reference (`env:`/`file:`/`keychain:`).
+        #[arg(long = "token-ref")]
+        token_ref: Option<String>,
+        /// OAuth client id.
+        #[arg(long = "client-id")]
+        client_id: Option<String>,
+        /// OAuth client secret reference.
+        #[arg(long = "client-secret-ref")]
+        client_secret_ref: Option<String>,
+        /// OAuth token endpoint URL.
+        #[arg(long = "token-url")]
+        token_url: Option<String>,
+        /// Google customer id or tenant label.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// OAuth scopes (repeatable / comma-separated).
+        #[arg(long = "scope", value_delimiter = ',')]
+        scope: Vec<String>,
+        /// HTTP/LDAP timeout in seconds.
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// Allow guarded live Graph apply for this source.
+        #[arg(long = "apply-enabled")]
+        apply_enabled: bool,
+    },
+    /// List configured identity sources.
+    List,
+    /// Remove an identity source.
+    Remove {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+    },
+    /// Read-only backup/export with redaction, change deltas, tombstones, and a vault snapshot.
+    Backup {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+        /// Do not snapshot the mirror into the vault.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
+    /// Inventory objects, deltas, tombstones, and recovery metadata.
+    Inventory {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Build a deterministic restore plan with preflight checks and dry-run impact.
+    Plan {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Restore from this vault snapshot (default: current mirror).
+        #[arg(long)]
+        snapshot: Option<u64>,
+        /// Export destination directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Write the plan JSON here (for `identity restore --plan`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the plan as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Apply a restore plan behind confirmation: byte-identical export, or guarded Graph apply.
+    Restore {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Restore plan JSON written by `identity plan`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Exact `plan_id` confirmation token.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Issue guarded live Graph restore actions (Entra ID only; requires --apply-enabled).
+        #[arg(long)]
+        apply: bool,
+        /// Validate and print the plan without applying.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify the hash-chained identity audit log.
+    VerifyAudit {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ConfigAction {
+    /// Configure a config source (git, secrets, certificates, kms, iac, files).
+    Add {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Source kind: git, secrets, certificates, kms, iac, or files.
+        #[arg(long)]
+        kind: String,
+        /// Source directory path.
+        #[arg(long)]
+        path: PathBuf,
+        /// Seal the source payloads (default for secrets/certificates/kms).
+        #[arg(long)]
+        sealed: bool,
+        /// Store the source payloads unsealed.
+        #[arg(long)]
+        unsealed: bool,
+        /// Service name this configuration belongs to.
+        #[arg(long)]
+        service: Option<String>,
+        /// Identity source required before this config is restored.
+        #[arg(long = "identity-source")]
+        identity_source: Option<String>,
+        /// Other config source ids restored before this one.
+        #[arg(long = "depends-on", value_delimiter = ',')]
+        depends_on: Vec<String>,
+    },
+    /// List configured config sources.
+    List,
+    /// Remove a config source.
+    Remove {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+    },
+    /// Snapshot config sources (Git repos, secrets/PKI/KMS, IaC/config trees) into the vault.
+    Backup {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+        /// Do not snapshot the mirror into the vault.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
+    /// Inventory files, certificate expiry, SSH/KMS metadata, Git refs, and references.
+    Inventory {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Show the service dependency graph (identity/secret/certificate/config needs).
+    Graph {
+        /// Restrict to one service (matches service name or source id).
+        #[arg(long)]
+        service: Option<String>,
+    },
+    /// Build a dependency-ordered restore plan (identity, secrets, certificates, config, data).
+    Plan {
+        /// Restore destination directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Restrict to these config source ids (comma-separated/repeatable).
+        #[arg(long = "source", value_delimiter = ',')]
+        sources: Vec<String>,
+        /// Restrict to one service.
+        #[arg(long)]
+        service: Option<String>,
+        /// Restrict to these stages (identity,secrets,certificates,config,data).
+        #[arg(long = "stage", value_delimiter = ',')]
+        stages: Vec<String>,
+        /// Also include a data restore item for this vault snapshot (stage data).
+        #[arg(long)]
+        snapshot: Option<u64>,
+        /// Write the plan JSON here (for `config restore --plan`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the plan as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Apply a config restore plan in dependency order behind confirmation.
+    Restore {
+        /// Restore plan JSON written by `config plan`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Exact `plan_id` confirmation token.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Validate and print the plan without applying.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify the hash-chained config restore audit log.
+    VerifyAudit,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -3579,6 +4044,57 @@ enum Cmd {
         /// drill when restore + verify takes longer.
         #[arg(long = "rto-target")]
         rto_target: Option<String>,
+        /// Attest and sign the drill report (JSON + Markdown, trend point).
+        #[arg(long)]
+        attest: bool,
+        /// Ed25519 signing identity for `--attest` (default: vault signing key).
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+        /// Write the attested JSON report here (default: <vault>/drills/).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the attested Markdown report here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Verify an attested report file instead of running a drill.
+        #[arg(long = "verify")]
+        verify: Option<PathBuf>,
+        /// Show the drill trend dashboard (JSON with `--json`).
+        #[arg(long)]
+        trend: bool,
+        /// Print the drill attestation JSON Schema.
+        #[arg(long)]
+        schema: bool,
+    },
+    /// Isolated clean-room recovery orchestration (#297): restore into a network-isolated target, verify drift, optionally run an attested drill, tear down with report
+    Cleanroom {
+        #[command(subcommand)]
+        action: CleanroomAction,
+    },
+    /// Ransomware canary and anomaly detection (#297): plant honeytokens, scan snapshots or restored trees, alert, and point to a clean recovery snapshot
+    Canary {
+        #[command(subcommand)]
+        action: CanaryAction,
+    },
+    /// Quarantined snapshot workflow (#297): record, pin, list, and release compromised snapshots
+    Quarantine {
+        #[command(subcommand)]
+        action: QuarantineAction,
+    },
+    /// Immutable and air-gapped recovery copies (#297): 3-2-1-1-0 status, WORM/Object Lock presets, provider compatibility, media verify/rotate, byte-identical round-trip, and runbook
+    Immutable {
+        #[command(subcommand)]
+        action: ImmutableAction,
+    },
+    /// Identity infrastructure recovery (#298): read-only backup and export of AD/LDAP, Entra ID, Okta, and Google Directory with redaction, deltas, plans, and guarded restore
+    Identity {
+        #[command(subcommand)]
+        action: IdentityAction,
+    },
+    /// Configuration, secrets, PKI, and Git/IaC recovery (#298): snapshot config sources, inventory expiry, dependency graph, and dependency-ordered restore plans
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Export a redacted diagnostics bundle (#107): versions, daemon /
     /// service status, schedule/journal summary, vault health, config /
@@ -4378,6 +4894,24 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "verify-erasure"
             && value.get("clean").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "drill"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "cleanroom"
+            && value.get("dry_run").and_then(serde_json::Value::as_bool) != Some(true)
+            && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "canary-scan"
+            && value.get("verdict").and_then(serde_json::Value::as_str) != Some("clean"))
+        || (cmd_kind == "immutable-verify-media"
+            && value["verification"]
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false))
+        || (cmd_kind == "immutable-roundtrip"
+            && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+        || ((cmd_kind == "identity-restore" || cmd_kind == "config-restore")
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || ((cmd_kind == "identity-verify-audit" || cmd_kind == "config-verify-audit")
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -4641,6 +5175,28 @@ fn run_cli() -> ExitCode {
                 | Cmd::Diagnostics { .. }
                 | Cmd::Anomalies(_)
                 | Cmd::Worm { .. }
+                | Cmd::Cleanroom { .. }
+                | Cmd::Canary { .. }
+                | Cmd::Quarantine { .. }
+                | Cmd::Immutable { .. }
+                | Cmd::Identity { .. }
+                | Cmd::Config { .. }
+                | Cmd::Drill { attest: true, .. }
+                | Cmd::Drill {
+                    verify: Some(_),
+                    ..
+                }
+                | Cmd::Drill { trend: true, .. }
+                | Cmd::Drill { schema: true, .. }
+                | Cmd::Drill { out: Some(_), .. }
+                | Cmd::Drill {
+                    markdown: Some(_),
+                    ..
+                }
+                | Cmd::Drill {
+                    signing_key: Some(_),
+                    ..
+                }
                 | Cmd::Anchor { .. }
                 | Cmd::Prove { .. }
                 | Cmd::ProveVerify { .. }
@@ -6567,6 +7123,60 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Anomalies(args) => anomalies_cmd(vault_dir, identity, &args),
         Cmd::Hold { action } => hold_cmd(vault_dir, identity, action.as_ref()),
         Cmd::Worm { action } => worm_cmd(vault_dir, identity, &action),
+        Cmd::Cleanroom { action } => match &action {
+            CleanroomAction::Run {
+                seq,
+                profile,
+                target,
+                network,
+                host,
+                scratch_dir,
+                container_image,
+                keep_scratch,
+                no_drill,
+                verify_paths,
+                max_restore_bytes,
+                seed,
+                drift_sample,
+                rpo_target,
+                rto_target,
+                dry_run,
+                from_airgap,
+                attest,
+                signing_key,
+                out,
+                markdown,
+            } => cleanroom_run_cmd(
+                vault_dir,
+                identity,
+                *seq,
+                profile.as_deref(),
+                target.as_deref(),
+                network.as_deref(),
+                host.as_deref(),
+                scratch_dir.as_deref(),
+                container_image.as_deref(),
+                *keep_scratch,
+                *no_drill,
+                verify_paths,
+                *max_restore_bytes,
+                *seed,
+                *drift_sample,
+                rpo_target.as_deref(),
+                rto_target.as_deref(),
+                *dry_run,
+                from_airgap.as_deref(),
+                *attest,
+                signing_key.as_deref(),
+                out.as_deref(),
+                markdown.as_deref(),
+            ),
+        },
+        Cmd::Canary { action } => canary_cmd(vault_dir, identity, &action),
+        Cmd::Quarantine { action } => quarantine_cmd(vault_dir, &action),
+        Cmd::Immutable { action } => immutable_cmd(vault_dir, identity, &action),
+        Cmd::Identity { action } => identity_cmd(vault_dir, identity, &action),
+        Cmd::Config { action } => config_cmd(vault_dir, identity, &action),
         Cmd::Anchor { action } => anchor_cmd(vault_dir, &action, identity),
         Cmd::Prove {
             seq,
@@ -6740,6 +7350,7 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             keep_scratch,
             rpo_target,
             rto_target,
+            ..
         } => {
             if scratch_dir.is_some() || *keep_scratch {
                 return Err(error_text(i18n_keys::CLI_ERROR_SCRATCH_DAEMON));
@@ -12783,6 +13394,1424 @@ fn audit_cmd(vault_dir: &Path, args: &AuditCmdArgs) -> CmdResult {
     Ok(value)
 }
 
+fn merge_seq_opts(seqs: &[u64], opts: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = seqs.iter().chain(opts.iter()).copied().collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn load_cleanroom_profile(
+    path: Option<&Path>,
+) -> Result<limnium_core::resilience::CleanRoomProfile, limnium_core::VaultError> {
+    match path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)?;
+            serde_json::from_str(&text).map_err(|error| {
+                limnium_core::VaultError::Corrupt(format!(
+                    "cleanroom profile {}: {error}",
+                    path.display()
+                ))
+            })
+        }
+        None => Ok(limnium_core::resilience::CleanRoomProfile::default()),
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::fn_params_excessive_bools
+)]
+fn cleanroom_run_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    seq: Option<u64>,
+    profile_path: Option<&Path>,
+    target: Option<&str>,
+    network: Option<&str>,
+    host: Option<&str>,
+    scratch_dir: Option<&Path>,
+    container_image: Option<&str>,
+    keep_scratch: bool,
+    no_drill: bool,
+    verify_paths: &[String],
+    max_restore_bytes: Option<u64>,
+    seed: u64,
+    drift_sample: usize,
+    rpo_target: Option<&str>,
+    rto_target: Option<&str>,
+    dry_run: bool,
+    from_airgap: Option<&Path>,
+    attest: bool,
+    signing_key: Option<&Path>,
+    out: Option<&Path>,
+    markdown: Option<&Path>,
+) -> CmdResult {
+    let mut profile = load_cleanroom_profile(profile_path)?;
+    if let Some(target) = target {
+        profile.target = limnium_core::resilience::CleanRoomTarget::parse(target).ok_or_else(
+            || {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown cleanroom target `{target}` (local-sandbox | qemu-vm | container | mock)"
+                ))
+            },
+        )?;
+    }
+    if let Some(network) = network {
+        profile.network = network.to_string();
+    }
+    if let Some(host) = host {
+        profile.host = Some(host.to_string());
+    }
+    if let Some(dir) = scratch_dir {
+        profile.scratch_parent = Some(dir.to_path_buf());
+    }
+    if let Some(image) = container_image {
+        profile.container_image = Some(image.to_string());
+    }
+    if keep_scratch {
+        profile.keep_scratch = true;
+    }
+    if no_drill {
+        profile.drill = false;
+    }
+    if !verify_paths.is_empty() {
+        profile.verify_paths = verify_paths.to_vec();
+    }
+    if let Some(limit) = max_restore_bytes {
+        profile.max_restore_bytes = Some(limit);
+    }
+    profile.validate()?;
+    if attest && (dry_run || !profile.drill) {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--attest needs a real run with the drill enabled (remove --dry-run/--no-drill)"
+                .to_string(),
+        ));
+    }
+    let rpo_target_ms = parse_target_ms("rpo-target", rpo_target)?;
+    let rto_target_ms = parse_target_ms("rto-target", rto_target)?;
+    let now = limnium_core::now_ms();
+    let (mut vault, source_label) = if let Some(set_dir) = from_airgap {
+        let set_dir = std::fs::canonicalize(set_dir)?;
+        let volume = set_dir.parent().ok_or_else(|| {
+            limnium_core::VaultError::InvalidInput(
+                "air-gap set directory has no parent volume".to_string(),
+            )
+        })?;
+        let set_name = set_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(
+                    "air-gap set directory has no name".to_string(),
+                )
+            })?;
+        let verification = limnium_core::airgap::verify_set(
+            volume,
+            Some(set_name),
+            limnium_core::airgap::ExportVerify::Sample,
+            seed,
+            identity,
+        )?;
+        if !verification.ok {
+            return Err(limnium_core::VaultError::Corrupt(format!(
+                "air-gap set verification failed: {}",
+                verification.errors.join("; ")
+            )));
+        }
+        let vault_dir = set_dir.join(limnium_core::airgap::EXPORT_VAULT_DIR);
+        let mut vault = Vault::open_shared(&vault_dir)?;
+        unlock_vault(&mut vault, identity)?;
+        (vault, set_dir.to_string_lossy().to_string())
+    } else {
+        let mut vault = Vault::open(vault_dir)?;
+        unlock_vault(&mut vault, identity)?;
+        (vault, "vault".to_string())
+    };
+    let opts = limnium_core::resilience::CleanRoomOptions {
+        profile,
+        seq,
+        seed,
+        drift_sample,
+        rpo_target_ms,
+        rto_target_ms,
+        dry_run,
+        overwrite: true,
+        source_label,
+        now_ms: now,
+    };
+    let report = limnium_core::resilience::run_cleanroom(&mut vault, &opts)?;
+    let mut value = to_json(&report)?;
+    if attest {
+        let drill = report.drill.clone().ok_or_else(|| {
+            limnium_core::VaultError::Corrupt("cleanroom report has no drill report".to_string())
+        })?;
+        let key_path = signing_key
+            .map(Path::to_path_buf)
+            .or_else(|| vault_signing_key_path(vault_dir))
+            .ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(
+                    "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                        .to_string(),
+                )
+            })?;
+        let signer = SigningIdentity::load(&key_path)?;
+        let attestation = limnium_core::resilience::attest_drill(
+            vault_dir,
+            drill,
+            Some(&signer),
+            limnium_core::now_ms(),
+        )?;
+        limnium_core::resilience::append_trend(vault_dir, &attestation)?;
+        let (default_json, default_markdown) =
+            limnium_core::resilience::default_report_paths(vault_dir, attestation.generated_ms);
+        let json_path = out.map_or(default_json, Path::to_path_buf);
+        let md_path = markdown.map(Path::to_path_buf).or(if out.is_none() {
+            Some(default_markdown)
+        } else {
+            None
+        });
+        limnium_core::resilience::write_attestation(&json_path, md_path.as_deref(), &attestation)?;
+        value["attestation"] = to_json(&attestation)?;
+        value["attestation_path"] =
+            serde_json::Value::String(json_path.to_string_lossy().to_string());
+        if let Some(path) = &md_path {
+            value["markdown"] = serde_json::Value::String(path.to_string_lossy().to_string());
+        }
+        if let Some(event) = limnium_core::resilience::sla_breach_event(&attestation) {
+            value["alert"] = raise_cli_alert(vault_dir, &event)?;
+        }
+    }
+    Ok(value)
+}
+
+fn canary_cmd(vault_dir: &Path, identity: Option<&Path>, action: &CanaryAction) -> CmdResult {
+    match action {
+        CanaryAction::Plant { dir, count, seed } => {
+            ensure_vault_dir(vault_dir)?;
+            let now = limnium_core::now_ms();
+            let manifest = limnium_core::resilience::plant_canaries(dir, *count, *seed, now)?;
+            limnium_core::resilience::save_canary_manifest(vault_dir, &manifest)?;
+            let mut value = to_json(&manifest)?;
+            value["written"] = serde_json::json!(manifest.canaries.len());
+            value["source_root"] = serde_json::json!(manifest.source_root);
+            Ok(value)
+        }
+        CanaryAction::List => {
+            let manifest = limnium_core::resilience::load_canary_manifest(vault_dir)?;
+            Ok(serde_json::json!({
+                "manifest": manifest,
+                "manifest_file": vault_dir.join(limnium_core::resilience::canary::CANARY_MANIFEST_FILE).to_string_lossy(),
+            }))
+        }
+        CanaryAction::Scan {
+            seq,
+            dir,
+            thresholds,
+            quarantine,
+            no_alert,
+            no_anomaly,
+            dry_run,
+            reason,
+        } => {
+            let thresholds = load_anomaly_thresholds(vault_dir, thresholds.as_deref())?;
+            let manifest = limnium_core::resilience::load_canary_manifest(vault_dir)?;
+            let now = limnium_core::now_ms();
+            let report = if let Some(dir) = dir {
+                limnium_core::resilience::detect_restored(dir, manifest.as_ref(), &thresholds, now)?
+            } else {
+                let mut vault = Vault::open(vault_dir)?;
+                unlock_vault(&mut vault, identity)?;
+                let opts = limnium_core::resilience::DetectOptions {
+                    seq: *seq,
+                    thresholds,
+                    now_ms: now,
+                    include_anomaly: !*no_anomaly,
+                    quarantine: *quarantine,
+                    dry_run: *dry_run,
+                    reason: reason.clone(),
+                    canary_manifest: manifest,
+                };
+                limnium_core::resilience::detect_snapshot(&mut vault, &opts)?
+            };
+            let mut value = to_json(&report)?;
+            if !*no_alert && !*dry_run {
+                if let Some(event) = limnium_core::resilience::canary_alert_event(&report) {
+                    ensure_vault_dir(vault_dir)?;
+                    value["alert"] = raise_cli_alert(vault_dir, &event)?;
+                }
+            }
+            Ok(value)
+        }
+    }
+}
+
+fn quarantine_cmd(vault_dir: &Path, action: &QuarantineAction) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        QuarantineAction::List => {
+            let state = limnium_core::resilience::list_quarantine(vault_dir)?;
+            let holds = anomaly::list_holds(vault_dir).unwrap_or_default();
+            Ok(serde_json::json!({
+                "quarantine": state,
+                "holds": holds,
+                "state_file": vault_dir.join(limnium_core::resilience::canary::QUARANTINE_FILE).to_string_lossy(),
+            }))
+        }
+        QuarantineAction::Apply {
+            seqs,
+            seq_opts,
+            reason,
+            clean_recovery,
+            dry_run,
+        } => {
+            let seqs = merge_seq_opts(seqs, seq_opts);
+            let report = limnium_core::resilience::apply_quarantine(
+                vault_dir,
+                &seqs,
+                reason,
+                *clean_recovery,
+                *dry_run,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        QuarantineAction::Release {
+            seqs,
+            seq_opts,
+            reason,
+            dry_run,
+        } => {
+            let seqs = merge_seq_opts(seqs, seq_opts);
+            let report = limnium_core::resilience::release_quarantine(
+                vault_dir,
+                &seqs,
+                reason,
+                *dry_run,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn immutable_cmd(vault_dir: &Path, identity: Option<&Path>, action: &ImmutableAction) -> CmdResult {
+    match action {
+        ImmutableAction::Status => {
+            ensure_vault_dir(vault_dir)?;
+            let report = limnium_core::resilience::plan_32110(vault_dir, limnium_core::now_ms())?;
+            to_json(report)
+        }
+        ImmutableAction::Configure {
+            airgap_volume,
+            rotate,
+            airgap_verify,
+            offline_media,
+            independent_copy,
+            sla_rto,
+            sla_rpo,
+            clear_airgap,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let mut policy = limnium_core::resilience::load_resilience_policy(vault_dir)?;
+            if *clear_airgap {
+                policy.airgap_volume = None;
+            } else if let Some(volume) = airgap_volume {
+                policy.airgap_volume = Some(volume.clone());
+            }
+            if let Some(rotate) = rotate {
+                policy.airgap_rotate = *rotate;
+            }
+            if let Some(mode) = airgap_verify {
+                parse_export_verify(mode)?;
+                policy.airgap_verify.clone_from(mode);
+            }
+            if let Some(label) = offline_media {
+                policy.offline_media = Some(label.clone());
+            }
+            if let Some(copy) = independent_copy {
+                policy.independent_copy = Some(copy.clone());
+            }
+            if let Some(value) = sla_rto {
+                policy.sla_rto_ms = parse_target_ms("sla-rto", Some(value.as_str()))?;
+            }
+            if let Some(value) = sla_rpo {
+                policy.sla_rpo_ms = parse_target_ms("sla-rpo", Some(value.as_str()))?;
+            }
+            limnium_core::resilience::save_resilience_policy(vault_dir, &policy)?;
+            let mut value = to_json(&policy)?;
+            value["policy_path"] = serde_json::Value::String(
+                limnium_core::resilience::immutable::resilience_path(vault_dir)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            Ok(value)
+        }
+        ImmutableAction::Presets => to_json(limnium_core::resilience::presets()),
+        ImmutableAction::Preset { name, apply } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = limnium_core::resilience::apply_worm_preset(
+                vault_dir,
+                name,
+                *apply,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        ImmutableAction::VerifyMedia {
+            to,
+            set,
+            verify,
+            seed,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let verify = parse_export_verify(verify)?;
+            let report = limnium_core::resilience::verify_airgap_media(
+                vault_dir,
+                to,
+                set.as_deref(),
+                verify,
+                *seed,
+                identity,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        ImmutableAction::RotateMedia { to, keep } => {
+            let removed = limnium_core::resilience::rotate_airgap_media(to, *keep)?;
+            Ok(serde_json::json!({"removed": removed, "kept": keep}))
+        }
+        ImmutableAction::Roundtrip {
+            to,
+            seq,
+            rotate,
+            verify,
+            seed,
+            no_locks,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let verify = parse_export_verify(verify)?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let opts = limnium_core::resilience::RoundTripOptions {
+                    seq: *seq,
+                    rotate: *rotate,
+                    verify,
+                    seed: *seed,
+                    identity: identity.map(Path::to_path_buf),
+                    apply_locks: !*no_locks,
+                    now_ms: limnium_core::now_ms(),
+                };
+                let report = limnium_core::resilience::roundtrip_airgap(vault, to, &opts)?;
+                to_json(report)
+            })
+        }
+        ImmutableAction::Runbook { out } => {
+            let policy = limnium_core::resilience::load_resilience_policy(vault_dir)?;
+            let text =
+                limnium_core::resilience::render_airgap_runbook(&policy, limnium_core::now_ms());
+            if let Some(path) = out {
+                limnium_core::vault::atomic_write(path, text.as_bytes())?;
+            }
+            let mut value = serde_json::json!({"runbook": text});
+            if let Some(path) = out {
+                value["out"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            Ok(value)
+        }
+        ImmutableAction::Lock { dry_run } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = limnium_core::resilience::lock_manifests(
+                vault_dir,
+                *dry_run,
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn identity_add_cmd(
+    vault_dir: &Path,
+    id: &str,
+    kind: &str,
+    base_url: Option<&str>,
+    bind_dn: Option<&str>,
+    password_ref: Option<&str>,
+    base_dn: Option<&str>,
+    token_ref: Option<&str>,
+    client_id: Option<&str>,
+    client_secret_ref: Option<&str>,
+    token_url: Option<&str>,
+    tenant: Option<&str>,
+    scope: &[String],
+    timeout_secs: Option<u64>,
+    apply_enabled: bool,
+) -> CmdResult {
+    let kind = limnium_core::identity::IdentityKind::parse(kind).ok_or_else(|| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "unknown identity kind `{kind}` (use ad, entra, okta, or google)"
+        ))
+    })?;
+    let mut source = limnium_core::identity::IdentitySource::new(id, kind);
+    if let Some(value) = base_url {
+        source.base_url = value.to_string();
+    }
+    if let Some(value) = bind_dn {
+        source.bind_dn = Some(value.to_string());
+    }
+    if let Some(value) = password_ref {
+        source.password_ref = Some(value.to_string());
+    }
+    if let Some(value) = base_dn {
+        source.base_dn = Some(value.to_string());
+    }
+    if let Some(value) = token_ref {
+        source.token_ref = Some(value.to_string());
+    }
+    if let Some(value) = client_id {
+        source.client_id = Some(value.to_string());
+    }
+    if let Some(value) = client_secret_ref {
+        source.client_secret_ref = Some(value.to_string());
+    }
+    if let Some(value) = token_url {
+        source.token_url = Some(value.to_string());
+    }
+    if let Some(value) = tenant {
+        source.tenant = Some(value.to_string());
+    }
+    if !scope.is_empty() {
+        source.scope = scope.to_vec();
+    }
+    if let Some(timeout) = timeout_secs {
+        source.timeout_secs = timeout;
+    }
+    source.apply_enabled = apply_enabled;
+    ensure_vault_dir(vault_dir)?;
+    let config = limnium_core::identity::add_identity_source(vault_dir, source)?;
+    to_json(config)
+}
+
+#[allow(clippy::too_many_lines)]
+fn identity_cmd(vault_dir: &Path, identity: Option<&Path>, action: &IdentityAction) -> CmdResult {
+    match action {
+        IdentityAction::Add {
+            id,
+            kind,
+            base_url,
+            bind_dn,
+            password_ref,
+            base_dn,
+            token_ref,
+            client_id,
+            client_secret_ref,
+            token_url,
+            tenant,
+            scope,
+            timeout_secs,
+            apply_enabled,
+        } => identity_add_cmd(
+            vault_dir,
+            id,
+            kind,
+            base_url.as_deref(),
+            bind_dn.as_deref(),
+            password_ref.as_deref(),
+            base_dn.as_deref(),
+            token_ref.as_deref(),
+            client_id.as_deref(),
+            client_secret_ref.as_deref(),
+            token_url.as_deref(),
+            tenant.as_deref(),
+            scope,
+            *timeout_secs,
+            *apply_enabled,
+        ),
+        IdentityAction::List => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::identity::load_identity_config(vault_dir)?)
+        }
+        IdentityAction::Remove { id } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::identity::remove_identity_source(
+                vault_dir, id,
+            )?)
+        }
+        IdentityAction::Backup { id, no_snapshot } => {
+            ensure_vault_dir(vault_dir)?;
+            let config = limnium_core::identity::load_identity_config(vault_dir)?;
+            let sources: Vec<limnium_core::identity::IdentitySource> = match id {
+                Some(id) => vec![limnium_core::identity::require_source(vault_dir, id)?],
+                None => config.sources.clone(),
+            };
+            if sources.is_empty() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "identity: no sources configured; run `limnium identity add` first".to_string(),
+                ));
+            }
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let now = limnium_core::now_ms();
+                let mut reports = Vec::new();
+                for source in &sources {
+                    let opts = limnium_core::identity::IdentityBackupOptions {
+                        snapshot: !*no_snapshot,
+                        now_ms: now,
+                        tag: None,
+                    };
+                    reports.push(limnium_core::identity::backup_identity(
+                        vault, source, &opts,
+                    )?);
+                }
+                Ok(serde_json::json!({"backups": reports}))
+            })
+        }
+        IdentityAction::Inventory { id } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::identity::identity_inventory(
+                vault_dir,
+                id.as_deref(),
+            )?)
+        }
+        IdentityAction::Plan {
+            id,
+            snapshot,
+            to,
+            out,
+            markdown,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let source = limnium_core::identity::require_source(vault_dir, id)?;
+            let now = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let opts = limnium_core::identity::IdentityPlanOptions {
+                    snapshot: *snapshot,
+                    target: to.clone(),
+                    now_ms: now,
+                };
+                let plan = limnium_core::identity::plan_identity_restore(vault, &source, &opts)?;
+                let mut value = to_json(&plan)?;
+                if let Some(path) = out {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let text = serde_json::to_string_pretty(&plan)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                    limnium_core::vault::atomic_write(path, text.as_bytes())?;
+                    value["out"] = serde_json::Value::String(path.to_string_lossy().to_string());
+                }
+                if let Some(path) = markdown {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    limnium_core::vault::atomic_write(
+                        path,
+                        limnium_core::identity::render_identity_plan_markdown(&plan).as_bytes(),
+                    )?;
+                    value["markdown"] =
+                        serde_json::Value::String(path.to_string_lossy().to_string());
+                }
+                Ok(value)
+            })
+        }
+        IdentityAction::Restore {
+            id,
+            plan,
+            confirm,
+            apply,
+            dry_run,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let text = std::fs::read_to_string(plan)?;
+            let plan: limnium_core::identity::IdentityRestorePlan = serde_json::from_str(&text)
+                .map_err(|e| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "identity plan {}: {e}",
+                        plan.display()
+                    ))
+                })?;
+            if plan.source_id.as_str() != id.as_str() {
+                return Err(limnium_core::VaultError::InvalidInput(format!(
+                    "plan is for source `{}`, not `{id}`",
+                    plan.source_id
+                )));
+            }
+            if *dry_run {
+                let valid = limnium_core::identity::verify_identity_plan_id(&plan);
+                return Ok(serde_json::json!({
+                    "dry_run": true,
+                    "plan": plan,
+                    "plan_id_valid": valid,
+                    "would_apply": {
+                        "creates": plan.impact.creates,
+                        "updates": plan.impact.updates,
+                        "deletes": plan.impact.deletes,
+                        "target": plan.target,
+                    },
+                }));
+            }
+            let source = limnium_core::identity::require_source(vault_dir, id)?;
+            let now = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::identity::apply_identity_restore(
+                    vault,
+                    &source,
+                    &plan,
+                    confirm.as_deref(),
+                    *apply,
+                    now,
+                )?;
+                to_json(report)
+            })
+        }
+        IdentityAction::VerifyAudit { id } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::identity::verify_identity_audit(
+                vault_dir, id,
+            )?)
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn config_add_cmd(
+    vault_dir: &Path,
+    id: &str,
+    kind: &str,
+    path: &Path,
+    sealed: bool,
+    unsealed: bool,
+    service: Option<&str>,
+    identity_source: Option<&str>,
+    depends_on: &[String],
+) -> CmdResult {
+    let kind = limnium_core::config_backup::ConfigKind::parse(kind).ok_or_else(|| {
+        limnium_core::VaultError::InvalidInput(format!(
+            "unknown config kind `{kind}` (use git, secrets, certificates, kms, iac, or files)"
+        ))
+    })?;
+    if sealed && unsealed {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--sealed and --unsealed are mutually exclusive".to_string(),
+        ));
+    }
+    ensure_vault_dir(vault_dir)?;
+    let source = limnium_core::config_backup::ConfigSource {
+        id: id.to_string(),
+        kind,
+        path: path.to_path_buf(),
+        sealed: if sealed {
+            Some(true)
+        } else if unsealed {
+            Some(false)
+        } else {
+            None
+        },
+        service: service.map(str::to_string),
+        identity_source: identity_source.map(str::to_string),
+        depends_on: depends_on.to_vec(),
+    };
+    to_json(limnium_core::config_backup::add_config_source(
+        vault_dir, source,
+    )?)
+}
+
+#[allow(clippy::too_many_lines)]
+fn config_cmd(vault_dir: &Path, identity: Option<&Path>, action: &ConfigAction) -> CmdResult {
+    match action {
+        ConfigAction::Add {
+            id,
+            kind,
+            path,
+            sealed,
+            unsealed,
+            service,
+            identity_source,
+            depends_on,
+        } => config_add_cmd(
+            vault_dir,
+            id,
+            kind,
+            path,
+            *sealed,
+            *unsealed,
+            service.as_deref(),
+            identity_source.as_deref(),
+            depends_on,
+        ),
+        ConfigAction::List => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::config_backup::load_config_sources(vault_dir)?)
+        }
+        ConfigAction::Remove { id } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::config_backup::remove_config_source(
+                vault_dir, id,
+            )?)
+        }
+        ConfigAction::Backup { id, no_snapshot } => {
+            ensure_vault_dir(vault_dir)?;
+            let config = limnium_core::config_backup::load_config_sources(vault_dir)?;
+            let sources: Vec<limnium_core::config_backup::ConfigSource> = match id {
+                Some(id) => {
+                    let source = config
+                        .sources
+                        .iter()
+                        .find(|source| source.id.as_str() == id.as_str())
+                        .cloned()
+                        .ok_or_else(|| {
+                            limnium_core::VaultError::InvalidInput(format!(
+                                "config: no source named `{id}`"
+                            ))
+                        })?;
+                    vec![source]
+                }
+                None => config.sources.clone(),
+            };
+            if sources.is_empty() {
+                return Err(limnium_core::VaultError::InvalidInput(
+                    "config: no sources configured; run `limnium config add` first".to_string(),
+                ));
+            }
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let now = limnium_core::now_ms();
+                let mut reports = Vec::new();
+                for source in &sources {
+                    let opts = limnium_core::config_backup::ConfigBackupOptions {
+                        snapshot: !*no_snapshot,
+                        now_ms: now,
+                        identity: identity.map(Path::to_path_buf),
+                        tag: None,
+                    };
+                    reports.push(limnium_core::config_backup::backup_config_source(
+                        vault, source, &opts,
+                    )?);
+                }
+                Ok(serde_json::json!({"backups": reports}))
+            })
+        }
+        ConfigAction::Inventory { id } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::config_backup::config_inventory(
+                vault_dir,
+                id.as_deref(),
+            )?)
+        }
+        ConfigAction::Graph { service } => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::config_backup::config_graph(
+                vault_dir,
+                service.as_deref(),
+            )?)
+        }
+        ConfigAction::Plan {
+            to,
+            sources,
+            service,
+            stages,
+            snapshot,
+            out,
+            markdown,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let now = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let opts = limnium_core::config_backup::ConfigPlanOptions {
+                    to: to.clone(),
+                    sources: sources.clone(),
+                    service: service.clone(),
+                    stages: stages.clone(),
+                    snapshot: *snapshot,
+                    now_ms: now,
+                };
+                let plan = limnium_core::config_backup::plan_config_restore(vault, &opts)?;
+                let mut value = to_json(&plan)?;
+                if let Some(path) = out {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    let text = serde_json::to_string_pretty(&plan)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                    limnium_core::vault::atomic_write(path, text.as_bytes())?;
+                    value["out"] = serde_json::Value::String(path.to_string_lossy().to_string());
+                }
+                if let Some(path) = markdown {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    limnium_core::vault::atomic_write(
+                        path,
+                        limnium_core::config_backup::render_config_plan_markdown(&plan).as_bytes(),
+                    )?;
+                    value["markdown"] =
+                        serde_json::Value::String(path.to_string_lossy().to_string());
+                }
+                Ok(value)
+            })
+        }
+        ConfigAction::Restore {
+            plan,
+            confirm,
+            dry_run,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let text = std::fs::read_to_string(plan)?;
+            let plan: limnium_core::config_backup::ConfigRestorePlan = serde_json::from_str(&text)
+                .map_err(|e| {
+                    limnium_core::VaultError::Corrupt(format!(
+                        "config plan {}: {e}",
+                        plan.display()
+                    ))
+                })?;
+            if *dry_run {
+                let valid = limnium_core::config_backup::verify_config_plan_id(&plan);
+                return Ok(serde_json::json!({
+                    "dry_run": true,
+                    "plan": plan,
+                    "plan_id_valid": valid,
+                    "would_apply": {
+                        "items": plan.impact.items,
+                        "files": plan.impact.files,
+                        "bytes": plan.impact.bytes,
+                        "stages": plan.impact.stages,
+                    },
+                }));
+            }
+            let now = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::config_backup::apply_config_restore(
+                    vault,
+                    &plan,
+                    confirm.as_deref(),
+                    identity,
+                    now,
+                )?;
+                to_json(report)
+            })
+        }
+        ConfigAction::VerifyAudit => {
+            ensure_vault_dir(vault_dir)?;
+            to_json(limnium_core::config_backup::verify_config_audit(vault_dir)?)
+        }
+    }
+}
+
+fn drill_verify_cmd(vault_dir: &Path, file: &Path) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    let attestation = limnium_core::resilience::load_attestation(file)?;
+    let verification = limnium_core::resilience::verify_attestation(vault_dir, &attestation)?;
+    let mut value = to_json(&verification)?;
+    value["report"] = serde_json::Value::String(file.to_string_lossy().to_string());
+    Ok(value)
+}
+
+fn drill_trend_cmd(vault_dir: &Path) -> CmdResult {
+    let trend = limnium_core::resilience::load_trend(vault_dir)?;
+    let summary = limnium_core::resilience::trend_summary(&trend);
+    Ok(serde_json::json!({
+        "version": trend.version,
+        "summary": summary,
+        "points": trend.points,
+        "trend_file": limnium_core::resilience::trend_path(vault_dir).to_string_lossy(),
+    }))
+}
+
+fn print_cleanroom(value: &serde_json::Value) {
+    let passed = value["passed"].as_bool().unwrap_or(false);
+    println!(
+        "clean room: {} · snapshot #{} · target {} · network {} · {} file(s) restored · {} drift · {}",
+        if value["dry_run"].as_bool().unwrap_or(false) {
+            "DRY-RUN"
+        } else if passed {
+            "PASS"
+        } else {
+            "FAIL"
+        },
+        value["snapshot"],
+        value["target"].as_str().unwrap_or("?"),
+        value["isolation"]["network"].as_str().unwrap_or("?"),
+        value["files_restored"].as_u64().unwrap_or(0),
+        if value["drift"]["drift"].as_bool().unwrap_or(false) {
+            "DRIFT"
+        } else {
+            "no drift"
+        },
+        fmt_bytes(value["bytes_restored"].as_u64().unwrap_or(0)),
+    );
+    if value["scan"]["safe"].as_bool() == Some(false) {
+        println!("  restored-tree scan found suspicious artifacts");
+    }
+    if value["drill"]["passed"].as_bool() == Some(false) {
+        println!("  attestation drill FAILED");
+    }
+    if let Some(path) = value["attestation_path"].as_str() {
+        println!("  signed report: {path}");
+    }
+    if let Some(error) = value["error"].as_str() {
+        println!("  error: {error}");
+    }
+}
+
+fn print_canary(value: &serde_json::Value) {
+    if let Some(verdict) = value["verdict"].as_str() {
+        println!(
+            "canary scan: {} · snapshot #{} · {} indicator(s){}{}",
+            verdict.to_uppercase(),
+            value["snapshot"],
+            value["indicators"].as_array().map_or(0, Vec::len),
+            value["recommended_recovery_seq"]
+                .as_u64()
+                .map_or_else(String::new, |seq| format!(" · clean recovery #{seq}")),
+            value["quarantined"]
+                .as_object()
+                .map_or_else(String::new, |_| " · quarantined".to_string()),
+        );
+        if let Some(alert) = value.get("alert").filter(|alert| alert.is_object()) {
+            println!(
+                "  alert: {} (matched {}, delivered {})",
+                alert["kind"].as_str().unwrap_or("?"),
+                alert["matched"].as_u64().unwrap_or(0),
+                alert["delivered"].as_u64().unwrap_or(0),
+            );
+        }
+        for indicator in value["indicators"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(10)
+        {
+            println!(
+                "  ! {} {}: {}",
+                indicator["kind"].as_str().unwrap_or("?"),
+                indicator["subject"].as_str().unwrap_or(""),
+                indicator["detail"].as_str().unwrap_or("")
+            );
+        }
+    } else if let Some(canaries) = value["canaries"].as_array() {
+        println!(
+            "canaries: {} planted in {}",
+            canaries.len(),
+            value["source_root"].as_str().unwrap_or("?")
+        );
+        for canary in canaries {
+            println!(
+                "  {} → {}",
+                canary["id"].as_str().unwrap_or("?"),
+                canary["path"].as_str().unwrap_or("?")
+            );
+        }
+    } else {
+        println!(
+            "canary manifest: {} canary/canaries",
+            value["manifest"]["canaries"].as_array().map_or(0, Vec::len)
+        );
+    }
+}
+
+fn print_quarantine(value: &serde_json::Value) {
+    if let Some(records) = value["quarantine"]["records"].as_array() {
+        println!(
+            "quarantine: {} record(s) · holds {:?}",
+            records.len(),
+            value["holds"]
+        );
+        for record in records {
+            println!(
+                "  #{} {} ({}) — {}",
+                record["seq"],
+                if record["released_ms"].is_null() {
+                    "quarantined"
+                } else {
+                    "released"
+                },
+                record["reason"].as_str().unwrap_or("?"),
+                record["clean_recovery_seq"]
+                    .as_u64()
+                    .map_or_else(String::new, |seq| format!("clean recovery #{seq}")),
+            );
+        }
+        return;
+    }
+    println!(
+        "quarantine {}: applied {} · already {} · released {} · holds {:?}",
+        if value["dry_run"].as_bool().unwrap_or(false) {
+            "dry-run"
+        } else {
+            "done"
+        },
+        value["applied"].as_array().map_or(0, Vec::len),
+        value["already_quarantined"].as_array().map_or(0, Vec::len),
+        value["released"].as_array().map_or(0, Vec::len),
+        value["holds"],
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_immutable(cmd: &str, value: &serde_json::Value) {
+    match cmd {
+        "immutable-status" => {
+            println!(
+                "3-2-1-1-0: {} · {} copy/copies · {} media class(es) · {} offsite · {} offline · {} immutable · {} independent",
+                if value["compliant"].as_bool().unwrap_or(false) {
+                    "COMPLIANT"
+                } else {
+                    "NON-COMPLIANT"
+                },
+                value["copies"],
+                value["media_classes"],
+                value["offsite"],
+                value["offline"],
+                value["immutable"],
+                value["independent"],
+            );
+            for check in value["checks"].as_array().into_iter().flatten() {
+                println!(
+                    "  {} {} — {}",
+                    if check["ok"].as_bool().unwrap_or(false) {
+                        "ok"
+                    } else {
+                        "FAIL"
+                    },
+                    check["id"].as_str().unwrap_or("?"),
+                    check["detail"].as_str().unwrap_or("")
+                );
+            }
+            for provider in value["providers"].as_array().into_iter().flatten() {
+                println!(
+                    "  provider {} ({}): object-lock={}",
+                    provider["id"].as_str().unwrap_or("?"),
+                    provider["transport"].as_str().unwrap_or("?"),
+                    provider["object_lock_capable"].as_bool().unwrap_or(false)
+                );
+            }
+        }
+        "immutable-presets" => {
+            for preset in value.as_array().into_iter().flatten() {
+                println!(
+                    "  {} — {}",
+                    preset["name"].as_str().unwrap_or("?"),
+                    preset["description"].as_str().unwrap_or("")
+                );
+            }
+        }
+        "immutable-preset" => {
+            println!(
+                "WORM preset {}: {} · mode {} · {} day(s) · applied {}",
+                value["name"].as_str().unwrap_or("?"),
+                if value["applied"].as_bool().unwrap_or(false) {
+                    "applied"
+                } else {
+                    "preview"
+                },
+                value["mode"].as_str().unwrap_or("?"),
+                value["retention_days"],
+                value["applied"].as_bool().unwrap_or(false),
+            );
+        }
+        "immutable-verify-media" => {
+            println!(
+                "air-gap verify {}: {} · {} file(s) · {}",
+                value["verification"]["set"].as_str().unwrap_or("?"),
+                if value["verification"]["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FAILED"
+                },
+                value["verification"]["checked_files"].as_u64().unwrap_or(0),
+                fmt_bytes(value["verification"]["bytes"].as_u64().unwrap_or(0)),
+            );
+        }
+        "immutable-roundtrip" => {
+            println!(
+                "air-gap round-trip: {} · snapshot #{} · set {} · {} file(s) · byte-identical={} · locks {}",
+                if value["passed"].as_bool().unwrap_or(false) {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                value["snapshot"],
+                value["set"].as_str().unwrap_or("?"),
+                value["restored_files"],
+                value["byte_identical"].as_bool().unwrap_or(false),
+                value["locks_applied"].as_array().map_or(0, Vec::len),
+            );
+        }
+        "immutable-lock" => {
+            println!(
+                "WORM manifest locks: {} manifest(s) · mode {} · {} day(s) · chain {:?}",
+                value["locked"].as_array().map_or(0, Vec::len),
+                value["mode"].as_str().unwrap_or("?"),
+                value["retention_days"],
+                value["chain_valid"],
+            );
+        }
+        "immutable-runbook" => {
+            print!("{}", value["runbook"].as_str().unwrap_or(""));
+        }
+        "immutable-configure" => {
+            println!(
+                "resilience policy saved: airgap volume {} · rotate keep {} · verify {}",
+                value["airgap_volume"].as_str().unwrap_or("none"),
+                value["airgap_rotate"],
+                value["airgap_verify"].as_str().unwrap_or("sample")
+            );
+        }
+        "immutable-rotate-media" => {
+            println!(
+                "air-gap rotate: removed {:?} · kept {}",
+                value["removed"], value["kept"]
+            );
+        }
+        _ => println!("{value}"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_identity(cmd: &str, value: &serde_json::Value) {
+    match cmd {
+        "identity-backup" => {
+            for report in value["backups"].as_array().into_iter().flatten() {
+                println!(
+                    "identity backup `{}` ({}): {} object(s) · +{} ~{} -{} · delta #{} · snapshot {}",
+                    report["source_id"].as_str().unwrap_or("?"),
+                    report["provider"].as_str().unwrap_or("?"),
+                    report["objects_total"],
+                    report["added"],
+                    report["updated"],
+                    report["removed"],
+                    report["delta_seq"],
+                    report["snapshot"]
+                        .as_u64()
+                        .map_or_else(|| "none".to_string(), |seq| format!("#{seq}")),
+                );
+            }
+        }
+        "identity-plan" => {
+            println!(
+                "identity restore plan {} · {} create(s), {} update(s), {} delete(s) → {}",
+                value["plan_id"].as_str().unwrap_or("?"),
+                value["impact"]["creates"],
+                value["impact"]["updates"],
+                value["impact"]["deletes"],
+                value["target"].as_str().unwrap_or("?"),
+            );
+            for stage in value["stages"].as_array().into_iter().flatten() {
+                println!(
+                    "  stage {}: {} create, {} update, {} delete",
+                    stage["stage"].as_str().unwrap_or("?"),
+                    stage["creates"],
+                    stage["updates"],
+                    stage["deletes"]
+                );
+            }
+        }
+        "identity-restore" => {
+            println!(
+                "identity restore {} · mode {} · {} create(s), {} update(s), {} delete(s) → {} · audit #{}",
+                if value["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FAILED"
+                },
+                value["mode"].as_str().unwrap_or("?"),
+                value["creates"],
+                value["updates"],
+                value["deletes"],
+                value["target"].as_str().unwrap_or("?"),
+                value["audit_seq"],
+            );
+        }
+        "identity-inventory" => {
+            for source in value["sources"].as_array().into_iter().flatten() {
+                println!(
+                    "identity `{}` ({}): {} object(s) · delta #{} · {} delta(s) · {} tombstone(s)",
+                    source["id"].as_str().unwrap_or("?"),
+                    source["kind"].as_str().unwrap_or("?"),
+                    source["objects_total"],
+                    source["delta_seq"],
+                    source["deltas"].as_array().map_or(0, Vec::len),
+                    source["tombstones_total"],
+                );
+            }
+        }
+        "identity-verify-audit" | "config-verify-audit" => {
+            println!(
+                "audit chain: {} · {} entry/entries · head {}",
+                if value["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FAILED"
+                },
+                value["entries"],
+                value["head_hash"].as_str().unwrap_or("none"),
+            );
+            for error in value["errors"].as_array().into_iter().flatten() {
+                println!("  ! {}", error.as_str().unwrap_or("?"));
+            }
+        }
+        "identity-add" | "identity-list" | "identity-remove" => {
+            let sources: Vec<serde_json::Value> = value["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| value.as_array().cloned().unwrap_or_default());
+            println!("identity sources: {}", sources.len());
+            for source in sources {
+                println!(
+                    "  {} ({}){}",
+                    source["id"].as_str().unwrap_or("?"),
+                    source["kind"].as_str().unwrap_or("?"),
+                    if source["apply_enabled"].as_bool().unwrap_or(false) {
+                        " · apply-enabled"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        _ => println!("{value}"),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_config(cmd: &str, value: &serde_json::Value) {
+    match cmd {
+        "config-backup" => {
+            for report in value["backups"].as_array().into_iter().flatten() {
+                println!(
+                    "config backup `{}` ({}): {} file(s) · {} · sealed={} · references {} · snapshot {}",
+                    report["source_id"].as_str().unwrap_or("?"),
+                    report["kind"].as_str().unwrap_or("?"),
+                    report["files"],
+                    fmt_bytes(report["bytes"].as_u64().unwrap_or(0)),
+                    report["sealed"],
+                    report["references"],
+                    report["snapshot"]
+                        .as_u64()
+                        .map_or_else(|| "none".to_string(), |seq| format!("#{seq}")),
+                );
+            }
+        }
+        "config-inventory" => {
+            println!(
+                "config inventory: {} source(s) · {} expired · {} expiring soon",
+                value["sources"].as_array().map_or(0, Vec::len),
+                value["expired_total"],
+                value["expiring_soon_total"],
+            );
+            for source in value["sources"].as_array().into_iter().flatten() {
+                println!(
+                    "  {} ({}): {} file(s) · {} · sealed={} · certs {} · kms {}",
+                    source["id"].as_str().unwrap_or("?"),
+                    source["kind"].as_str().unwrap_or("?"),
+                    source["files"],
+                    fmt_bytes(source["bytes"].as_u64().unwrap_or(0)),
+                    source["sealed"],
+                    source["certificates"].as_array().map_or(0, Vec::len),
+                    source["kms_keys"].as_array().map_or(0, Vec::len),
+                );
+            }
+        }
+        "config-graph" => {
+            println!(
+                "dependency graph: {} node(s) · {} edge(s) · {} service(s)",
+                value["nodes"].as_array().map_or(0, Vec::len),
+                value["edges"].as_array().map_or(0, Vec::len),
+                value["services"].as_array().map_or(0, Vec::len),
+            );
+            for service in value["services"].as_array().into_iter().flatten() {
+                println!(
+                    "  {}: identity={:?} secrets={:?} certificates={:?}",
+                    service["service"].as_str().unwrap_or("?"),
+                    service["identity"],
+                    service["secrets"],
+                    service["certificates"],
+                );
+            }
+        }
+        "config-plan" => {
+            println!(
+                "config restore plan {} · {} item(s), {} file(s), {} byte(s) → {}",
+                value["plan_id"].as_str().unwrap_or("?"),
+                value["impact"]["items"],
+                value["impact"]["files"],
+                value["impact"]["bytes"],
+                value["target"].as_str().unwrap_or("?"),
+            );
+            for stage in value["stages"].as_array().into_iter().flatten() {
+                println!(
+                    "  stage {}: {}",
+                    stage["stage"].as_str().unwrap_or("?"),
+                    stage["items"].as_array().map_or(0, Vec::len)
+                );
+                for item in stage["items"].as_array().into_iter().flatten() {
+                    println!(
+                        "    {} → {}{}",
+                        item["id"].as_str().unwrap_or("?"),
+                        item["target"].as_str().unwrap_or("?"),
+                        if item["depends_on"]
+                            .as_array()
+                            .is_some_and(|deps| !deps.is_empty())
+                        {
+                            format!(" (after {:?})", item["depends_on"])
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+            }
+        }
+        "config-restore" => {
+            println!(
+                "config restore {} · stages {:?} · {} item(s) · {} file(s) · {} · audit #{}",
+                if value["ok"].as_bool().unwrap_or(false) {
+                    "OK"
+                } else {
+                    "FAILED"
+                },
+                value["stages_applied"],
+                value["items"].as_array().map_or(0, Vec::len),
+                value["files_restored"],
+                fmt_bytes(value["bytes_restored"].as_u64().unwrap_or(0)),
+                value["audit_seq"],
+            );
+        }
+        "config-add" | "config-list" | "config-remove" => {
+            let sources: Vec<serde_json::Value> = value["sources"]
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| value.as_array().cloned().unwrap_or_default());
+            println!("config sources: {}", sources.len());
+            for source in sources {
+                println!(
+                    "  {} ({}) → {}",
+                    source["id"].as_str().unwrap_or("?"),
+                    source["kind"].as_str().unwrap_or("?"),
+                    source["path"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        _ => println!("{value}"),
+    }
+}
+
 struct DrillCliArgs {
     seq: Option<u64>,
     seed: u64,
@@ -12814,13 +14843,34 @@ fn drill_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) -> CmdRe
         keep_scratch,
         rpo_target,
         rto_target,
+        attest,
+        signing_key,
+        out,
+        markdown,
+        verify,
+        trend,
+        schema,
     } = cmd
     else {
         return Err(limnium_core::VaultError::Corrupt(
             "internal: not a drill command".to_string(),
         ));
     };
-    drill_cmd(
+    if *schema {
+        return Ok(limnium_core::resilience::drill_report_schema());
+    }
+    if *trend {
+        return drill_trend_cmd(vault_dir);
+    }
+    if let Some(file) = verify {
+        return drill_verify_cmd(vault_dir, file);
+    }
+    if !*attest && (out.is_some() || markdown.is_some() || signing_key.is_some()) {
+        return Err(limnium_core::VaultError::InvalidInput(
+            "--out/--markdown/--signing-key require --attest".to_string(),
+        ));
+    }
+    let report = drill_run(
         vault_dir,
         identity,
         &DrillCliArgs {
@@ -12832,7 +14882,45 @@ fn drill_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) -> CmdRe
             rpo_target: rpo_target.clone(),
             rto_target: rto_target.clone(),
         },
-    )
+    )?;
+    if !*attest {
+        return to_json(report);
+    }
+    let key_path = signing_key
+        .clone()
+        .or_else(|| vault_signing_key_path(vault_dir))
+        .ok_or_else(|| {
+            limnium_core::VaultError::InvalidInput(
+                "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                    .to_string(),
+            )
+        })?;
+    let signer = SigningIdentity::load(&key_path)?;
+    let attestation = limnium_core::resilience::attest_drill(
+        vault_dir,
+        report,
+        Some(&signer),
+        limnium_core::now_ms(),
+    )?;
+    limnium_core::resilience::append_trend(vault_dir, &attestation)?;
+    let (default_json, default_markdown) =
+        limnium_core::resilience::default_report_paths(vault_dir, attestation.generated_ms);
+    let json_path = out.clone().unwrap_or(default_json);
+    let md_path = markdown.clone().or(if out.is_none() {
+        Some(default_markdown)
+    } else {
+        None
+    });
+    limnium_core::resilience::write_attestation(&json_path, md_path.as_deref(), &attestation)?;
+    let mut value = to_json(&attestation)?;
+    value["out"] = serde_json::Value::String(json_path.to_string_lossy().to_string());
+    if let Some(path) = &md_path {
+        value["markdown"] = serde_json::Value::String(path.to_string_lossy().to_string());
+    }
+    if let Some(event) = limnium_core::resilience::sla_breach_event(&attestation) {
+        value["alert"] = raise_cli_alert(vault_dir, &event)?;
+    }
+    Ok(value)
 }
 
 fn diagnostics_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) -> CmdResult {
@@ -12844,7 +14932,11 @@ fn diagnostics_cmd_args(vault_dir: &Path, identity: Option<&Path>, cmd: &Cmd) ->
     diagnostics_cmd(vault_dir, identity, out.as_deref(), *log_lines)
 }
 
-fn drill_cmd(vault_dir: &Path, identity: Option<&Path>, args: &DrillCliArgs) -> CmdResult {
+fn drill_run(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    args: &DrillCliArgs,
+) -> Result<limnium_core::DrillReport, limnium_core::VaultError> {
     let opts = limnium_core::DrillOptions {
         seq: args.seq,
         seed: args.seed,
@@ -12857,8 +14949,7 @@ fn drill_cmd(vault_dir: &Path, identity: Option<&Path>, args: &DrillCliArgs) -> 
     // Read-only: no vault checkpoint is issued after the drill.
     let mut vault = Vault::open(vault_dir)?;
     unlock_vault(&mut vault, identity)?;
-    let report = limnium_core::run_drill(&mut vault, &opts)?;
-    serde_json::to_value(&report).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+    limnium_core::run_drill(&mut vault, &opts)
 }
 
 fn diagnostics_cmd(
@@ -14457,6 +16548,35 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "source" | "source-verify" | "source-export" | "source-cost" => print_source(value),
         "workload" | "workload-backup" | "workload-restore" | "workload-export"
         | "workload-inventory" | "workload-preview" | "workload-verify" => print_workload(value),
+        "cleanroom" => print_cleanroom(value),
+        "canary-plant" | "canary-list" | "canary-scan" => print_canary(value),
+        "quarantine-list" | "quarantine-apply" | "quarantine-release" => print_quarantine(value),
+        "immutable-status"
+        | "immutable-presets"
+        | "immutable-preset"
+        | "immutable-verify-media"
+        | "immutable-roundtrip"
+        | "immutable-lock"
+        | "immutable-runbook"
+        | "immutable-configure"
+        | "immutable-rotate-media" => print_immutable(cmd, value),
+        "identity-add"
+        | "identity-list"
+        | "identity-remove"
+        | "identity-backup"
+        | "identity-inventory"
+        | "identity-plan"
+        | "identity-restore"
+        | "identity-verify-audit" => print_identity(cmd, value),
+        "config-add"
+        | "config-list"
+        | "config-remove"
+        | "config-backup"
+        | "config-inventory"
+        | "config-graph"
+        | "config-plan"
+        | "config-restore"
+        | "config-verify-audit" => print_config(cmd, value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
@@ -16989,7 +19109,56 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_drill(value: &serde_json::Value) {
+    if value.get("$schema").is_some() {
+        println!(
+            "drill attestation schema: {}",
+            value["$id"].as_str().unwrap_or("?")
+        );
+        return;
+    }
+    if value.get("summary").is_some() {
+        let summary = &value["summary"];
+        println!(
+            "drill trend: {} run(s) · {}/{} passed · {} SLA breach(es) · RTO latest {} ms (max {}, avg {}) · RPO age latest {} ms · trends rto={} rpo={}",
+            summary["runs"],
+            summary["passed"],
+            summary["runs"],
+            summary["sla_breaches"],
+            summary["latest_rto_ms"],
+            summary["max_rto_ms"],
+            summary["avg_rto_ms"],
+            summary["latest_rpo_age_ms"],
+            summary["rto_trend"].as_str().unwrap_or("?"),
+            summary["rpo_trend"].as_str().unwrap_or("?"),
+        );
+        return;
+    }
+    if value.get("signature_valid").is_some() {
+        println!(
+            "drill attestation verify: {} · signature_valid={} · digest_valid={} · signer {} · passed={} · sla_breach={}",
+            if value["ok"].as_bool().unwrap_or(false) { "OK" } else { "FAILED" },
+            value["signature_valid"],
+            value["digest_valid"],
+            value["signer"].as_str().unwrap_or("none"),
+            value["passed"],
+            value["sla_breach"],
+        );
+        for error in value["errors"].as_array().into_iter().flatten() {
+            println!("  ! {}", error.as_str().unwrap_or("?"));
+        }
+        return;
+    }
+    let view = if value
+        .get("report")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        &value["report"]
+    } else {
+        value
+    };
+    let value = view;
     let passed = value["passed"].as_bool().unwrap_or(false);
     println!(
         "restore drill: {} · snapshot #{} · {}/{} file(s) verified · {} restored · {}",
@@ -20752,6 +22921,49 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Anomalies(_) => "anomalies",
         Cmd::Hold { .. } => "hold",
         Cmd::Worm { .. } => "worm",
+        Cmd::Cleanroom { .. } => "cleanroom",
+        Cmd::Canary { action } => match action {
+            CanaryAction::Plant { .. } => "canary-plant",
+            CanaryAction::List => "canary-list",
+            CanaryAction::Scan { .. } => "canary-scan",
+        },
+        Cmd::Quarantine { action } => match action {
+            QuarantineAction::List => "quarantine-list",
+            QuarantineAction::Apply { .. } => "quarantine-apply",
+            QuarantineAction::Release { .. } => "quarantine-release",
+        },
+        Cmd::Immutable { action } => match action {
+            ImmutableAction::Status => "immutable-status",
+            ImmutableAction::Configure { .. } => "immutable-configure",
+            ImmutableAction::Presets => "immutable-presets",
+            ImmutableAction::Preset { .. } => "immutable-preset",
+            ImmutableAction::VerifyMedia { .. } => "immutable-verify-media",
+            ImmutableAction::RotateMedia { .. } => "immutable-rotate-media",
+            ImmutableAction::Roundtrip { .. } => "immutable-roundtrip",
+            ImmutableAction::Runbook { .. } => "immutable-runbook",
+            ImmutableAction::Lock { .. } => "immutable-lock",
+        },
+        Cmd::Identity { action } => match action {
+            IdentityAction::Add { .. } => "identity-add",
+            IdentityAction::List => "identity-list",
+            IdentityAction::Remove { .. } => "identity-remove",
+            IdentityAction::Backup { .. } => "identity-backup",
+            IdentityAction::Inventory { .. } => "identity-inventory",
+            IdentityAction::Plan { .. } => "identity-plan",
+            IdentityAction::Restore { .. } => "identity-restore",
+            IdentityAction::VerifyAudit { .. } => "identity-verify-audit",
+        },
+        Cmd::Config { action } => match action {
+            ConfigAction::Add { .. } => "config-add",
+            ConfigAction::List => "config-list",
+            ConfigAction::Remove { .. } => "config-remove",
+            ConfigAction::Backup { .. } => "config-backup",
+            ConfigAction::Inventory { .. } => "config-inventory",
+            ConfigAction::Graph { .. } => "config-graph",
+            ConfigAction::Plan { .. } => "config-plan",
+            ConfigAction::Restore { .. } => "config-restore",
+            ConfigAction::VerifyAudit => "config-verify-audit",
+        },
         Cmd::Anchor { action } => match action {
             AnchorAction::Show => "anchor-show",
             AnchorAction::Sign { .. } => "anchor-sign",

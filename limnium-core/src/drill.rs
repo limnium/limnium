@@ -618,7 +618,7 @@ impl ScratchGuard {
         fs::remove_dir_all(&self.path)
     }
 
-    fn keep(mut self) -> PathBuf {
+    pub(crate) fn keep(mut self) -> PathBuf {
         self.armed = false;
         self.path.clone()
     }
