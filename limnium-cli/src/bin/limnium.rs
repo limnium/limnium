@@ -1740,7 +1740,6 @@ enum ResidencyAction {
     /// Evaluate (and record) one provider operation against the policy.
     Check {
         /// Provider id (as in `providers.json`).
-        #[arg(long)]
         provider: String,
         /// Operation direction: `read` or `write` (default write).
         #[arg(long, default_value = "write")]
