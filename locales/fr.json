@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "Crée le coffre s'il n'existe pas",
     "cli.cmd.backup.about": "Capture un arbre source dans le coffre (incrémental ; les fichiers inchangés sont reportés sans être lus)",
     "cli.cmd.key.about": "Clés de chiffrement du coffre : destinataires, enveloppes, rotation",
+    "cli.cmd.crypto.about": "Crypto-agilité : inventaire des algorithmes, plan de migration et gestion du profil CNSA 2.0",
     "cli.cmd.rewrap.about": "Fait pivoter la clé maître du coffre : ré-enveloppe uniquement les petites enveloppes de destinataires (jamais les octets de slab)",
     "cli.cmd.snapshots.about": "Liste les instantanés",
     "cli.cmd.source.about": "Sauvegardez des données SaaS comme sources du coffre (#219) : Google Workspace (Drive/Gmail/Calendar), Microsoft 365 (OneDrive/Outlook) et Nextcloud (WebDAV avec lectures par blocs)",

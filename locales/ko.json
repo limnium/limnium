@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "볼트가 없으면 생성합니다",
     "cli.cmd.backup.about": "소스 트리를 볼트에 스냅샷합니다 (증분; 변경되지 않은 파일은 읽지 않고 이어집니다)",
     "cli.cmd.key.about": "볼트 암호화 키: 수신자, 봉투, 회전",
+    "cli.cmd.crypto.about": "암호 민첩성: 알고리즘 인벤토리, 마이그레이션 계획, CNSA 2.0 프로필 관리",
     "cli.cmd.rewrap.about": "볼트 마스터 키를 회전합니다: 작은 수신자 봉투만 다시 감쌉니다 (슬래브 바이트는 제외)",
     "cli.cmd.snapshots.about": "스냅샷을 나열합니다",
     "cli.cmd.source.about": "SaaS 데이터를 볼트 소스로 백업합니다 (#219): Google Workspace(Drive/Gmail/Calendar), Microsoft 365(OneDrive/Outlook), Nextcloud(WebDAV 청크 읽기)",

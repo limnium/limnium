@@ -147,6 +147,14 @@ pub struct ServeConfig {
     /// client CA.
     #[serde(default)]
     pub require_client_cert: bool,
+    /// TLS key-exchange negotiation policy (#292): `compat` (default,
+    /// classical groups), `hybrid-preferred` (offer `X25519MLKEM768`
+    /// first with classical fallback), or `hybrid-required` (offer only
+    /// `X25519MLKEM768`; fail closed against a classical-only peer).
+    /// The `LIMNIUM_TLS_KX` environment variable overrides the default
+    /// when this field is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_kx: Option<String>,
     /// Scoped, optionally expiring share tokens keyed by label (#250).
     /// Secrets are stored only as SHA-256 hashes; legacy `hosts` remain
     /// unrestricted admin tokens.
@@ -832,11 +840,13 @@ fn load_tls_runtime(config: &ServeConfig) -> Result<Option<Arc<TlsRuntime>>> {
             Ok(None)
         }
         (Some(cert), Some(key)) => {
+            let kx_policy = crate::tls_pq::TlsKxPolicy::resolve(config.tls_kx.as_deref())?;
             let source = TlsSource {
                 cert_path: cert.clone(),
                 key_path: key.clone(),
                 client_ca_path: config.tls_client_ca.clone(),
                 require_client_cert: config.client_cert_required(),
+                kx_policy,
             };
             let stamp = source.stamp();
             let loaded = source.load()?;
@@ -859,15 +869,17 @@ struct TlsSource {
     key_path: PathBuf,
     client_ca_path: Option<PathBuf>,
     require_client_cert: bool,
+    kx_policy: crate::tls_pq::TlsKxPolicy,
 }
 
 impl TlsSource {
     fn load(&self) -> Result<crate::tls::LoadedServerTls> {
-        crate::tls::load_server_config(
+        crate::tls::load_server_config_with_policy(
             &self.cert_path,
             &self.key_path,
             self.client_ca_path.as_deref(),
             self.require_client_cert,
+            self.kx_policy,
         )
     }
 
@@ -917,6 +929,7 @@ struct TlsRuntimeState {
     reloads: u64,
     reload_failures: u64,
     last_reload_error: Option<String>,
+    negotiated_kx: std::collections::BTreeMap<String, u64>,
 }
 
 impl TlsRuntime {
@@ -930,6 +943,7 @@ impl TlsRuntime {
                 reloads: 0,
                 reload_failures: 0,
                 last_reload_error: None,
+                negotiated_kx: std::collections::BTreeMap::new(),
             }),
         }
     }
@@ -971,7 +985,16 @@ impl TlsRuntime {
         info.reloads = state.reloads;
         info.reload_failures = state.reload_failures;
         info.last_reload_error.clone_from(&state.last_reload_error);
+        info.negotiated_kx.clone_from(&state.negotiated_kx);
         info
+    }
+
+    /// Record the key-exchange group negotiated on one accepted TLS
+    /// connection (per-connection negotiation reporting, #292).
+    fn record_negotiated(&self, group: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let counter = state.negotiated_kx.entry(group.to_string()).or_insert(0);
+        *counter = counter.saturating_add(1);
     }
 }
 
@@ -1146,6 +1169,12 @@ impl ServerCtx {
         self.tls
             .as_ref()
             .map_or_else(TlsInfo::default, |tls| tls.info())
+    }
+
+    fn record_tls_negotiated(&self, group: &str) {
+        if let Some(tls) = &self.tls {
+            tls.record_negotiated(group);
+        }
     }
 
     fn client_cert_required(&self) -> bool {
@@ -1611,6 +1640,9 @@ fn handle_tls_connection(
     // port (or an unsupported ALPN offer) fails here; the socket
     // timeouts bound the handshake exactly like a request.
     tls.conn.complete_io(&mut tls.sock)?;
+    if let Ok(group) = crate::tls_pq::negotiated_group_name(&tls.conn) {
+        ctx.record_tls_negotiated(&group);
+    }
     // Defense in depth for the mTLS gate: rustls's client verifier
     // already rejects anonymous clients when client authentication is
     // mandatory, so this only fires if that policy were ever bypassed.

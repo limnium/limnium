@@ -577,6 +577,7 @@ impl TlsClientArgs {
             ca_file: self.tls_ca.clone(),
             client_cert: self.tls_client_cert.clone(),
             client_key: self.tls_client_key.clone(),
+            kx_policy: None,
         }
     }
 
@@ -1261,6 +1262,9 @@ enum KeyAction {
         /// Generate a post-quantum hybrid MLKEM768-X25519 identity.
         #[arg(long)]
         pq: bool,
+        /// Generate a CNSA 2.0 ML-KEM-1024 identity (#292).
+        #[arg(long)]
+        cnsa2: bool,
     },
     /// Generate a manifest-signing identity (Ed25519 PKCS#8 PEM by
     /// default; ML-DSA-65 with `--ml-dsa`).
@@ -1272,6 +1276,10 @@ enum KeyAction {
         /// opt-in ML-DSA manifest profile (#218).
         #[arg(long = "ml-dsa")]
         ml_dsa: bool,
+        /// Generate a CNSA 2.0 ML-DSA-87 (FIPS 204, category 5) signing
+        /// identity (#292).
+        #[arg(long = "ml-dsa-87")]
+        ml_dsa_87: bool,
     },
     /// Wrap the vault master key to another recipient.
     Add {
@@ -1334,6 +1342,12 @@ enum KeyAction {
         /// 1216-byte hex; repeatable). Required for a classical-only vault.
         #[arg(long = "recipient")]
         recipients: Vec<String>,
+        /// Rotate to the CNSA 2.0 profile (#292): ML-KEM-1024 version-4
+        /// `vault.key` envelopes (HKDF-SHA-384 + AES-256-GCM), rewrapping
+        /// drop envelopes too (pass `--recipient <ml-kem-1024:hex>` for
+        /// each recipient; old readers fail with a clean version error).
+        #[arg(long)]
+        cnsa2: bool,
     },
     /// Toggle per-drop key envelopes for new snapshots (#201): drops
     /// sealed this way can be cryptographically erased individually
@@ -1442,6 +1456,70 @@ enum CustodyProviderArg {
     GcpKms,
     /// `HashiCorp` Vault Transit ECDH key.
     VaultTransit,
+}
+
+#[derive(Clone, Subcommand)]
+enum CryptoAction {
+    /// Secret-free cryptographic inventory: envelope version, recipients,
+    /// signers, signature schemes, drop envelopes, custody, recovery, and
+    /// TLS settings.
+    Inventory,
+    /// Report gaps and remediation commands towards a crypto profile
+    /// (`classical`, `transition`, or `cnsa2`).
+    MigratePlan {
+        /// Target profile.
+        #[arg(long, value_enum)]
+        to: CryptoProfileArg,
+    },
+    /// Apply the in-place migration to a crypto profile (CNSA 2.0:
+    /// ML-KEM-1024 v4 envelopes + drop envelopes; master key unchanged).
+    Migrate {
+        /// Target profile.
+        #[arg(long, value_enum)]
+        to: CryptoProfileArg,
+        /// ML-KEM-1024 recipient public key (`ml-kem-1024:<hex>` or bare
+        /// hex; repeatable). Required when the vault is not yet on v4.
+        #[arg(long = "recipient")]
+        recipients: Vec<String>,
+    },
+    /// Show or set the vault crypto-agility profile policy (fail-closed
+    /// downgrade rejection).
+    Profile {
+        #[command(subcommand)]
+        action: CryptoProfileAction,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum CryptoProfileAction {
+    /// Show the active crypto profile.
+    Show,
+    /// Set the crypto profile (`classical`, `transition`, `cnsa2`).
+    Set {
+        /// Profile name.
+        #[arg(value_enum)]
+        profile: CryptoProfileArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CryptoProfileArg {
+    /// Baseline: classical X25519 envelopes, Ed25519 manifests.
+    Classical,
+    /// NIST IR 8547 transition: post-quantum key establishment required.
+    Transition,
+    /// CNSA 2.0: ML-KEM-1024 envelopes, ML-DSA-87 signatures.
+    Cnsa2,
+}
+
+impl CryptoProfileArg {
+    fn into_profile(self) -> limnium_core::crypto_agility::CryptoProfile {
+        match self {
+            Self::Classical => limnium_core::crypto_agility::CryptoProfile::Classical,
+            Self::Transition => limnium_core::crypto_agility::CryptoProfile::Transition,
+            Self::Cnsa2 => limnium_core::crypto_agility::CryptoProfile::Cnsa2,
+        }
+    }
 }
 
 impl CustodyProviderArg {
@@ -2958,6 +3036,12 @@ enum Cmd {
         /// stays Ed25519; Ed25519 manifests still verify.
         #[arg(long = "ml-dsa")]
         ml_dsa: bool,
+        /// Optional second signing identity for the dual-signature
+        /// transition window (#292): the manifest sidecar carries both
+        /// signatures (e.g. existing Ed25519 plus new ML-DSA-87) so old
+        /// and new verifiers accept the same manifest.
+        #[arg(long = "transition-signing-key")]
+        transition_signing_key: Option<PathBuf>,
         /// Multi-host shared-vault mode (#7): coordinate with other
         /// hosts snapshotting into the same vault through the engine
         /// CAS oplog and shared `limnium.lock` instead of taking the
@@ -2986,6 +3070,11 @@ enum Cmd {
     Key {
         #[command(subcommand)]
         action: KeyAction,
+    },
+    /// Crypto-agility: algorithm inventory, migration plan, and CNSA 2.0 profile management.
+    Crypto {
+        #[command(subcommand)]
+        action: CryptoAction,
     },
     /// Rotate the vault master key: rewrap the tiny recipient
     /// envelopes only (never slab bytes).
@@ -3244,6 +3333,14 @@ enum Cmd {
         /// implied by `--tls-client-ca`; rejected without one).
         #[arg(long = "tls-require-client-cert")]
         tls_require_client_cert: bool,
+        /// TLS key-exchange policy (#292): `compat` (default classical
+        /// groups), `hybrid-preferred` (offer X25519MLKEM768 first with
+        /// classical fallback), or `hybrid-required` (require
+        /// X25519MLKEM768, refuse downgrade). Overrides `serve.json`
+        /// `tls_kx`; the LIMNIUM_TLS_KX environment variable supplies
+        /// the default when neither is set.
+        #[arg(long = "tls-kx", value_name = "POLICY")]
+        tls_kx: Option<String>,
         /// Enable the read-only `WebDAV` snapshot bridge at `/dav/` (#97):
         /// browse snapshots/versions, HEAD/GET ranged reads; writes
         /// refused. With no `--token`, binds loopback only.
@@ -4490,6 +4587,7 @@ fn run_cli() -> ExitCode {
             tls_key,
             tls_client_ca,
             tls_require_client_cert,
+            tls_kx,
             webdav,
             ui,
             upload_bps,
@@ -4541,6 +4639,7 @@ fn run_cli() -> ExitCode {
             tls_key: tls_key.as_deref(),
             tls_client_ca: tls_client_ca.as_deref(),
             tls_require_client_cert,
+            tls_kx: tls_kx.as_deref(),
             identity: identity.as_deref(),
         };
         return match limnium_cli::serve::serve_blocking(&args) {
@@ -4627,6 +4726,7 @@ fn run_cli() -> ExitCode {
             &cli.cmd,
             Cmd::Init { .. }
                 | Cmd::Key { .. }
+                | Cmd::Crypto { .. }
                 | Cmd::Rewrap
                 | Cmd::Cache { .. }
                 | Cmd::Retention { .. }
@@ -5637,6 +5737,7 @@ fn backup_cmd(
     profile: Option<String>,
     signing_key: Option<&Path>,
     ml_dsa: bool,
+    transition_signing_key: Option<&Path>,
     multi_host: bool,
     identity: Option<&Path>,
     apfs_snapshot: bool,
@@ -5717,6 +5818,7 @@ fn backup_cmd(
         match signing_key.map(SigningIdentity::load).transpose()? {
             Some(identity) => {
                 limnium_core::vaultkeys::validate_signing_profile(&identity, mldsa_enabled)?;
+                limnium_core::crypto_agility::validate_signing_for_vault(vault_dir, &identity)?;
                 Some(identity)
             }
             None if mldsa_enabled => {
@@ -5740,11 +5842,39 @@ fn backup_cmd(
     } else {
         None
     };
+    let transition_signing = match transition_signing_key {
+        Some(path) => {
+            let identity = SigningIdentity::load(path)?;
+            if signing.is_none() {
+                return Err(limnium_core::VaultError::Corrupt(
+                    "--transition-signing-key requires --signing-key (the primary signer)"
+                        .to_string(),
+                ));
+            }
+            if signing
+                .as_ref()
+                .is_some_and(|primary| primary.scheme() == identity.scheme())
+            {
+                return Err(limnium_core::VaultError::Corrupt(format!(
+                    "--transition-signing-key must use a different scheme from --signing-key (both are {})",
+                    identity.scheme().as_str()
+                )));
+            }
+            limnium_core::vaultkeys::validate_signing_profile(
+                &identity,
+                mldsa_enabled || identity.is_pq(),
+            )?;
+            limnium_core::crypto_agility::validate_signing_for_vault(vault_dir, &identity)?;
+            Some(identity)
+        }
+        None => None,
+    };
     let opts = SnapshotOptions {
         avg_chunk_size: chunk_kb.map(|kb| kb * 1_024),
         profile,
         signing,
         external_signing,
+        transition_signing,
         exclusions,
         snapshot_policy,
         windows_vss,
@@ -5828,6 +5958,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         profile,
         signing_key,
         ml_dsa,
+        transition_signing_key,
         multi_host,
         apfs_snapshot,
         exclude,
@@ -5858,6 +5989,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         profile,
         signing_key.as_deref(),
         ml_dsa,
+        transition_signing_key.as_deref(),
         multi_host,
         identity,
         apfs_snapshot,
@@ -6251,6 +6383,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => init_vault(vault_dir, &recipients, per_drop_keys),
         cmd @ Cmd::Backup { .. } => backup_dispatch(vault_dir, cmd, identity),
         Cmd::Key { action } => key_cmd(vault_dir, action, identity),
+        Cmd::Crypto { action } => crypto_cmd(vault_dir, action, identity),
         Cmd::Rewrap => rewrap_cmd(vault_dir, identity),
         Cmd::Snapshots => snapshots_cmd(vault_dir, identity),
         Cmd::Versions {
@@ -9366,8 +9499,15 @@ fn init_vault(vault_dir: &Path, recipients: &[String], per_drop_keys: bool) -> C
     Ok(report)
 }
 
-fn generate_identity_cmd(out: Option<PathBuf>, pq: bool) -> CmdResult {
-    let identity = if pq {
+fn generate_identity_cmd(out: Option<PathBuf>, pq: bool, cnsa2: bool) -> CmdResult {
+    if pq && cnsa2 {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--pq and --cnsa2 are mutually exclusive identity algorithms".to_string(),
+        ));
+    }
+    let identity = if cnsa2 {
+        RecipientIdentity::generate_cnsa2()?
+    } else if pq {
         RecipientIdentity::generate_pq()?
     } else {
         RecipientIdentity::generate()?
@@ -9390,8 +9530,15 @@ fn generate_identity_cmd(out: Option<PathBuf>, pq: bool) -> CmdResult {
     }
 }
 
-fn generate_signing_cmd(out: Option<PathBuf>, ml_dsa: bool) -> CmdResult {
-    let identity = if ml_dsa {
+fn generate_signing_cmd(out: Option<PathBuf>, ml_dsa: bool, ml_dsa_87: bool) -> CmdResult {
+    if ml_dsa && ml_dsa_87 {
+        return Err(limnium_core::VaultError::Corrupt(
+            "--ml-dsa and --ml-dsa-87 are mutually exclusive signing schemes".to_string(),
+        ));
+    }
+    let identity = if ml_dsa_87 {
+        SigningIdentity::generate_cnsa2()?
+    } else if ml_dsa {
         SigningIdentity::generate_pq()?
     } else {
         SigningIdentity::generate()?
@@ -9451,8 +9598,12 @@ fn require_identity<'a>(
 #[allow(clippy::too_many_lines)]
 fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdResult {
     match action {
-        KeyAction::Generate { out, pq } => generate_identity_cmd(out, pq),
-        KeyAction::GenerateSigning { out, ml_dsa } => generate_signing_cmd(out, ml_dsa),
+        KeyAction::Generate { out, pq, cnsa2 } => generate_identity_cmd(out, pq, cnsa2),
+        KeyAction::GenerateSigning {
+            out,
+            ml_dsa,
+            ml_dsa_87,
+        } => generate_signing_cmd(out, ml_dsa, ml_dsa_87),
         KeyAction::Add { recipient } => {
             ensure_vault_dir(vault_dir)?;
             let public = parse_recipient_key(&recipient)?;
@@ -9507,10 +9658,21 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
                 "updated_ms": state.updated_ms,
             }))
         }
-        KeyAction::Rotate { pq, recipients } => {
+        KeyAction::Rotate {
+            pq,
+            recipients,
+            cnsa2,
+        } => {
             ensure_vault_dir(vault_dir)?;
             let identity = RecipientIdentity::load(require_identity(identity, "key rotate")?)?;
             let store = VaultKeyStore::new(vault_dir);
+            if cnsa2 {
+                let keys = recipients
+                    .iter()
+                    .map(|recipient| parse_recipient_key(recipient))
+                    .collect::<limnium_core::Result<Vec<_>>>()?;
+                return to_json(store.rotate_cnsa2(&identity, &keys, limnium_core::now_ms())?);
+            }
             if pq {
                 let keys = recipients
                     .iter()
@@ -9520,7 +9682,7 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
             } else {
                 if !recipients.is_empty() {
                     return Err(limnium_core::VaultError::Corrupt(
-                        "--recipient requires --pq (hybrid ML-KEM-768 rotation)".to_string(),
+                        "--recipient requires --pq (hybrid ML-KEM-768 rotation) or --cnsa2 (CNSA 2.0 ML-KEM-1024 rotation)".to_string(),
                     ));
                 }
                 to_json(store.rewrap(&identity, limnium_core::now_ms())?)
@@ -9623,6 +9785,227 @@ fn key_cmd(vault_dir: &Path, action: KeyAction, identity: Option<&Path>) -> CmdR
                 }
             }
         }
+    }
+}
+
+fn crypto_cmd(vault_dir: &Path, action: CryptoAction, identity: Option<&Path>) -> CmdResult {
+    ensure_vault_dir(vault_dir)?;
+    match action {
+        CryptoAction::Inventory => {
+            to_json(limnium_core::crypto_agility::crypto_inventory(vault_dir)?)
+        }
+        CryptoAction::MigratePlan { to } => to_json(limnium_core::crypto_agility::migration_plan(
+            vault_dir,
+            to.into_profile(),
+        )?),
+        CryptoAction::Migrate { to, recipients } => {
+            let keys = recipients
+                .iter()
+                .map(|recipient| parse_recipient_key(recipient))
+                .collect::<limnium_core::Result<Vec<_>>>()?;
+            to_json(limnium_core::crypto_agility::migrate(
+                vault_dir,
+                to.into_profile(),
+                identity,
+                &keys,
+                limnium_core::now_ms(),
+            )?)
+        }
+        CryptoAction::Profile { action } => {
+            let store = VaultKeyStore::new(vault_dir);
+            match action {
+                CryptoProfileAction::Show => {
+                    let profile = store.crypto_profile()?;
+                    let versions: Vec<u8> = [1u8, 2, 3, 4]
+                        .into_iter()
+                        .filter(|version| profile.allows_envelope_version(*version))
+                        .collect();
+                    let schemes: Vec<&str> = ["ed25519", "ml-dsa-65", "ml-dsa-87"]
+                        .into_iter()
+                        .filter(|scheme| profile.allows_signature_scheme(scheme))
+                        .collect();
+                    to_json(serde_json::json!({
+                        "profile": profile.as_str(),
+                        "allowed_envelope_versions": versions,
+                        "allowed_signature_schemes": schemes,
+                    }))
+                }
+                CryptoProfileAction::Set { profile } => {
+                    let report =
+                        store.set_crypto_profile(profile.into_profile(), limnium_core::now_ms())?;
+                    to_json(report)
+                }
+            }
+        }
+    }
+}
+
+fn print_crypto_inventory(value: &serde_json::Value) {
+    println!(
+        "crypto inventory · profile {} · encrypted {}",
+        value["profile"].as_str().unwrap_or("?"),
+        value["key_wrap"]["encrypted"].as_bool().unwrap_or(false)
+    );
+    if let Some(version) = value["key_wrap"]["envelope_version"].as_u64() {
+        println!(
+            "  envelopes: version {version} · {} · {} recipient(s) · generation {}",
+            value["key_wrap"]["key_wrap"].as_str().unwrap_or("?"),
+            value["key_wrap"]["recipients"]
+                .as_array()
+                .map_or(0, Vec::len),
+            value["key_wrap"]["generation"].as_u64().unwrap_or(0)
+        );
+    }
+    for recipient in value["key_wrap"]["recipients"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let reference = recipient["key_reference"]
+            .as_str()
+            .map_or_else(String::new, |r| format!(" · ref {r}"));
+        println!(
+            "    {} · {}{reference}",
+            recipient["recipient_id"].as_str().unwrap_or("?"),
+            recipient["algorithm"].as_str().unwrap_or("?")
+        );
+    }
+    println!(
+        "  custody: {} · bound {} · exportable {}",
+        value["key_wrap"]["custody"]["provider"]
+            .as_str()
+            .unwrap_or("?"),
+        value["key_wrap"]["custody"]["bound"]
+            .as_bool()
+            .unwrap_or(false),
+        value["key_wrap"]["custody"]["exportable"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+    let signers = value["signers"].as_array().map_or(0, Vec::len);
+    println!(
+        "  signers: {signers} · manifests {} signed / {} unsigned · anchor {}",
+        value["signatures"]["signed_manifests"]
+            .as_u64()
+            .unwrap_or(0),
+        value["signatures"]["unsigned_manifests"]
+            .as_u64()
+            .unwrap_or(0),
+        value["signatures"]["catalog_anchor_scheme"]
+            .as_str()
+            .unwrap_or("unsigned")
+    );
+    if let Some(schemes) = value["signatures"]["by_scheme"].as_object() {
+        for (scheme, count) in schemes {
+            println!("    signature {scheme}: {count}");
+        }
+    }
+    let drops = value["drop_envelopes"]["count"].as_u64().unwrap_or(0);
+    if drops > 0 {
+        println!("  drop envelopes: {drops}");
+    }
+    println!(
+        "  tls: {} · kx policy {} · groups {}",
+        if value["tls"]["enabled"].as_bool().unwrap_or(false) {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        value["tls"]["kx_policy"].as_str().unwrap_or("compat"),
+        value["tls"]["kx_groups"]
+            .as_array()
+            .map(|groups| groups
+                .iter()
+                .filter_map(|g| g.as_str())
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_default()
+    );
+    println!(
+        "  recovery kit present: {} · threshold shares in vault: {}",
+        value["recovery"]["recovery_kit_present"]
+            .as_bool()
+            .unwrap_or(false),
+        value["recovery"]["threshold_shares_in_vault"]
+            .as_bool()
+            .unwrap_or(false)
+    );
+}
+
+fn print_crypto_migrate_plan(value: &serde_json::Value) {
+    println!(
+        "crypto migration plan · {} → {} · {}",
+        value["current_profile"].as_str().unwrap_or("?"),
+        value["target_profile"].as_str().unwrap_or("?"),
+        if value["ready"].as_bool().unwrap_or(false) {
+            "ready"
+        } else {
+            "gaps found"
+        }
+    );
+    for gap in value["gaps"].as_array().into_iter().flatten() {
+        println!(
+            "  [{}] {}",
+            gap["code"].as_str().unwrap_or("gap"),
+            gap["message"].as_str().unwrap_or("")
+        );
+    }
+    for (index, step) in value["steps"].as_array().into_iter().flatten().enumerate() {
+        println!(
+            "  {}. {} — {}",
+            index + 1,
+            step["description"].as_str().unwrap_or(""),
+            step["command"].as_str().unwrap_or("")
+        );
+    }
+}
+
+fn print_crypto_migrate(value: &serde_json::Value) {
+    println!(
+        "crypto migration · profile {} · {} · generation {} · envelope version {} · {} recipient(s)",
+        value["target_profile"].as_str().unwrap_or("?"),
+        if value["rotated"].as_bool().unwrap_or(false) {
+            "rotated"
+        } else {
+            "already compliant"
+        },
+        value["generation"].as_u64().unwrap_or(0),
+        value["envelope_version"].as_u64().unwrap_or(0),
+        value["recipients"].as_array().map_or(0, Vec::len)
+    );
+    println!(
+        "  wrap algorithm: {} · drop envelopes rewrapped: {}",
+        value["wrap_algorithm"].as_str().unwrap_or("?"),
+        value["drop_envelopes_rewrapped"].as_u64().unwrap_or(0)
+    );
+}
+
+fn print_crypto_profile(value: &serde_json::Value) {
+    if value["allowed_envelope_versions"].is_array() {
+        println!(
+            "crypto profile: {}",
+            value["profile"].as_str().unwrap_or("?")
+        );
+        let versions: Vec<String> = value["allowed_envelope_versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_u64().map(|n| n.to_string()))
+            .collect();
+        println!("  envelope versions: {}", versions.join(", "));
+        let schemes: Vec<&str> = value["allowed_signature_schemes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+            .collect();
+        println!("  signature schemes: {}", schemes.join(", "));
+    } else {
+        println!(
+            "crypto profile set: {} (generation {})",
+            value["profile"].as_str().unwrap_or("?"),
+            value["generation"].as_u64().unwrap_or(0)
+        );
     }
 }
 
@@ -14423,6 +14806,10 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
             }
         }
         "key" | "rewrap" => print_key_report(value),
+        "crypto-inventory" => print_crypto_inventory(value),
+        "crypto-migrate-plan" => print_crypto_migrate_plan(value),
+        "crypto-migrate" => print_crypto_migrate(value),
+        "crypto-profile-show" | "crypto-profile-set" => print_crypto_profile(value),
         "backup" => {
             println!(
                 "snapshot #{} · tag {} · {} files · +{} new drops · {} logical · {} ms",
@@ -20633,6 +21020,15 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Init { .. } => "init",
         Cmd::Backup { .. } => "backup",
         Cmd::Key { .. } => "key",
+        Cmd::Crypto { action } => match action {
+            CryptoAction::Inventory => "crypto-inventory",
+            CryptoAction::MigratePlan { .. } => "crypto-migrate-plan",
+            CryptoAction::Migrate { .. } => "crypto-migrate",
+            CryptoAction::Profile { action } => match action {
+                CryptoProfileAction::Show => "crypto-profile-show",
+                CryptoProfileAction::Set { .. } => "crypto-profile-set",
+            },
+        },
         Cmd::Rewrap => "rewrap",
         Cmd::Snapshots => "snapshots",
         Cmd::Versions { .. } => "versions",

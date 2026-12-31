@@ -177,6 +177,7 @@
     "cli.cmd.init.about": "如果保险库不存在则创建它",
     "cli.cmd.backup.about": "将源树快照到保险库（增量；未更改的文件直接沿用而无需读取）",
     "cli.cmd.key.about": "保险库加密密钥：接收者、信封、轮换",
+    "cli.cmd.crypto.about": "密码敏捷性：算法清单、迁移计划与 CNSA 2.0 配置文件管理",
     "cli.cmd.rewrap.about": "轮换保险库主密钥：仅重新封装小型接收者信封（绝不触碰 slab 字节）",
     "cli.cmd.snapshots.about": "列出快照",
     "cli.cmd.source.about": "将 SaaS 数据备份为保险库来源（#219）：Google Workspace（Drive/Gmail/Calendar）、Microsoft 365（OneDrive/Outlook）和 Nextcloud（WebDAV 分块读取）",

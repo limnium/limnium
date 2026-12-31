@@ -189,6 +189,101 @@ context, over the same 32-byte BLAKE3 manifest digest):
   profile is opt-in per owner policy; without the flag/config an ML-DSA
   key is refused rather than silently switching schemes.
 
+## Crypto-agility, CNSA 2.0 and post-quantum migration (#292)
+
+Regulatory timelines (NIST IR 8547, US EO 14412 / OMB M-26-15, CNSA 2.0)
+make algorithm migration an operator workflow, not a code change. The
+registry (`limnium_core::crypto_agility::algorithm_registry`) is the
+single declarative list of algorithms (id, family, standard, status,
+quantum resistance, envelope versions, profiles); handlers are added by
+registering an algorithm + envelope version, never by editing scattered
+switches.
+
+### Profiles
+
+| Profile | Key-wrap envelopes | Manifest signatures | TLS key exchange |
+|---|---|---|---|
+| `classical` (default) | v1 X25519, v2/v3 MLKEM768-X25519, v4 ML-KEM-1024 | Ed25519, ML-DSA-65, ML-DSA-87 | `compat` (X25519, P-256, P-384) |
+| `transition` | v2/v3 hybrid or v4 ML-KEM-1024; **v1 X25519 refused** | ML-DSA-65 or ML-DSA-87 | any |
+| `cnsa2` | **v4 ML-KEM-1024 only** | **ML-DSA-87 only** | `hybrid-required` |
+
+Profiles are recorded in `keys/state.json` (`crypto_profile`) with
+`limnium crypto profile set <classical|transition|cnsa2>`; once set,
+envelope writes that would weaken the profile are rejected fail-closed
+(for example `key add` of an X25519 recipient or `key rotate --pq` on a
+`cnsa2` vault, and Ed25519 manifest signing under `cnsa2`).
+
+### CNSA 2.0 envelope (version 4)
+
+`limnium key rotate --cnsa2 --identity <file> --recipient
+<ml-kem-1024:hex>...` writes `vault.key` version 4 (same `LVKE` outer
+frame): per-recipient record
+`alg u8 (=6) | ref_len u16 | ref | ML-KEM-1024 ek (1568) | ciphertext
+(1568) | nonce (12) | wrapped_len u32 | AES-256-GCM wrapped key (48)`
+followed by the BLAKE3 checksum. The wrapping key is
+`HKDF-SHA-384(salt="limnium-cnsa2-mlkem1024-envelope-v1", ML-KEM-1024
+shared secret)`, the AEAD associated data binds algorithm id, key
+reference, encapsulation key and ML-KEM ciphertext, and the plaintext is
+the unchanged 32-byte vault master key. Per-drop `.lkey` envelopes use
+the same record encoding under `LDKE` version 4. Identities are generated
+with `limnium key generate --cnsa2` (`algorithm: "ml-kem-1024"`, 64-byte
+`d || z` seed, 1568-byte encapsulation key); ML-DSA-87 signing identities
+with `limnium key generate-signing --ml-dsa-87`.
+
+Because the master key and slab bytes are untouched, migration preserves
+byte-exact restore. Older readers and X25519 / MLKEM768-X25519 identities
+fail closed with a clean `unsupported envelope version 4` / `version 4
+(CNSA 2.0 ML-KEM-1024) requires an ml-kem-1024 recipient identity` error —
+there is no silent downgrade. Mixing ML-KEM-1024 with X25519/hybrid
+recipients in one `vault.key` is refused.
+
+### Inventory and migration planner
+
+- `limnium crypto inventory` (JSON/text) reports the secret-free vault
+  inventory: profile, `vault.key` envelope version, wrap algorithm / AEAD
+  / generation, every recipient algorithm and non-secret key reference,
+  custody provider/bound/exportable state, pinned signers (`ed25519` /
+  `ml-dsa-65` / `ml-dsa-87`), manifest signature counts by scheme and
+  unsigned count, catalog anchor scheme, per-drop envelope versions,
+  recovery artifacts, TLS settings/KX groups, algorithms in use, and the
+  full registry. Key material is never printed.
+- `limnium crypto migrate-plan --to <profile>` reports profile gaps
+  (`envelope-version`, `signature-scheme`, `manifest-signatures`,
+  `drop-envelope`, `tls-kx`, `profile-policy`) with remediation commands.
+- `limnium crypto migrate --to cnsa2 --identity <file> --recipient
+  <ml-kem-1024:hex>...` applies the in-place rotation (v4 `vault.key`,
+  drop envelopes rewrapped) and records the profile; a vault already on
+  v4 is a no-op that just enforces the profile.
+
+### Hybrid TLS (X25519MLKEM768)
+
+`rustls-rustcrypto` ships only classical KX groups; the pure-Rust
+`X25519MLKEM768` group (ML-KEM-768 + X25519, `NamedGroup::X25519MLKEM768`)
+is implemented in `limnium_core::tls_pq` over `fips203` + `x25519-dalek`
+(no C crypto). `limnium serve --tls-kx <compat|hybrid-preferred|hybrid-required>`
+(or `serve.json` `tls_kx`, or `$LIMNIUM_TLS_KX`) selects the group list:
+
+- `compat` (default): X25519, P-256, P-384 — unchanged.
+- `hybrid-preferred`: `X25519MLKEM768` first with classical fallback.
+- `hybrid-required`: `X25519MLKEM768` only; peers that cannot negotiate
+  it are refused (fail closed).
+
+The same policy applies to every HTTP-based network path (`HttpClient`
+used by `serve`, remote readers, S3/GCS/Azure/WebDAV provider endpoints,
+and the agent) via `ClientTlsOptions.kx_policy`. `serve` startup JSON
+reports `tls_kx_policy` / `tls_kx_groups`; `HttpClient::negotiated_kx()`
+reports the group negotiated on the most recent connection.
+
+### Dual-signature transition window
+
+A manifest sidecar may carry concatenated `.limsig` blobs:
+`limnium backup --signing-key <old.pem> --transition-signing-key
+<ml-dsa-87.pem>` signs the same manifest with both identities (must be
+different schemes). Verification accepts a sidecar when at least one blob
+is valid and signed by a pinned trusted key, so old and new verifiers and
+signers coexist during migration; both signers are pinned in
+`keys/signers.json`.
+
 ## Threshold recovery shares
 
 Losing every recipient identity file loses the vault. `limnium key split

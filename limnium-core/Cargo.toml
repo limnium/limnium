@@ -99,6 +99,16 @@ sha2 = "0.10"
 # from the raw P-256 ECDH shared secret (#204). Pure Rust (RustCrypto),
 # already in Cargo.lock through the limnifs engine's key wrap.
 hkdf = "0.12"
+# FIPS 203 ML-KEM (#292): ML-KEM-768 for the hybrid X25519MLKEM768 TLS
+# key exchange and ML-KEM-1024 for the CNSA 2.0 vault-key envelope.
+# Pure Rust, already in Cargo.lock through the limnifs engine's
+# `key-wrap-pq` feature; enabling `ml-kem-1024` adds the category-5
+# parameter set only (no new crate).
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768", "ml-kem-1024"] }
+# rand_core 0.6 drives fips203's explicit-RNG keygen/encapsulation APIs
+# (deterministic test vectors and OS-backed TLS ephemerals). Pure Rust,
+# already in Cargo.lock through fips203.
+rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
 # In-process HTTPS for S3/WebDAV/provider endpoints (#89, #105):
 # rustls + the pure-Rust RustCrypto provider + OS native roots. Pure Rust
 # only — no aws-lc-rs/ring/openssl/native-tls. See workspace Cargo.toml

@@ -810,6 +810,7 @@ fn key_state_type_is_still_public() {
         custody: None,
         custody_policy: None,
         external_signer: None,
+        crypto_profile: None,
     };
     assert_eq!(state.generation, 1);
     // Accept both bare and prefixed classical keys.

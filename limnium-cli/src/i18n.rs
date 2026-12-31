@@ -849,6 +849,7 @@ pub mod keys {
         "init",
         "backup",
         "key",
+        "crypto",
         "rewrap",
         "snapshots",
         "versions",

@@ -247,13 +247,23 @@ pub struct ClientTlsOptions {
     /// PEM private key matching `client_cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key: Option<PathBuf>,
+    /// TLS key-exchange negotiation policy (#292): `compat` (default),
+    /// `hybrid-preferred` (offer `X25519MLKEM768` first with classical
+    /// fallback), or `hybrid-required` (require `X25519MLKEM768`,
+    /// refuse downgrade). When unset, the `LIMNIUM_TLS_KX` environment
+    /// variable applies, else `compat`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx_policy: Option<crate::tls_pq::TlsKxPolicy>,
 }
 
 impl ClientTlsOptions {
     /// Whether no TLS option is configured.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ca_file.is_none() && self.client_cert.is_none() && self.client_key.is_none()
+        self.ca_file.is_none()
+            && self.client_cert.is_none()
+            && self.client_key.is_none()
+            && self.kx_policy.is_none()
     }
 
     /// Require the client certificate and private key to be set together.
@@ -353,7 +363,8 @@ fn build_tls_config_with(
         _ => None,
     };
     let roots = build_root_store_with_ca(extra, options.ca_file.as_deref())?;
-    let provider = rustls_rustcrypto::provider();
+    let policy = effective_kx_policy(options)?;
+    let provider = crate::tls_pq::provider_for_policy(policy);
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| VaultError::Corrupt(format!("TLS client config: {error}")))?
@@ -375,6 +386,13 @@ fn build_tls_config_with(
         None => builder.with_no_client_auth(),
     };
     Ok(Arc::new(config))
+}
+
+fn effective_kx_policy(options: &ClientTlsOptions) -> Result<crate::tls_pq::TlsKxPolicy> {
+    match options.kx_policy {
+        Some(policy) => Ok(policy),
+        None => crate::tls_pq::TlsKxPolicy::resolve(None),
+    }
 }
 
 fn tls_for_endpoint(
@@ -511,6 +529,9 @@ pub struct HttpClient {
     tls: Option<Arc<ClientConfig>>,
     /// Client TLS options last applied to this client.
     tls_options: ClientTlsOptions,
+    /// Key-exchange group negotiated on the most recent TLS connection
+    /// (negotiation reporting; `None` before the first handshake).
+    last_negotiated_kx: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -565,6 +586,7 @@ impl HttpClient {
             timeout: HTTP_TIMEOUT,
             tls: tls_config,
             tls_options: tls.clone(),
+            last_negotiated_kx: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -579,6 +601,17 @@ impl HttpClient {
         self.tls = tls_for_endpoint(&self.endpoint, tls)?;
         self.tls_options = tls.clone();
         Ok(self)
+    }
+
+    /// Key-exchange group negotiated on the most recent TLS connection
+    /// (`"X25519MLKEM768"`, `"X25519"`, ...); `None` before the first
+    /// TLS handshake or for plain HTTP clients.
+    #[must_use]
+    pub fn negotiated_kx(&self) -> Option<String> {
+        self.last_negotiated_kx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Override the connect/read/write timeout (default 60 s).
@@ -669,6 +702,15 @@ impl HttpClient {
                 format!("TLS handshake with {}: {error}", endpoint.host_header),
             ))
         })?;
+        let policy = effective_kx_policy(&self.tls_options)?;
+        let negotiated =
+            crate::tls_pq::enforce_negotiated_policy(&conn, policy).map_err(|error| {
+                VaultError::Corrupt(format!("TLS with {}: {error}", endpoint.host_header))
+            })?;
+        *self
+            .last_negotiated_kx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(negotiated);
         Ok(HttpStream::Tls(Box::new(rustls::StreamOwned::new(
             conn, tcp,
         ))))
@@ -1579,6 +1621,7 @@ mod tests {
             ca_file: Some(ca.clone()),
             client_cert: Some(cert.clone()),
             client_key: Some(key.clone()),
+            kx_policy: None,
         };
         valid.validate().expect("valid TLS options");
         assert!(!valid.is_empty(), "configured options are non-empty");
