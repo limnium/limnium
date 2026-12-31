@@ -289,7 +289,8 @@ def scan_secrets(root: pathlib.Path) -> tuple[list[str], int]:
         parts = pathlib.PurePosixPath(rel).parts
         if any(part in SKIP_PATH_PARTS for part in parts):
             continue
-        if rel in {"Cargo.lock"}:
+        if rel in {"Cargo.lock", ".github/secret-scan-allowlist.json"}:
+            # The allowlist quotes the known fake literals it excuses.
             continue
         path = root / rel
         try:
