@@ -17,7 +17,7 @@ table and the nightly regression gate.
   | `config` | corpus size (MiB), incremental rounds, prune keep-latest, mutation model, logical bytes, and the `profile_compare` block (`corpus_mb`, `incr_rounds`, `profiles`) for the #273 profile-comparison rows |
   | `hardware` | platform, machine, CPU count, memory, CPU model |
   | `tools` | tool versions for the vault benchmark and squashfs harness |
-  | `rows` | one object per measured operation: `tool`, `op`, `wall_s`, `cpu_s`, `uploaded_bytes`, `total_bytes`, `notes`, `measured`, `skipped`. Profile-comparison rows use `tool` values `limnium[<profile>]` (e.g. `limnium[balanced]`, `limnium[archive]`) so the regression gate — which filters `tool == "limnium"` — never mixes them into the default-profile phases |
+  | `rows` | one object per measured operation: `tool`, `op`, `wall_s`, `cpu_s`, `peak_rss_bytes` (per-child peak RSS where POSIX `wait4` reports it; absent in older baselines), `uploaded_bytes`, `total_bytes`, `notes`, `measured`, `skipped`. Profile-comparison rows use `tool` values `limnium[<profile>]` (e.g. `limnium[balanced]`, `limnium[archive]`), and the encryption-overhead phase uses `limnium[encrypted]`, so the regression gate — which filters `tool == "limnium"` — never mixes them into the default-profile baseline phases |
   | `cold_restore_budget` | deterministic 100-file / 10 TiB-simulated cold-restore budget harness row |
   | `squashfs_amp` | squashfs amplification harness rows/versions |
   | `skipped` | every tool or harness that was absent or failed (never fabricated) |
@@ -166,3 +166,17 @@ drops re-upload more on small updates (1.32 MiB vs 571 KiB across two
 rounds). That is the measured trade-off behind keeping the active tier
 on `balanced` and using `archive` only for archive-tier / cold
 snapshots; see `docs/retention-tiers.md`.
+
+
+## Public scorecard
+
+[`bench/SCORECARD.md`](../SCORECARD.md) and
+[`bench/scorecard.json`](../scorecard.json) are generated deterministically
+from these committed results by `python3 bench/scorecard.py` (checked by
+`bench/scorecard.py --check` in `.github/workflows/trust.yml`). The
+scorecard reports dedup/compression ratio, incremental transfer, restore
+latency, CPU, peak RSS, encryption overhead (`limnium[encrypted]`),
+tiering profiles, competitor rows (with the source file and an explicit
+different-run warning when applicable), same-run verdicts only, skipped
+tools, and honest `not_measured` markers. Methodology and the quarterly
+refresh checklist: [`docs/trust/benchmark-methodology.md`](../../docs/trust/benchmark-methodology.md).
