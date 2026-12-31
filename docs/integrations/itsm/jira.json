@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "jira-ops",
+      "kind": "jira",
+      "endpoint": "https://acme.atlassian.net",
+      "enabled": true,
+      "credential_ref": "env:JIRA_CREDENTIALS",
+      "project": "OPS",
+      "issue_type": "Incident",
+      "title_template": "[{{severity}}] {{action}} — {{resource}}",
+      "body_template": "Tenant: {{tenant}}\nActor: {{actor}}\nEvent: {{event_id}}\n\n{{body}}\n\n{{details}}"
+    }
+  ]
+}

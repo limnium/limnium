@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "teams-ops",
+      "kind": "teams",
+      "endpoint_ref": "env:TEAMS_WEBHOOK_URL",
+      "enabled": true,
+      "title_template": "[{{severity}}] {{action}}",
+      "body_template": "{{resource}} — {{tenant}}\n{{body}}"
+    }
+  ]
+}

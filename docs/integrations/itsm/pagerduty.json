@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "pagerduty-ops",
+      "kind": "pagerduty",
+      "endpoint": "https://events.pagerduty.com/v2/enqueue",
+      "enabled": true,
+      "routing_key_ref": "env:PAGERDUTY_ROUTING_KEY",
+      "title_template": "[{{severity}}] {{action}} — {{resource}}",
+      "body_template": "Tenant: {{tenant}}\nActor: {{actor}}\n\n{{body}}\n\n{{details}}"
+    }
+  ]
+}

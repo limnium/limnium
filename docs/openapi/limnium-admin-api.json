@@ -1,0 +1,374 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Limnium Enterprise Admin & MSP Control Plane API",
+    "version": "1.0.0",
+    "description": "REST API for the Limnium enterprise administration and MSP multi-tenant control plane (#303): SSO (OIDC/SAML), SCIM 2.0, RBAC checks, dual-control approvals and break-glass, audit logs, SIEM/ITSM integrations, tenant quotas/metering/billing, and white-label portals. Tenant isolation is enforced server-side from the credential scope; cross-tenant requests are refused with 403 cross_tenant.",
+    "license": { "name": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0" }
+  },
+  "servers": [{ "url": "http://127.0.0.1:7879", "description": "Local admin control plane" }],
+  "security": [{ "bearerAuth": [] }],
+  "tags": [
+    { "name": "Auth", "description": "OIDC/SAML SSO, MFA, logout" },
+    { "name": "Identity", "description": "API keys and sessions" },
+    { "name": "SCIM", "description": "SCIM 2.0 provisioning" },
+    { "name": "RBAC", "description": "Roles and permission simulation" },
+    { "name": "Approvals", "description": "Dual-control approvals and break-glass" },
+    { "name": "Audit", "description": "Hash-chained audit log" },
+    { "name": "Integrations", "description": "SIEM, ITSM/chat, tickets" },
+    { "name": "MSP", "description": "Tenants, quotas, metering, billing, portals" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "lmk_ API key or lms_ session token" }
+    },
+    "parameters": {
+      "Tenant": { "name": "tenant", "in": "path", "required": true, "schema": { "type": "string" }, "description": "Tenant id." },
+      "Id": { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+      "Name": { "name": "name", "in": "path", "required": true, "schema": { "type": "string" } },
+      "Period": { "name": "period", "in": "query", "required": false, "schema": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$" }, "description": "UTC billing/usage period (YYYY-MM); defaults to the current period." },
+      "Format": { "name": "format", "in": "query", "required": false, "schema": { "type": "string", "enum": ["json", "csv"] } }
+    },
+    "responses": {
+      "Unauthorized": { "description": "Missing, invalid, expired, or revoked credential.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Forbidden": { "description": "RBAC denial, missing MFA, or cross-tenant access.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotFound": { "description": "Resource not found.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "RateLimited": { "description": "Request rate limit or quota exceeded.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "ScimError": { "description": "SCIM 2.0 error payload.", "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimError" } } } }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["ok", "error", "message"],
+        "properties": {
+          "ok": { "type": "boolean", "const": false },
+          "error": { "type": "string", "examples": ["unauthorized", "forbidden", "mfa_required", "cross_tenant", "quota_exceeded", "rate_limited", "dual_control_required", "tenant_inactive"] },
+          "message": { "type": "string" },
+          "action": { "type": "string" },
+          "mfa_required": { "type": "boolean" },
+          "mfa_satisfied": { "type": "boolean" },
+          "metric": { "type": ["string", "null"] },
+          "used": { "type": "integer" },
+          "limit": { "type": ["integer", "null"] },
+          "retry_after_secs": { "type": "integer" }
+        }
+      },
+      "ScimError": {
+        "type": "object",
+        "required": ["schemas", "status", "detail"],
+        "properties": {
+          "schemas": { "type": "array", "items": { "type": "string", "const": "urn:ietf:params:scim:api:messages:2.0:Error" } },
+          "status": { "type": "string" },
+          "scimType": { "type": "string", "examples": ["invalidValue", "invalidFilter", "uniqueness"] },
+          "detail": { "type": "string" }
+        }
+      },
+      "AuthzRequest": {
+        "type": "object",
+        "required": ["action"],
+        "properties": {
+          "action": { "type": "string", "description": "RBAC action (read, restore, backup, write, delete, export, audit-read, tenant-manage, quota-manage, billing-read, usage-read, api-key-manage, session-revoke, approval-approve, break-glass, siem-manage, itsm-manage, scim-manage, authz-check, portal-read, meter-write)." },
+          "tenant": { "type": "string" },
+          "vault": { "type": "string" },
+          "path": { "type": "string" },
+          "snapshot": { "type": "integer" },
+          "source": { "type": "string" },
+          "tier": { "type": "string", "enum": ["hot", "warm", "cold", "deep"] },
+          "principal": { "type": "string", "description": "Simulate a SCIM userName in the tenant." },
+          "mfa_verified": { "type": "boolean" }
+        }
+      },
+      "AuthzDecision": {
+        "type": "object",
+        "required": ["allowed", "principal", "action", "evaluated_roles", "mfa_required", "mfa_satisfied", "would_allow_with_mfa", "reason"],
+        "properties": {
+          "allowed": { "type": "boolean" },
+          "principal": { "type": "string" },
+          "action": { "type": "string" },
+          "tenant": { "type": "string" },
+          "evaluated_roles": { "type": "array", "items": { "type": "string" } },
+          "matched_role": { "type": "string" },
+          "matched_rule": { "type": "integer" },
+          "denied_by_role": { "type": "string" },
+          "mfa_required": { "type": "boolean" },
+          "mfa_satisfied": { "type": "boolean" },
+          "would_allow_with_mfa": { "type": "boolean" },
+          "reason": { "type": "string" }
+        }
+      },
+      "SsoLoginResult": {
+        "type": "object",
+        "required": ["session_token", "session_id", "expires_ms", "principal", "email", "name", "roles", "groups", "mfa_required", "mfa_verified", "created"],
+        "properties": {
+          "session_token": { "type": "string", "description": "lms_ bearer token; shown once." },
+          "session_id": { "type": "string" },
+          "expires_ms": { "type": "integer" },
+          "principal": { "type": "string" },
+          "email": { "type": "string" },
+          "name": { "type": "string" },
+          "tenant": { "type": "string" },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "mfa_required": { "type": "boolean" },
+          "mfa_verified": { "type": "boolean" },
+          "created": { "type": "boolean" }
+        }
+      },
+      "CreatedApiKey": {
+        "type": "object",
+        "required": ["id", "label", "token", "roles", "created_ms", "notice"],
+        "properties": {
+          "id": { "type": "string" },
+          "label": { "type": "string" },
+          "token": { "type": "string", "description": "lmk_ bearer secret; shown once and stored only as SHA-256." },
+          "tenant": { "type": ["string", "null"] },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "created_ms": { "type": "integer" },
+          "expires_ms": { "type": ["integer", "null"] },
+          "notice": { "type": "string" }
+        }
+      },
+      "ApiKeySummary": {
+        "type": "object",
+        "required": ["id", "label", "roles", "created_ms", "revoked", "expired"],
+        "properties": {
+          "id": { "type": "string" }, "label": { "type": "string" }, "tenant": { "type": ["string", "null"] },
+          "roles": { "type": "array", "items": { "type": "string" } },
+          "created_ms": { "type": "integer" }, "expires_ms": { "type": ["integer", "null"] },
+          "revoked": { "type": "boolean" }, "last_used_ms": { "type": ["integer", "null"] }, "expired": { "type": "boolean" }
+        }
+      },
+      "SessionSummary": {
+        "type": "object",
+        "required": ["id", "principal", "email", "name", "roles", "groups", "created_ms", "expires_ms", "mfa_verified", "break_glass", "revoked", "expired"],
+        "properties": {
+          "id": { "type": "string" }, "principal": { "type": "string" }, "email": { "type": "string" }, "name": { "type": "string" },
+          "tenant": { "type": ["string", "null"] }, "roles": { "type": "array", "items": { "type": "string" } },
+          "groups": { "type": "array", "items": { "type": "string" } }, "idp": { "type": ["string", "null"] },
+          "created_ms": { "type": "integer" }, "expires_ms": { "type": "integer" },
+          "mfa_verified": { "type": "boolean" }, "break_glass": { "type": "boolean" },
+          "revoked": { "type": "boolean" }, "expired": { "type": "boolean" }
+        }
+      },
+      "ScimUser": {
+        "type": "object",
+        "required": ["userName", "active"],
+        "properties": {
+          "schemas": { "type": "array", "items": { "type": "string" } },
+          "id": { "type": "string" }, "externalId": { "type": "string" }, "userName": { "type": "string" },
+          "displayName": { "type": "string" },
+          "name": { "type": "object", "properties": { "givenName": { "type": "string" }, "familyName": { "type": "string" }, "formatted": { "type": "string" } } },
+          "emails": { "type": "array", "items": { "type": "object", "properties": { "value": { "type": "string" }, "type": { "type": "string" }, "primary": { "type": "boolean" } } } },
+          "active": { "type": "boolean" },
+          "groups": { "type": "array", "items": { "type": "object" } },
+          "meta": { "type": "object", "properties": { "resourceType": { "type": "string" }, "created": { "type": "string" }, "lastModified": { "type": "string" }, "location": { "type": "string" }, "version": { "type": "string" } } }
+        }
+      },
+      "ScimGroup": {
+        "type": "object",
+        "required": ["displayName"],
+        "properties": {
+          "schemas": { "type": "array", "items": { "type": "string" } },
+          "id": { "type": "string" }, "displayName": { "type": "string" },
+          "members": { "type": "array", "items": { "type": "object", "required": ["value"], "properties": { "value": { "type": "string" }, "display": { "type": "string" }, "$ref": { "type": "string" } } } },
+          "meta": { "type": "object" }
+        }
+      },
+      "ScimPatchRequest": {
+        "type": "object",
+        "required": ["Operations"],
+        "properties": {
+          "schemas": { "type": "array", "items": { "type": "string" } },
+          "Operations": { "type": "array", "items": { "type": "object", "required": ["op"], "properties": { "op": { "type": "string", "enum": ["add", "replace", "remove"] }, "path": { "type": "string" }, "value": {} } } }
+        }
+      },
+      "ApprovalRecord": {
+        "type": "object",
+        "required": ["id", "action", "resource", "requested_by", "reason", "required_approvals", "status", "created_ms", "expires_ms"],
+        "properties": {
+          "id": { "type": "string" }, "action": { "type": "string" }, "resource": { "type": "string" },
+          "tenant": { "type": ["string", "null"] }, "requested_by": { "type": "string" }, "reason": { "type": "string" },
+          "required_approvals": { "type": "integer" }, "status": { "type": "string", "enum": ["pending", "approved", "denied", "expired"] },
+          "created_ms": { "type": "integer" }, "expires_ms": { "type": "integer" },
+          "decisions": { "type": "array", "items": { "type": "object", "properties": { "principal": { "type": "string" }, "decision": { "type": "string" }, "comment": { "type": "string" }, "ts_ms": { "type": "integer" } } } },
+          "grant_id": { "type": "string" }, "break_glass_ttl_ms": { "type": "integer" }
+        }
+      },
+      "AuditRecord": {
+        "type": "object",
+        "required": ["seq", "ts_ms", "actor", "action", "resource", "outcome", "prev_hash", "hash"],
+        "properties": {
+          "seq": { "type": "integer" }, "ts_ms": { "type": "integer" }, "tenant": { "type": ["string", "null"] },
+          "actor": { "type": "string" }, "action": { "type": "string" }, "resource": { "type": "string" },
+          "outcome": { "type": "string" }, "details": { "type": "object", "additionalProperties": { "type": "string" } },
+          "prev_hash": { "type": "string" }, "hash": { "type": "string" }
+        }
+      },
+      "SiemTarget": {
+        "type": "object",
+        "required": ["name", "kind", "endpoint"],
+        "properties": {
+          "name": { "type": "string" }, "kind": { "type": "string", "enum": ["syslog", "cef", "webhook", "otel", "file"] },
+          "endpoint": { "type": "string", "description": "udp://host:port or tcp://host:port for syslog/cef; http(s) URL for webhook/otel; file path for file." },
+          "enabled": { "type": "boolean", "default": true },
+          "min_severity": { "type": "string", "enum": ["informational", "warning", "error", "critical"], "default": "informational" },
+          "events": { "type": "array", "items": { "type": "string" }, "description": "Action patterns (exact or trailing *)." },
+          "token_ref": { "type": "string", "description": "Credential reference (env:, file:, keychain:); never a raw secret." },
+          "hmac_ref": { "type": "string" }
+        }
+      },
+      "IntegrationTarget": {
+        "type": "object",
+        "required": ["name", "kind"],
+        "properties": {
+          "name": { "type": "string" }, "kind": { "type": "string", "enum": ["servicenow", "jira", "slack", "teams", "pagerduty"] },
+          "endpoint": { "type": "string" }, "endpoint_ref": { "type": "string" }, "credential_ref": { "type": "string" },
+          "routing_key_ref": { "type": "string" }, "project": { "type": "string" }, "issue_type": { "type": "string" },
+          "table": { "type": "string" }, "channel": { "type": "string" }, "title_template": { "type": "string" },
+          "body_template": { "type": "string" }, "enabled": { "type": "boolean", "default": true }
+        }
+      },
+      "TicketRequest": {
+        "type": "object",
+        "required": ["title", "body"],
+        "properties": {
+          "ticket_kind": { "type": "string", "default": "incident" }, "title": { "type": "string" }, "body": { "type": "string" },
+          "severity": { "type": "string", "default": "warning" }, "tenant": { "type": "string" }, "actor": { "type": "string" },
+          "resource": { "type": "string" }, "action": { "type": "string" }, "outcome": { "type": "string" },
+          "event_id": { "type": "string" }, "dedup_key": { "type": "string" },
+          "details": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "Tenant": {
+        "type": "object",
+        "required": ["id", "name", "slug", "status", "vault_path", "created_ms", "updated_ms", "quotas", "billing", "branding", "legal_hold"],
+        "properties": {
+          "id": { "type": "string" }, "name": { "type": "string" }, "slug": { "type": "string" },
+          "status": { "type": "string", "enum": ["active", "suspended", "offboarded"] },
+          "vault_path": { "type": "string" }, "created_ms": { "type": "integer" }, "updated_ms": { "type": "integer" },
+          "quotas": { "type": "object", "properties": { "max_storage_bytes": { "type": ["integer", "null"] }, "max_egress_bytes_month": { "type": ["integer", "null"] }, "max_requests_day": { "type": ["integer", "null"] } } },
+          "billing": { "type": "object", "properties": { "currency": { "type": "string" }, "storage_cents_per_gb_month": { "type": "integer" }, "egress_cents_per_gb": { "type": "integer" }, "requests_cents_per_1000": { "type": "integer" }, "included_storage_bytes": { "type": "integer" }, "included_egress_bytes": { "type": "integer" }, "included_requests": { "type": "integer" } } },
+          "branding": { "type": "object", "properties": { "display_name": { "type": "string" }, "accent_color": { "type": "string" }, "logo_url": { "type": "string" }, "support_email": { "type": "string" }, "custom_domain": { "type": "string" }, "footer": { "type": "string" } } },
+          "legal_hold": { "type": "boolean" }, "hold_reason": { "type": "string" }, "offboarded_ms": { "type": "integer" },
+          "metadata": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "UsageReport": {
+        "type": "object",
+        "required": ["tenant", "period", "storage_bytes", "egress_bytes", "requests", "quota", "records"],
+        "properties": {
+          "tenant": { "type": "string" }, "period": { "type": "string" },
+          "storage_bytes": { "type": "integer" }, "egress_bytes": { "type": "integer" }, "requests": { "type": "integer" }, "records": { "type": "integer" },
+          "quota": { "type": "object" }
+        }
+      },
+      "BillingReport": {
+        "type": "object",
+        "required": ["tenant", "period", "currency", "usage", "line_items", "total_cents"],
+        "properties": {
+          "tenant": { "type": "string" }, "period": { "type": "string" }, "currency": { "type": "string" },
+          "usage": { "$ref": "#/components/schemas/UsageReport" },
+          "line_items": { "type": "array", "items": { "type": "object", "required": ["metric", "description", "quantity", "included", "billable", "unit", "rate_cents", "amount_cents"], "properties": { "metric": { "type": "string" }, "description": { "type": "string" }, "quantity": { "type": "integer" }, "included": { "type": "integer" }, "billable": { "type": "integer" }, "unit": { "type": "string" }, "rate_cents": { "type": "integer" }, "amount_cents": { "type": "integer" } } } },
+          "total_cents": { "type": "integer" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": { "get": { "tags": ["Auth"], "security": [], "summary": "Health check", "responses": { "200": { "description": "OK" } } } },
+    "/api/v1/openapi.json": { "get": { "tags": ["Auth"], "security": [], "summary": "This OpenAPI document", "responses": { "200": { "description": "OpenAPI 3.1 JSON" } } } },
+    "/metrics": { "get": { "tags": ["Audit"], "security": [{ "bearerAuth": [] }], "summary": "Opt-in loopback-only Prometheus metrics", "description": "Disabled unless admin settings enable metrics; the server refuses to bind a non-loopback address when enabled. Optional bearer token via metrics.token_ref.", "responses": { "200": { "description": "Prometheus text exposition format" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/portal/{tenant}": { "get": { "tags": ["MSP"], "security": [], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "White-label restore portal HTML for a tenant", "responses": { "200": { "description": "HTML" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/api/v1/portal/{tenant}/branding": { "get": { "tags": ["MSP"], "security": [], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Public tenant branding", "responses": { "200": { "description": "Branding JSON" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/api/v1/auth/idps": { "get": { "tags": ["Auth"], "security": [], "summary": "List configured identity providers (no secrets)", "responses": { "200": { "description": "IdP list" } } } },
+    "/api/v1/auth/oidc/{idp}/login": { "get": { "tags": ["Auth"], "security": [], "parameters": [{ "name": "idp", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "redirect_uri", "in": "query", "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["redirect", "json"] } }], "summary": "Start OIDC authorization-code login (302 redirect or JSON)", "responses": { "200": { "description": "OIDC login start (format=json)" }, "302": { "description": "Redirect to the IdP authorization endpoint" }, "404": { "$ref": "#/components/responses/NotFound" } } } },
+    "/api/v1/auth/oidc/{idp}/callback": { "post": { "tags": ["Auth"], "security": [], "parameters": [{ "name": "idp", "in": "path", "required": true, "schema": { "type": "string" } }], "summary": "Complete OIDC login with code + state", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["code", "state"], "properties": { "code": { "type": "string" }, "state": { "type": "string" } } } } } }, "responses": { "200": { "description": "Session created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SsoLoginResult" } } } }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/api/v1/auth/saml/{idp}/login": { "get": { "tags": ["Auth"], "security": [], "parameters": [{ "name": "idp", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "acs_url", "in": "query", "schema": { "type": "string" } }, { "name": "format", "in": "query", "schema": { "type": "string", "enum": ["redirect", "json"] } }], "summary": "Start SAML HTTP-Redirect AuthnRequest login", "responses": { "200": { "description": "SAML login start (format=json)" }, "302": { "description": "Redirect to the IdP SSO endpoint" } } } },
+    "/api/v1/auth/saml/{idp}/metadata": { "get": { "tags": ["Auth"], "security": [], "parameters": [{ "name": "idp", "in": "path", "required": true, "schema": { "type": "string" } }, { "name": "acs_url", "in": "query", "schema": { "type": "string" } }], "summary": "Service provider SAML metadata XML", "responses": { "200": { "description": "XML" } } } },
+    "/api/v1/auth/saml/{idp}/acs": { "post": { "tags": ["Auth"], "security": [], "parameters": [{ "name": "idp", "in": "path", "required": true, "schema": { "type": "string" } }], "summary": "SAML Assertion Consumer Service (form POST or JSON)", "requestBody": { "required": true, "content": { "application/x-www-form-urlencoded": { "schema": { "type": "object", "required": ["SAMLResponse", "RelayState"], "properties": { "SAMLResponse": { "type": "string", "description": "Base64 XML response" }, "RelayState": { "type": "string" } } } }, "application/json": { "schema": { "type": "object", "required": ["SAMLResponse", "RelayState"] } } } }, "responses": { "200": { "description": "Session created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SsoLoginResult" } } } } } } },
+    "/api/v1/auth/mfa/verify": { "post": { "tags": ["Auth"], "summary": "Verify TOTP for the current session", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["code"], "properties": { "code": { "type": "string" } } } } } }, "responses": { "200": { "description": "MFA verified" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/api/v1/auth/logout": { "post": { "tags": ["Auth"], "summary": "Revoke the current session", "responses": { "200": { "description": "Revoked" } } } },
+    "/api/v1/me": { "get": { "tags": ["Identity"], "summary": "Current principal and permission matrix", "responses": { "200": { "description": "Principal + permissions" }, "401": { "$ref": "#/components/responses/Unauthorized" } } } },
+    "/api/v1/api-keys": {
+      "get": { "tags": ["Identity"], "summary": "List API keys (metadata only)", "responses": { "200": { "description": "api_keys", "content": { "application/json": { "schema": { "type": "object", "properties": { "api_keys": { "type": "array", "items": { "$ref": "#/components/schemas/ApiKeySummary" } } } } } } } } },
+      "post": { "tags": ["Identity"], "summary": "Create an API key (secret shown once)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["label", "roles"], "properties": { "label": { "type": "string" }, "roles": { "type": "array", "items": { "type": "string" } }, "tenant": { "type": "string" }, "expires_in_ms": { "type": "integer" } } } } } }, "responses": { "201": { "description": "Created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreatedApiKey" } } } } } }
+    },
+    "/api/v1/api-keys/{id}": { "delete": { "tags": ["Identity"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Revoke an API key", "responses": { "200": { "description": "Revoked", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiKeySummary" } } } } } } },
+    "/api/v1/sessions": { "get": { "tags": ["Identity"], "summary": "List sessions (metadata only)", "responses": { "200": { "description": "sessions" } } } },
+    "/api/v1/sessions/{id}": { "delete": { "tags": ["Identity"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Revoke a session", "responses": { "200": { "description": "Revoked" } } } },
+    "/scim/v2/Users": {
+      "get": { "tags": ["SCIM"], "summary": "List/filter SCIM users", "parameters": [{ "name": "filter", "in": "query", "schema": { "type": "string" } }, { "name": "startIndex", "in": "query", "schema": { "type": "integer" } }, { "name": "count", "in": "query", "schema": { "type": "integer" } }], "responses": { "200": { "description": "SCIM ListResponse", "content": { "application/scim+json": { "schema": { "type": "object" } } } }, "400": { "$ref": "#/components/responses/ScimError" } } },
+      "post": { "tags": ["SCIM"], "summary": "Create a SCIM user", "requestBody": { "required": true, "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimUser" } } } }, "responses": { "201": { "description": "Created", "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimUser" } } } }, "409": { "$ref": "#/components/responses/ScimError" } } }
+    },
+    "/scim/v2/Users/{id}": {
+      "get": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Get a SCIM user", "responses": { "200": { "description": "User" }, "404": { "$ref": "#/components/responses/ScimError" } } },
+      "put": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Replace a SCIM user", "requestBody": { "required": true, "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimUser" } } } }, "responses": { "200": { "description": "Replaced" } } },
+      "patch": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "PATCH a SCIM user", "requestBody": { "required": true, "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimPatchRequest" } } } }, "responses": { "200": { "description": "Patched" } } },
+      "delete": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Delete a SCIM user", "responses": { "204": { "description": "Deleted" }, "404": { "$ref": "#/components/responses/ScimError" } } }
+    },
+    "/scim/v2/Groups": {
+      "get": { "tags": ["SCIM"], "summary": "List/filter SCIM groups", "responses": { "200": { "description": "SCIM ListResponse" } } },
+      "post": { "tags": ["SCIM"], "summary": "Create a SCIM group", "requestBody": { "required": true, "content": { "application/scim+json": { "schema": { "$ref": "#/components/schemas/ScimGroup" } } } }, "responses": { "201": { "description": "Created" } } }
+    },
+    "/scim/v2/Groups/{id}": {
+      "get": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Get a SCIM group", "responses": { "200": { "description": "Group" } } },
+      "put": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Replace a SCIM group", "responses": { "200": { "description": "Replaced" } } },
+      "patch": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "PATCH a SCIM group", "responses": { "200": { "description": "Patched" } } },
+      "delete": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Delete a SCIM group", "responses": { "204": { "description": "Deleted" } } }
+    },
+    "/api/v1/tenants/{tenant}/scim/v2/{resource}": { "get": { "tags": ["SCIM"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }, { "name": "resource", "in": "path", "required": true, "schema": { "type": "string", "enum": ["Users", "Groups"] } }], "summary": "Tenant-addressed SCIM collection for MSP root credentials", "responses": { "200": { "description": "SCIM ListResponse" } } } },
+    "/api/v1/roles": { "get": { "tags": ["RBAC"], "summary": "List role definitions", "responses": { "200": { "description": "roles" } } } },
+    "/api/v1/authz/check": { "post": { "tags": ["RBAC"], "summary": "Check or simulate one permission decision", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthzRequest" } } } }, "responses": { "200": { "description": "Decision", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AuthzDecision" } } } } } } },
+    "/api/v1/approvals": {
+      "get": { "tags": ["Approvals"], "summary": "List approval requests", "parameters": [{ "name": "status", "in": "query", "schema": { "type": "string", "enum": ["pending", "approved", "denied", "expired"] } }], "responses": { "200": { "description": "approvals" } } },
+      "post": { "tags": ["Approvals"], "summary": "Request a dual-control approval", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["action", "resource", "reason"], "properties": { "action": { "type": "string" }, "resource": { "type": "string" }, "tenant": { "type": "string" }, "reason": { "type": "string" }, "required_approvals": { "type": "integer" } } } } } }, "responses": { "201": { "description": "Created", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApprovalRecord" } } } } } }
+    },
+    "/api/v1/approvals/{id}/approve": { "post": { "tags": ["Approvals"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Approve a pending request (self-approval refused)", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "comment": { "type": "string" } } } } } }, "responses": { "200": { "description": "Approval updated", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApprovalRecord" } } } }, "409": { "description": "Policy refused (self-approval, duplicate, expired)" } } } },
+    "/api/v1/approvals/{id}/deny": { "post": { "tags": ["Approvals"], "parameters": [{ "$ref": "#/components/parameters/Id" }], "summary": "Deny a pending request", "responses": { "200": { "description": "Denied" } } } },
+    "/api/v1/break-glass": {
+      "get": { "tags": ["Approvals"], "summary": "List active break-glass grants for the caller", "responses": { "200": { "description": "grants" } } },
+      "post": { "tags": ["Approvals"], "summary": "Request break-glass elevated access", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["reason"], "properties": { "reason": { "type": "string" }, "tenant": { "type": "string" } } } } } }, "responses": { "201": { "description": "Approval request created" } } }
+    },
+    "/api/v1/break-glass/redeem": { "post": { "tags": ["Approvals"], "summary": "Redeem an approved break-glass grant for an elevated session", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["approval_id"], "properties": { "approval_id": { "type": "string" } } } } } }, "responses": { "201": { "description": "Elevated session token" }, "403": { "$ref": "#/components/responses/Forbidden" } } } },
+    "/api/v1/break-glass/{grant_id}/revoke": { "post": { "tags": ["Approvals"], "parameters": [{ "name": "grant_id", "in": "path", "required": true, "schema": { "type": "string" } }], "summary": "Revoke a break-glass grant", "responses": { "200": { "description": "Revoked" } } } },
+    "/api/v1/audit": { "get": { "tags": ["Audit"], "summary": "Query the hash-chained audit log", "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer" } }, { "name": "action", "in": "query", "schema": { "type": "string" } }, { "name": "tenant", "in": "query", "schema": { "type": "string" } }, { "name": "actor", "in": "query", "schema": { "type": "string" } }, { "name": "outcome", "in": "query", "schema": { "type": "string" } }, { "name": "since_ms", "in": "query", "schema": { "type": "integer" } }], "responses": { "200": { "description": "records", "content": { "application/json": { "schema": { "type": "object", "properties": { "records": { "type": "array", "items": { "$ref": "#/components/schemas/AuditRecord" } } } } } } } } } },
+    "/api/v1/audit/verify": { "get": { "tags": ["Audit"], "summary": "Verify the audit hash chain (MSP root only)", "responses": { "200": { "description": "AuditVerification" } } } },
+    "/api/v1/siem": {
+      "get": { "tags": ["Integrations"], "summary": "List SIEM targets (MSP root only)", "responses": { "200": { "description": "targets" } } },
+      "post": { "tags": ["Integrations"], "summary": "Add or replace a SIEM target", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SiemTarget" } } } }, "responses": { "201": { "description": "Saved" } } }
+    },
+    "/api/v1/siem/flush": { "post": { "tags": ["Integrations"], "summary": "Flush due SIEM/ITSM deliveries", "responses": { "200": { "description": "FlushReport" } } } },
+    "/api/v1/siem/{name}/test": { "post": { "tags": ["Integrations"], "parameters": [{ "$ref": "#/components/parameters/Name" }], "summary": "Send a test event to a SIEM target", "responses": { "200": { "description": "Delivered" } } } },
+    "/api/v1/siem/{name}": { "delete": { "tags": ["Integrations"], "parameters": [{ "$ref": "#/components/parameters/Name" }], "summary": "Remove a SIEM target", "responses": { "200": { "description": "Removed" } } } },
+    "/api/v1/integrations": {
+      "get": { "tags": ["Integrations"], "summary": "List ITSM/chat integrations (redacted endpoints)", "responses": { "200": { "description": "targets" } } },
+      "post": { "tags": ["Integrations"], "summary": "Add or replace an ITSM/chat integration", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IntegrationTarget" } } } }, "responses": { "201": { "description": "Saved" } } }
+    },
+    "/api/v1/integrations/flush": { "post": { "tags": ["Integrations"], "summary": "Flush due deliveries", "responses": { "200": { "description": "FlushReport" } } } },
+    "/api/v1/integrations/{name}/test": { "post": { "tags": ["Integrations"], "parameters": [{ "$ref": "#/components/parameters/Name" }], "summary": "Send a test ticket/notification", "responses": { "200": { "description": "Delivered" } } } },
+    "/api/v1/integrations/{name}": { "delete": { "tags": ["Integrations"], "parameters": [{ "$ref": "#/components/parameters/Name" }], "summary": "Remove an integration", "responses": { "200": { "description": "Removed" } } } },
+    "/api/v1/tickets": { "post": { "tags": ["Integrations"], "summary": "Create tickets / send notifications", "parameters": [{ "name": "integration", "in": "query", "schema": { "type": "string" } }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TicketRequest" } } } }, "responses": { "201": { "description": "tickets" } } } },
+    "/api/v1/tenants": {
+      "get": { "tags": ["MSP"], "summary": "List tenants (MSP root only)", "responses": { "200": { "description": "tenants" } } },
+      "post": { "tags": ["MSP"], "summary": "Onboard a tenant (creates its vault)", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["id", "name"], "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "slug": { "type": "string" }, "quotas": { "type": "object" }, "billing": { "type": "object" }, "branding": { "type": "object" }, "metadata": { "type": "object" } } } } } }, "responses": { "201": { "description": "tenant", "content": { "application/json": { "schema": { "type": "object", "properties": { "tenant": { "$ref": "#/components/schemas/Tenant" } } } } } } } }
+    },
+    "/api/v1/tenants/{tenant}": {
+      "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Show tenant and quota status", "responses": { "200": { "description": "tenant + quota" } } },
+      "patch": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Update tenant name, quotas, billing, branding", "responses": { "200": { "description": "Updated" } } },
+      "delete": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }, { "name": "confirm", "in": "query", "required": true, "schema": { "type": "string" } }], "summary": "Delete an offboarded tenant (dual-control approval required, legal hold refused)", "responses": { "200": { "description": "Deleted" }, "403": { "$ref": "#/components/responses/Forbidden" } } }
+    },
+    "/api/v1/tenants/{tenant}/suspend": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Suspend a tenant", "responses": { "200": { "description": "Suspended" } } } },
+    "/api/v1/tenants/{tenant}/resume": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Resume a suspended tenant", "responses": { "200": { "description": "Resumed" } } } },
+    "/api/v1/tenants/{tenant}/offboard": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Offboard a tenant and revoke its sessions", "responses": { "200": { "description": "Offboarded" } } } },
+    "/api/v1/tenants/{tenant}/hold": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Set or clear a legal hold", "responses": { "200": { "description": "Updated" } } } },
+    "/api/v1/tenants/{tenant}/export": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Export tenant metadata, usage, billing, and vault files as a deterministic TAR", "responses": { "200": { "description": "TenantExportReport" } } } },
+    "/api/v1/tenants/{tenant}/usage": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }, { "$ref": "#/components/parameters/Period" }, { "$ref": "#/components/parameters/Format" }], "summary": "Usage report (JSON or CSV)", "responses": { "200": { "description": "UsageReport", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/UsageReport" } } } } } } },
+    "/api/v1/tenants/{tenant}/usage/refresh": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Record a storage gauge from the actual tenant vault size", "responses": { "200": { "description": "storage_bytes" } } } },
+    "/api/v1/tenants/{tenant}/billing": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }, { "$ref": "#/components/parameters/Period" }, { "$ref": "#/components/parameters/Format" }], "summary": "Billing report (integer cents; JSON or CSV)", "responses": { "200": { "description": "BillingReport", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BillingReport" } } } } } } },
+    "/api/v1/tenants/{tenant}/quota": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Quota status", "responses": { "200": { "description": "QuotaStatus" } } } },
+    "/api/v1/tenants/{tenant}/meter": { "post": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Record a metering event", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["metric", "amount"], "properties": { "metric": { "type": "string", "enum": ["storage_bytes", "egress_bytes", "requests"] }, "amount": { "type": "integer" }, "resource": { "type": "string" } } } } } }, "responses": { "201": { "description": "Recorded" } } } },
+    "/api/v1/tenants/{tenant}/branding": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "Tenant branding", "responses": { "200": { "description": "Branding" } } } },
+    "/api/v1/tenants/{tenant}/vault/snapshots": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }], "summary": "List snapshots in the tenant vault", "responses": { "200": { "description": "snapshots" } } } },
+    "/api/v1/tenants/{tenant}/vault/file": { "get": { "tags": ["MSP"], "parameters": [{ "$ref": "#/components/parameters/Tenant" }, { "name": "seq", "in": "query", "required": true, "schema": { "type": "integer" } }, { "name": "path", "in": "query", "required": true, "schema": { "type": "string" } }], "summary": "Download a file from the tenant vault (metered egress; quota enforced)", "responses": { "200": { "description": "File bytes", "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } } }, "403": { "$ref": "#/components/responses/Forbidden" }, "429": { "$ref": "#/components/responses/RateLimited" } } } }
+  }
+}

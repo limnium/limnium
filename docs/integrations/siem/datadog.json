@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "datadog-logs",
+      "kind": "webhook",
+      "endpoint": "https://http-intake.logs.datadoghq.com/api/v2/logs",
+      "enabled": true,
+      "min_severity": "warning",
+      "events": ["auth.*", "authz.*", "tenant.*", "api_key.*"],
+      "token_ref": "env:DATADOG_API_KEY",
+      "token_header": "DD-API-KEY",
+      "token_prefix": ""
+    }
+  ]
+}

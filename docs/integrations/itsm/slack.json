@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "slack-ops",
+      "kind": "slack",
+      "endpoint_ref": "env:SLACK_WEBHOOK_URL",
+      "enabled": true,
+      "channel": "#ops-alerts",
+      "title_template": "[{{severity}}] {{action}}",
+      "body_template": "{{resource}} — {{tenant}}\n{{body}}"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "snow-incidents",
+      "kind": "servicenow",
+      "endpoint": "https://acme.service-now.com",
+      "enabled": true,
+      "credential_ref": "env:SERVICENOW_CREDENTIALS",
+      "table": "incident",
+      "title_template": "[{{severity}}] {{action}} on {{resource}}",
+      "body_template": "Tenant: {{tenant}}\nActor: {{actor}}\n\n{{body}}\n\n{{details}}"
+    }
+  ]
+}

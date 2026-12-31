@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "name": "splunk-hec",
+      "kind": "webhook",
+      "endpoint": "https://splunk.example.com:8088/services/collector/event",
+      "enabled": true,
+      "min_severity": "warning",
+      "events": ["auth.*", "authz.*", "tenant.*", "approval.*", "break_glass.*"],
+      "token_ref": "env:SPLUNK_HEC_TOKEN",
+      "token_header": "Authorization",
+      "token_prefix": "Splunk "
+    }
+  ]
+}

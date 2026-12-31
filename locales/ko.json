@@ -265,6 +265,8 @@
     "cli.cmd.residency.about": "데이터 레지던시 및 주권 정책: 적용, 표시, 확인, 보고, 검증 (#295).",
     "cli.cmd.dsr.about": "데이터 주체 요청 / eDiscovery: 스냅샷 검색·내보내기·삭제·검증 및 감사 원장 (#295).",
     "cli.cmd.companion.about": "모바일 컴패니언: 페어링, 알림 센터, 대기 중인 작업 승인 (#305)",
-    "cli.cmd.plugin.about": "플러그인/훅 SDK: 매니페스트 검증, 플러그인 목록, JSON-RPC로 플러그인 호출 (#305)"
+    "cli.cmd.plugin.about": "플러그인/훅 SDK: 매니페스트 검증, 플러그인 목록, JSON-RPC로 플러그인 호출 (#305)",
+    "cli.cmd.admin.about": "엔터프라이즈 관리 및 MSP 멀티테넌트 제어 플레인 (#303): SSO/SCIM, RBAC, 감사, 승인/브레이크 글래스, SIEM/ITSM, 테넌트, 과금, 관리 REST API 서버",
+    "cli.cmd.authz.about": "권한 확인 및 시뮬레이션 (`authz check` / `authz simulate`)"
   }
 }

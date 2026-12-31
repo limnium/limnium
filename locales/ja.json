@@ -265,6 +265,8 @@
     "cli.cmd.residency.about": "データレジデンシーと主権ポリシー: 適用、表示、チェック、レポート、検証 (#295).",
     "cli.cmd.dsr.about": "データ主体の要求 / eDiscovery: スナップショットを検索・エクスポート・削除・検証（監査台帳付き）(#295).",
     "cli.cmd.companion.about": "モバイルコンパニオン：ペアリング、アラートセンター、保留中のアクション承認 (#305)",
-    "cli.cmd.plugin.about": "プラグイン/フック SDK：マニフェスト検証、プラグイン一覧、JSON-RPC によるプラグイン呼び出し (#305)"
+    "cli.cmd.plugin.about": "プラグイン/フック SDK：マニフェスト検証、プラグイン一覧、JSON-RPC によるプラグイン呼び出し (#305)",
+    "cli.cmd.admin.about": "エンタープライズ管理と MSP マルチテナント制御プレーン (#303): SSO/SCIM、RBAC、監査、承認/ブレークグラス、SIEM/ITSM、テナント、課金、管理 REST API サーバー",
+    "cli.cmd.authz.about": "権限チェックとシミュレーション（`authz check` / `authz simulate`）"
   }
 }
