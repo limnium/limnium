@@ -1350,10 +1350,16 @@ pub fn export_workload(
 /// Verify that every recorded workload snapshot exists in the vault and
 /// matches the recorded item paths/sizes.
 pub fn verify_workload(vault_dir: &Path, id: &str) -> VaultResult<WorkloadVerifyReport> {
+    let vault = Vault::open(vault_dir)?;
+    verify_workload_in(&vault, id)
+}
+
+/// [`verify_workload`] against an already-open vault (no second lock).
+pub fn verify_workload_in(vault: &Vault, id: &str) -> VaultResult<WorkloadVerifyReport> {
+    let vault_dir = vault.dir();
     let endpoint = configured_endpoint(vault_dir, id)?;
     let state_path = workload_dir(vault_dir, id).join(WORKLOAD_STATE_FILE);
     let state = WorkloadState::load(&state_path, id, endpoint.kind)?;
-    let vault = Vault::open(vault_dir)?;
     let snapshots: BTreeMap<u64, &crate::vault::SnapshotEntry> = vault
         .snapshots()
         .iter()

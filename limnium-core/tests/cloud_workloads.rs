@@ -19,7 +19,7 @@ use limnium_core::credentials::MemoryKeychain;
 use limnium_core::sigv4::sha256_hex;
 use limnium_core::workloads::{
     add_workload_endpoint, backup_workload_with, export_workload, inventory_workload_with,
-    preview_workload_cost_with, restore_workload_with, verify_workload, PreFailurePolicy,
+    preview_workload_cost_with, restore_workload_with, verify_workload_in, PreFailurePolicy,
     QuiescePolicy, WorkloadBackupOptions, WorkloadEndpoint, WorkloadImageFormat, WorkloadKind,
     WorkloadRestoreOptions,
 };
@@ -207,7 +207,7 @@ fn cloud_providers_inventory_preview_backup_restore_export_and_dedup() {
     assert_eq!(second.new_drops, 0, "dedup expected: {second:?}");
     assert_eq!(second.logical_bytes, first.logical_bytes);
 
-    let verified = verify_workload(&vault_dir, "aws").expect("verify");
+    let verified = verify_workload_in(&vault, "aws").expect("verify");
     assert!(verified.ok, "{verified:?}");
 
     // Azure and GCP adapters: discovery + snapshot + verified export.
@@ -692,7 +692,7 @@ fn kubernetes_namespace_backup_redaction_restore_and_apply() {
     assert!(!objects.iter().any(|object| object["kind"] == "Secret"));
     assert_eq!(mock.applied_volume_data().get("data"), Some(&volume_data));
 
-    let verified = verify_workload(&vault_dir, "k8s").expect("verify");
+    let verified = verify_workload_in(&vault, "k8s").expect("verify");
     assert!(verified.ok, "{verified:?}");
     assert_eq!(verified.items, 4);
     let _ = std::fs::remove_dir_all(&work);
