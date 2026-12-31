@@ -267,6 +267,7 @@
     "cli.cmd.companion.about": "Mobile companion pairing, alert center, and action approvals (#305)",
     "cli.cmd.plugin.about": "Plugin/hook SDK: validate manifests and invoke plugins over JSON-RPC (#305)",
     "cli.cmd.admin.about": "Enterprise administration and MSP multi-tenant control plane (#303): SSO/SCIM, RBAC, audit, approvals/break-glass, SIEM/ITSM, tenants, metering/billing, `OpenAPI`, and the admin REST API server",
-    "cli.cmd.authz.about": "Permission check and simulation (`authz check` / `authz simulate`)"
+    "cli.cmd.authz.about": "Permission check and simulation (`authz check` / `authz simulate`)",
+    "cli.cmd.classify.about": "On-device DSPM sensitive-data classification (#299): scan snapshots/sources into an encrypted, redacted inventory, inspect status, build a reproducible report, or redact text"
   }
 }

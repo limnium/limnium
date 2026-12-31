@@ -3886,6 +3886,7 @@ dependencies = [
  "png 0.18.1",
  "poly1305 0.8.0",
  "rand_core 0.6.4",
+ "regex",
  "rsa",
  "rustfft",
  "rustls",

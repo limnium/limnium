@@ -545,6 +545,7 @@ mod tests {
             content_truncated: false,
             semantic_score: None,
             extracted: None,
+            classification: Vec::new(),
         }
     }
 
@@ -891,6 +892,9 @@ mod tests {
             semantic_model: None,
             semantic_threshold: 0.0,
             semantic_scanned_files: 0,
+            classification_filter: Vec::new(),
+            classification_redacted: 0,
+            classification_blocked: 0,
         };
         let summary = search_report_summary(&report);
         assert!(summary.contains("12 hit(s)"), "{summary}");

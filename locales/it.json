@@ -267,6 +267,7 @@
     "cli.cmd.companion.about": "Compagno mobile: accoppiamento, centro avvisi e approvazioni di azioni in sospeso (#305)",
     "cli.cmd.plugin.about": "SDK di plugin e hook: convalidare manifest, elencare plugin e invocarli tramite JSON-RPC (#305)",
     "cli.cmd.admin.about": "Amministrazione aziendale e piano di controllo multi-tenant MSP (#303): SSO/SCIM, RBAC, audit, approvazioni/break-glass, SIEM/ITSM, tenant, fatturazione e server API REST di amministrazione",
-    "cli.cmd.authz.about": "Verifica e simulazione delle autorizzazioni (`authz check` / `authz simulate`)"
+    "cli.cmd.authz.about": "Verifica e simulazione delle autorizzazioni (`authz check` / `authz simulate`)",
+    "cli.cmd.classify.about": "Classificazione DSPM on-device dei dati sensibili (#299): analizzare snapshot/sorgenti in un inventario cifrato e oscurato, controllare lo stato, produrre un rapporto riproducibile o oscurare testo"
   }
 }

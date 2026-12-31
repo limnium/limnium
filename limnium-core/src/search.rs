@@ -226,6 +226,11 @@ pub struct SearchQuery {
     pub semantic_threshold: Option<f32>,
     /// Disable [`DEFAULT_CONTENT_EXCLUDES`] for content search.
     pub include_secrets: bool,
+    /// Classification filter (#299): category or rule names matched
+    /// against the sealed classification index (`find --classification`).
+    /// Empty = no classification filter.
+    #[serde(default)]
+    pub classification: Vec<String>,
     /// Path patterns (prefix or glob) excluded from the results and from
     /// all inspection.
     pub exclude: Vec<String>,
@@ -323,6 +328,19 @@ impl SearchQuery {
                 ));
             }
         }
+        if self
+            .classification
+            .iter()
+            .any(|entry| entry.trim().is_empty())
+        {
+            return Err(VaultError::InvalidSearch(
+                "classification filter must not be empty".to_string(),
+            ));
+        }
+        if !self.classification.is_empty() {
+            crate::classify::Category::parse_list(&self.classification.join(","))
+                .map_err(|error| VaultError::InvalidSearch(error.to_string()))?;
+        }
         Ok(())
     }
 }
@@ -369,6 +387,10 @@ pub struct SearchHit {
     /// text rather than a raw payload prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extracted: Option<ExtractedKind>,
+    /// Classification tags (`category`, `rule`) recorded for this path in
+    /// the sealed classification index (#299); empty when unclassified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classification: Vec<String>,
 }
 
 /// Result of one snapshot-wide search (#113).
@@ -419,6 +441,15 @@ pub struct SearchReport {
     /// Eligible files that had an indexed vector compared to the query.
     #[serde(default)]
     pub semantic_scanned_files: usize,
+    /// Classification filter requested (`find --classification`).
+    #[serde(default)]
+    pub classification_filter: Vec<String>,
+    /// Hits whose snippets were redacted by the classification policy.
+    #[serde(default)]
+    pub classification_redacted: usize,
+    /// Hits removed because the classification policy blocks them.
+    #[serde(default)]
+    pub classification_blocked: usize,
 }
 
 /// Optional filters for [`path_history`].
@@ -542,6 +573,15 @@ fn search_vault_common_prepare(vault: &mut Vault, query: &SearchQuery) -> Result
     if vault.is_multi_host() {
         vault.refresh()?;
     }
+    if !query.classification.is_empty() {
+        let vault_dir = vault.dir().to_path_buf();
+        if crate::classify::load_index(&vault_dir)?.is_none() {
+            return Err(VaultError::InvalidSearch(
+                "classification filter needs a classification index: run `limnium classify scan` first"
+                    .to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -596,6 +636,9 @@ fn search_vault_inner(
         semantic_model: semantic.map(|engine| engine.model_name().to_string()),
         semantic_threshold,
         semantic_scanned_files: 0,
+        classification_filter: query.classification.clone(),
+        classification_redacted: 0,
+        classification_blocked: 0,
     };
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut tracks: BTreeMap<usize, BTreeMap<String, PathTrack>> = BTreeMap::new();
@@ -712,6 +755,7 @@ fn search_vault_inner(
             }
         }
     }
+    apply_classification(vault, query, &mut hits, &mut report)?;
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
@@ -1658,7 +1702,62 @@ fn finalize_run(
         content_truncated,
         semantic_score: track.semantic_score,
         extracted: track.extracted,
+        classification: Vec::new(),
     })
+}
+
+/// Apply the #299 classification filter, tags, and policy redaction/block
+/// to finished search hits.
+fn apply_classification(
+    vault: &Vault,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchHit>,
+    report: &mut SearchReport,
+) -> Result<()> {
+    let vault_dir = vault.dir();
+    let policy = crate::policy::Policy::load(vault_dir)?
+        .map(|policy| policy.classification)
+        .unwrap_or_default();
+    let need_tags = !query.classification.is_empty() || policy.enabled;
+    if !need_tags {
+        return Ok(());
+    }
+    let scope = if policy.enabled {
+        policy.categories.as_slice()
+    } else {
+        &[]
+    };
+    let tags = crate::classify::ClassificationTags::load(vault_dir, scope);
+    if !query.classification.is_empty() {
+        hits.retain(|hit| tags.matches_filter(&hit.source, &hit.path, &query.classification));
+    }
+    if policy.enabled && policy.search == crate::policy::DlpAction::Block {
+        let before = hits.len();
+        hits.retain(|hit| tags.tags_for(&hit.source, &hit.path).is_empty());
+        report.classification_blocked = before - hits.len();
+    }
+    if policy.enabled && policy.search != crate::policy::DlpAction::Allow {
+        let config = crate::classify::ClassifyConfig::load(vault_dir)?;
+        let redact = policy.search == crate::policy::DlpAction::Redact;
+        for hit in hits.iter_mut() {
+            let hit_tags = tags.tags_for(&hit.source, &hit.path);
+            hit.classification = hit_tags;
+            if redact {
+                if let Some(snippet) = &hit.snippet {
+                    let redacted = crate::classify::redact_text(snippet, &config)?;
+                    if redacted.redacted > 0 {
+                        hit.snippet = Some(redacted.text);
+                        report.classification_redacted += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for hit in hits.iter_mut() {
+            hit.classification = tags.tags_for(&hit.source, &hit.path);
+        }
+    }
+    Ok(())
 }
 
 fn history_version(

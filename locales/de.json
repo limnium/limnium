@@ -267,6 +267,7 @@
     "cli.cmd.companion.about": "Mobile Begleiter: Kopplung, Alarmzentrum und ausstehende Aktionsfreigaben (#305)",
     "cli.cmd.plugin.about": "Plugin- und Hook-SDK: Manifeste prüfen, Plugins auflisten und Plugins per JSON-RPC aufrufen (#305)",
     "cli.cmd.admin.about": "Unternehmensverwaltung und MSP-Mandanten-Kontrollzentrale (#303): SSO/SCIM, RBAC, Audit, Genehmigungen/Break-Glass, SIEM/ITSM, Mandanten, Abrechnung und Admin-REST-API-Server",
-    "cli.cmd.authz.about": "Berechtigungsprüfung und -simulation (`authz check` / `authz simulate`)"
+    "cli.cmd.authz.about": "Berechtigungsprüfung und -simulation (`authz check` / `authz simulate`)",
+    "cli.cmd.classify.about": "On-Device-DSPM-Klassifizierung sensibler Daten (#299): Snapshots/Quellen in ein verschlüsseltes, redigiertes Inventar scannen, Status prüfen, einen reproduzierbaren Bericht erstellen oder Text redigieren"
   }
 }

@@ -78,12 +78,18 @@ pub enum AlertKind {
     Anomaly,
     /// An attested restore drill breached its RTO/RPO target (#297).
     SlaBreach,
+    /// The classification engine found sensitive data in a path the
+    /// policy marks as unexpected (#299).
+    SensitiveData,
+    /// A classification policy blocked an export/share/portal/MCP
+    /// transfer of sensitive data (#299).
+    DataExfiltration,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 18] = [
+    pub const ALL: [AlertKind; 20] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -101,6 +107,8 @@ impl AlertKind {
         AlertKind::RansomwareSuspected,
         AlertKind::Anomaly,
         AlertKind::SlaBreach,
+        AlertKind::SensitiveData,
+        AlertKind::DataExfiltration,
         AlertKind::Test,
     ];
 
@@ -125,6 +133,8 @@ impl AlertKind {
             AlertKind::RansomwareSuspected => "ransomware_suspected",
             AlertKind::Anomaly => "anomaly",
             AlertKind::SlaBreach => "sla_breach",
+            AlertKind::SensitiveData => "sensitive_data",
+            AlertKind::DataExfiltration => "data_exfiltration",
             AlertKind::Test => "test",
         }
     }
@@ -150,6 +160,8 @@ impl AlertKind {
             AlertKind::RansomwareSuspected => "Ransomware suspected",
             AlertKind::Anomaly => "Backup anomaly detected",
             AlertKind::SlaBreach => "Recovery SLA breach",
+            AlertKind::SensitiveData => "Sensitive data detected",
+            AlertKind::DataExfiltration => "Data exfiltration blocked",
             AlertKind::Test => "Test alert",
         }
     }
@@ -186,6 +198,12 @@ impl AlertKind {
                 Some(AlertKind::RansomwareSuspected)
             }
             "sla_breach" | "sla" | "rto_breach" | "rpo_breach" => Some(AlertKind::SlaBreach),
+            "sensitive_data" | "sensitive" | "classification" | "dlp_scan" => {
+                Some(AlertKind::SensitiveData)
+            }
+            "data_exfiltration" | "exfiltration" | "exfil" | "dlp" | "dlp_block" => {
+                Some(AlertKind::DataExfiltration)
+            }
             "test" => Some(AlertKind::Test),
             _ => None,
         }
@@ -604,6 +622,8 @@ const fn is_failure_kind(kind: AlertKind) -> bool {
             | AlertKind::RansomwareSuspected
             | AlertKind::Anomaly
             | AlertKind::SlaBreach
+            | AlertKind::SensitiveData
+            | AlertKind::DataExfiltration
     )
 }
 
@@ -1057,6 +1077,18 @@ pub fn save_alerts(vault_dir: &Path, alerts: &[AlertRecord]) -> Result<()> {
     fs::write(&tmp, text)?;
     fs::rename(&tmp, vault_dir.join(ALERTS_FILE))?;
     Ok(())
+}
+
+/// Append one alert event to the vault's bounded alert center history
+/// (`<vault>/alerts.json`), returning the saved file result.
+///
+/// # Errors
+///
+/// Returns I/O or JSON errors from [`save_alerts`].
+pub fn record_alert_event(vault_dir: &Path, event: &AlertEvent, now_ms: u64) -> Result<()> {
+    let mut alerts = load_alerts(vault_dir);
+    push_alert(&mut alerts, event.to_record(now_ms));
+    save_alerts(vault_dir, &alerts)
 }
 
 /// Append `record` to the bounded alert history, dropping the oldest

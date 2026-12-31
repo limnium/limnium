@@ -6712,12 +6712,14 @@ impl LimniumApp {
                     | limnium_core::AlertKind::RemoteReadFailure
                     | limnium_core::AlertKind::RansomwareSuspected
                     | limnium_core::AlertKind::Anomaly
-                    | limnium_core::AlertKind::SlaBreach => theme::danger(),
+                    | limnium_core::AlertKind::SlaBreach
+                    | limnium_core::AlertKind::DataExfiltration => theme::danger(),
                     limnium_core::AlertKind::AtRisk
                     | limnium_core::AlertKind::LowSpace
                     | limnium_core::AlertKind::DuplicatesFound
                     | limnium_core::AlertKind::HoldChange
-                    | limnium_core::AlertKind::WaitingForMedia => theme::warn(),
+                    | limnium_core::AlertKind::WaitingForMedia
+                    | limnium_core::AlertKind::SensitiveData => theme::warn(),
                     limnium_core::AlertKind::AuditAnomaly
                     | limnium_core::AlertKind::VerifyFailure
                     | limnium_core::AlertKind::PorFailure
@@ -15208,12 +15210,14 @@ impl LimniumApp {
                     | limnium_core::notify::AlertKind::RemoteReadFailure
                     | limnium_core::notify::AlertKind::RansomwareSuspected
                     | limnium_core::notify::AlertKind::Anomaly
-                    | limnium_core::notify::AlertKind::SlaBreach => theme::danger(),
+                    | limnium_core::notify::AlertKind::SlaBreach
+                    | limnium_core::notify::AlertKind::DataExfiltration => theme::danger(),
                     limnium_core::notify::AlertKind::AtRisk
                     | limnium_core::notify::AlertKind::LowSpace
                     | limnium_core::notify::AlertKind::DuplicatesFound
                     | limnium_core::notify::AlertKind::HoldChange
-                    | limnium_core::notify::AlertKind::WaitingForMedia => theme::warn(),
+                    | limnium_core::notify::AlertKind::WaitingForMedia
+                    | limnium_core::notify::AlertKind::SensitiveData => theme::warn(),
                     limnium_core::notify::AlertKind::AuditAnomaly
                     | limnium_core::notify::AlertKind::VerifyFailure
                     | limnium_core::notify::AlertKind::PorFailure

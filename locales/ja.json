@@ -267,6 +267,7 @@
     "cli.cmd.companion.about": "モバイルコンパニオン：ペアリング、アラートセンター、保留中のアクション承認 (#305)",
     "cli.cmd.plugin.about": "プラグイン/フック SDK：マニフェスト検証、プラグイン一覧、JSON-RPC によるプラグイン呼び出し (#305)",
     "cli.cmd.admin.about": "エンタープライズ管理と MSP マルチテナント制御プレーン (#303): SSO/SCIM、RBAC、監査、承認/ブレークグラス、SIEM/ITSM、テナント、課金、管理 REST API サーバー",
-    "cli.cmd.authz.about": "権限チェックとシミュレーション（`authz check` / `authz simulate`）"
+    "cli.cmd.authz.about": "権限チェックとシミュレーション（`authz check` / `authz simulate`）",
+    "cli.cmd.classify.about": "オンデバイスの DSPM 機密データ分類（#299）: スナップショット/ソースを暗号化された編集済みインベントリにスキャンし、状態を確認し、再現可能なレポートを作成するか、テキストを編集します"
   }
 }

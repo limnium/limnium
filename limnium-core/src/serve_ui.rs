@@ -456,6 +456,7 @@ fn api_search(
         report.returned = report.hits.len();
         report.truncated = false;
     }
+    dlp_apply_share_search(vault_dir, &mut report);
     let value = serde_json::to_value(&report)
         .map_err(|error| UiResponse::error(500, "Internal Server Error", error.to_string()))?;
     Ok(UiResponse::json(200, "OK", &value))
@@ -564,6 +565,12 @@ fn api_text(
             ));
         }
     };
+    let text = String::from_utf8_lossy(&dlp_apply_bytes(
+        vault_dir,
+        text.as_bytes().to_vec(),
+        &format!("seq {seq} path {path}"),
+    )?)
+    .into_owned();
     Ok(UiResponse::json(
         200,
         "OK",
@@ -576,6 +583,69 @@ fn api_text(
             "text": text
         }),
     ))
+}
+
+/// Apply the classification policy's share action to bytes leaving the
+/// browser portal / share-token downloads (`/ui/api/file`,
+/// `/ui/api/download`, `/ui/api/text`). Blocked transfers raise an
+/// exfiltration alert when configured.
+fn dlp_apply_bytes(vault_dir: &Path, bytes: Vec<u8>, label: &str) -> Result<Vec<u8>, UiResponse> {
+    let policy = crate::classify::load_policy(vault_dir).unwrap_or_default();
+    if !policy.enabled || policy.share == crate::policy::DlpAction::Allow {
+        return Ok(bytes);
+    }
+    let config = crate::classify::ClassifyConfig::load(vault_dir).map_err(vault_error)?;
+    match crate::classify::enforce_bytes(
+        &bytes,
+        policy.share,
+        &config,
+        &policy.categories,
+        "share",
+        label,
+    ) {
+        Ok((out, _hits)) => Ok(out),
+        Err(crate::VaultError::PolicyRefused(message)) => {
+            if policy.alert_on_exfiltration {
+                let _ = crate::classify::record_alert(
+                    vault_dir,
+                    crate::notify::AlertKind::DataExfiltration,
+                    &format!("share blocked by classification policy: {label}"),
+                    &[("surface".to_string(), serde_json::Value::from("share"))],
+                    crate::now_ms(),
+                );
+            }
+            Err(UiResponse::error(403, "Forbidden", message))
+        }
+        Err(error) => Err(vault_error(error)),
+    }
+}
+
+/// Apply the share action to a search report served through the portal.
+fn dlp_apply_share_search(vault_dir: &Path, report: &mut crate::search::SearchReport) {
+    let policy = crate::classify::load_policy(vault_dir).unwrap_or_default();
+    if !policy.enabled || policy.share == crate::policy::DlpAction::Allow {
+        return;
+    }
+    let tags = crate::classify::ClassificationTags::load(vault_dir, &policy.categories);
+    if policy.share == crate::policy::DlpAction::Block {
+        report
+            .hits
+            .retain(|hit| tags.tags_for(&hit.source, &hit.path).is_empty());
+        report.total_hits = report.hits.len();
+        report.returned = report.hits.len();
+        report.truncated = false;
+    } else if let Ok(config) = crate::classify::ClassifyConfig::load(vault_dir) {
+        for hit in &mut report.hits {
+            if let Some(snippet) = &hit.snippet {
+                if let Ok(redacted) = crate::classify::redact_text(snippet, &config) {
+                    if redacted.redacted > 0 {
+                        hit.snippet = Some(redacted.text);
+                        report.classification_redacted += 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn safe_name(text: &str) -> String {
@@ -696,6 +766,7 @@ fn api_file(
     let mut vault = open_vault(vault_dir, metadata_key)?;
     let mut bytes = Vec::new();
     vault.cat(seq, &subpath, &mut bytes).map_err(vault_error)?;
+    let bytes = dlp_apply_bytes(vault_dir, bytes, &format!("seq {seq} path {subpath}"))?;
     let length = bytes.len() as u64;
     audit_download(vault_dir, host, seq, &subpath, "file", 1, length)
         .map_err(|error| audit_failed(vault_dir, &error))?;
@@ -810,6 +881,7 @@ fn api_download(
         vault
             .cat(seq, source_path, &mut bytes)
             .map_err(vault_error)?;
+        let bytes = dlp_apply_bytes(vault_dir, bytes, &format!("seq {seq} path {source_path}"))?;
         contents.push((name.clone(), bytes));
     }
     let (archive, content_type) = if format == "zip" {

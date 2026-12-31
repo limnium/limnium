@@ -265,6 +265,22 @@ pub struct DrillEvidence {
     pub signed_runs: usize,
 }
 
+/// Sensitive-data classification evidence (#299): sealed inventory
+/// state, findings, unexpected-path hits, and DLP block alerts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassificationEvidence {
+    pub policy_enabled: bool,
+    pub index_present: bool,
+    pub state: String,
+    #[serde(default)]
+    pub generated_ms: Option<u64>,
+    pub findings: u64,
+    pub files_with_findings: u64,
+    pub unexpected_paths: u64,
+    pub newly_exposed: u64,
+    pub exfiltration_alerts: u64,
+}
+
 /// Everything the checks were derived from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ComplianceEvidence {
@@ -275,6 +291,8 @@ pub struct ComplianceEvidence {
     pub integrity: IntegrityEvidence,
     #[serde(default)]
     pub recovery: DrillEvidence,
+    #[serde(default)]
+    pub classification: ClassificationEvidence,
 }
 
 /// A signed compliance report document.
@@ -357,6 +375,7 @@ pub fn build_report(
     let holds = holds_evidence(vault_dir, &head.snapshots)?;
     let integrity = integrity_evidence(vault_dir, policy, now_ms, &head)?;
     let recovery = drill_evidence(vault_dir);
+    let classification = classification_evidence(vault_dir, policy);
     let evidence = ComplianceEvidence {
         policy: policy_evidence,
         snapshots,
@@ -364,6 +383,7 @@ pub fn build_report(
         holds,
         integrity,
         recovery,
+        classification,
     };
     let checks = evaluate_checks(&evidence, resolved.source);
     let overall = overall_status(&checks);
@@ -639,6 +659,36 @@ fn check(id: &str, title: &str, status: CheckStatus, detail: impl Into<String>) 
     }
 }
 
+fn classification_evidence(vault_dir: &Path, policy: &Policy) -> ClassificationEvidence {
+    let status = limnium_core::classify::status(vault_dir);
+    let index = limnium_core::classify::load_index(vault_dir).ok().flatten();
+    let exfiltration_alerts = limnium_core::notify::load_alerts(vault_dir)
+        .iter()
+        .filter(|alert| {
+            matches!(
+                alert.kind,
+                limnium_core::notify::AlertKind::DataExfiltration
+                    | limnium_core::notify::AlertKind::SensitiveData
+            )
+        })
+        .count() as u64;
+    ClassificationEvidence {
+        policy_enabled: policy.classification.enabled,
+        index_present: status.index_present,
+        state: status.state.as_str().to_string(),
+        generated_ms: status.generated_ms,
+        findings: status.findings,
+        files_with_findings: status.files_with_findings,
+        unexpected_paths: index
+            .as_ref()
+            .map_or(0, |index| index.unexpected.len() as u64),
+        newly_exposed: index
+            .as_ref()
+            .map_or(0, |index| index.newly_exposed.len() as u64),
+        exfiltration_alerts,
+    }
+}
+
 fn evaluate_checks(evidence: &ComplianceEvidence, origin: PolicyOrigin) -> Vec<ComplianceCheck> {
     let mut checks = Vec::new();
     checks.push(match origin {
@@ -726,6 +776,7 @@ fn evaluate_checks(evidence: &ComplianceEvidence, origin: PolicyOrigin) -> Vec<C
     checks.push(rpo_check(&evidence.rpo, &evidence.snapshots));
     checks.push(snapshots_signed_check(&evidence.snapshots));
     checks.push(recovery_drill_check(&evidence.recovery));
+    checks.push(classification_check(&evidence.classification));
     checks
 }
 
@@ -758,6 +809,57 @@ fn recovery_drill_check(recovery: &DrillEvidence) -> ComplianceCheck {
         check("recovery.drill", title, CheckStatus::Pass, latest)
     } else {
         check("recovery.drill", title, CheckStatus::Fail, latest)
+    }
+}
+
+fn classification_check(evidence: &ClassificationEvidence) -> ComplianceCheck {
+    let title = "Sensitive-data classification inventory is current";
+    if !evidence.index_present {
+        return if evidence.policy_enabled {
+            check(
+                "classification.inventory",
+                title,
+                CheckStatus::Warn,
+                "classification policy is enabled but no scan has run: run `limnium classify scan`",
+            )
+        } else {
+            check(
+                "classification.inventory",
+                title,
+                CheckStatus::Pass,
+                "classification is opt-in and disabled (no scan required)",
+            )
+        };
+    }
+    if !evidence.policy_enabled {
+        return check(
+            "classification.inventory",
+            title,
+            CheckStatus::Pass,
+            format!(
+                "inventory present ({} finding(s), {} file(s)); classification policy disabled",
+                evidence.findings, evidence.files_with_findings
+            ),
+        );
+    }
+    let detail = format!(
+        "state {} · {} finding(s) in {} file(s) · {} unexpected path(s) · {} newly exposed · {} DLP alert(s)",
+        evidence.state,
+        evidence.findings,
+        evidence.files_with_findings,
+        evidence.unexpected_paths,
+        evidence.newly_exposed,
+        evidence.exfiltration_alerts
+    );
+    if evidence.state == "fresh" {
+        check("classification.inventory", title, CheckStatus::Pass, detail)
+    } else {
+        check(
+            "classification.inventory",
+            title,
+            CheckStatus::Warn,
+            format!("{detail}; re-run `limnium classify scan`"),
+        )
     }
 }
 

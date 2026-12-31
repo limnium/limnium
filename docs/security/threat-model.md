@@ -960,6 +960,50 @@ CI runners.
   offsite anchor copy are checked. An unencrypted vault's export is
   unsealed at rest and says so in its README.
 
+### 8.1 Sensitive-data classification (DSPM, #299)
+
+`limnium classify` is an opt-in, on-device classification and DLP layer.
+It does not change the vault format, encryption, or snapshot trust
+boundaries; it adds a local derived inventory and policy enforcement.
+
+- **Assets**: the classification inventory (paths, categories, counts,
+  keyed fingerprints) and classification policy decisions. Matched
+  secret values are processed in memory only and are never persisted.
+- **No secret leakage**: detectors run locally (pure Rust, no network,
+  no subprocess, no telemetry). Redaction replaces every matched span
+  with `[REDACTED:<rule>]`; reports/inventory/alerts only carry counts,
+  metadata, and `[REDACTED:…]` markers. Tests scan every vault file and
+  every stdout/stderr/JSON byte for the fixture secrets.
+- **Encryption at rest**: the inventory (`classification/index.lmc`)
+  is an XChaCha20-Poly1305 JSON envelope with AAD
+  `limnium/classification/index/v1`. The key is a random 32-byte
+  device-local file (`classification/key`, `0600`). A missing/wrong
+  key or tampered envelope fails closed (`unreadable`). Because the key
+  lives beside the index on the same host, an attacker with full
+  read access to the vault directory can read the redacted inventory
+  (paths/categories/counts); they still cannot derive matched values
+  from it (only HMAC fingerprints). On encrypted/sealed vaults the
+  surrounding vault data keeps its existing protections.
+- **Fingerprints** are HMAC-SHA256 keyed by the classification key
+  over category, rule, and sorted unique values, so a stolen index
+  cannot be dictionary-attacked offline.
+- **Resource bounds**: per-file `--max-file-bytes` (default 4 MiB) and
+  total `--budget` (default 128 MiB) bound reads; binary/NUL payloads
+  are skipped; symlinks are never followed during live scans.
+- **Policy enforcement** (`policy.json` `classification`): search
+  snippets redacted or classified hits blocked; portal/share downloads
+  (`/ui/api/*`) redacted or `403`; raw air-gap exports refused when
+  matching findings exist (cannot be redacted safely); MCP/agent reads
+  redacted or refused. Blocks raise `data_exfiltration` alerts;
+  sensitive data in `unexpected_paths` raises `sensitive_data` alerts.
+  Alerts and errors never contain matched values.
+- **Residual risks**: a user who can write `policy.json` or
+  `classification/` can weaken DLP (same trust boundary as other vault
+  config); the inventory is a point-in-time derived cache and is
+  `stale` after new snapshots until re-scanned; entropy heuristics and
+  custom regexes can have false positives/negatives (mitigated by
+  confidence values, Luhn/mod-97/format checks, and explicit fixtures).
+
 ## 9. Hardening defaults and operating recommendations
 
 - **Air-gapped by default.** No network calls during snapshot,
