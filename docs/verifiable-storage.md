@@ -12,7 +12,7 @@ what waits on engine work.
 | PoR challenge/respond/verify (`por challenge|respond|verify`) | pending engine serde/JSON contracts | limnifs#591 |
 | `verify --deep --repair` (self-healing EC repair) | pending engine orchestrator API | limnifs#592 |
 | `erase --drops <ids>` (per-drop key destruction) | pending engine `erase_drops` API | limnifs#593 |
-| Network-first reads via remote locators in `sync` | pending engine locator-extension confirmation | limnifs#594 |
+| Network-first reads via remote locators in `sync` | **surfaced** (engine `Locator` over Limnium providers, failover, prefetch, disk cache, budgets; JSON + logs + alerts) | `limnifs_core::fetch::Locator`, `open_manifest_only_store_with_locator_and_cache` |
 | Signature verification / signing-mldsa | opt-in per owner policy (never default) | `signing-mldsa` feature |
 
 ## Selective disclosure
@@ -59,8 +59,102 @@ and header binding; it does not perform proof-of-work validation
 against a chain — treat the Bitcoin header as the trust anchor you
 supplied.
 
+## Network-first reads (remote locators)
+
+`limnium sync` reads a snapshot whose slabs have no local sidecar (a
+manifest-only peer: manifests + vault index, slab copies on providers)
+through the engine's manifest-only store
+(`open_manifest_only_store_with_locator_and_cache`, engine 0.4.8/0.4.9).
+Limnium's provider transports are plugged into the engine's `Locator`
+extension point rather than a second fetch path:
+
+- `limnium-core::remote_read::ProviderLocator` serves the
+  `provider:<id>/<name>` replica locators by delegating range reads to
+  the configured provider backend (S3-compatible range GETs, WebDAV,
+  HTTP range, and every other range-readable provider transport) and
+  keeps the provider usage/egress ledger current;
+- it is registered in a `MultiLocator` alongside the engine's
+  `HttpLocator`, so `http://` / `https://` slab locators get HTTP/1.1
+  keep-alive and TLS session resumption;
+- the snapshot's thin manifest is spliced with a dense slab index
+  carrying the vault index's locators (local `file:` sidecars first,
+  then the provider mirrors in recorded order). Existing local sidecars
+  win; otherwise the mirrors are ordered failover targets.
+
+```sh
+# Rehearsal peer: slabs uploaded to two mirrors, local sidecars removed
+limnium provider place --providers primary,mirror
+limnium sync --from 1 --to 2 /Volumes/Restore --json \
+  --cache-dir ~/.cache/limnium/remote --cache-max-bytes 64MiB \
+  --remote-prefetch-frames 2 --max-attempts-per-locator 2 \
+  --max-fetch-bytes 64MiB --max-total-bytes 1GiB
+```
+
+The read-side controls come from `vault.toml` `[remote]` (defaults
+shown); the `sync` flags above override them for one invocation:
+
+```toml
+[remote]
+cache_dir = "hydration/remote"     # relative to the vault; "" disables
+cache_max_bytes = 67108864         # 64 MiB, Limnium's hydration cache policy
+remote_prefetch_frames = 0         # bounded readahead after each file read
+max_attempts_per_locator = 2       # retry a transient failure once, then fail over
+max_fetch_bytes = 67108864         # per-request ceiling
+max_total_bytes = 1073741824       # lifetime budget for one reader
+```
+
+The persistent disk cache is opt-in by directory (enabled by default
+under `<vault>/hydration/remote`, owner-only `0700`), bounded by
+`cache_max_bytes`, content-addressed by slab identity + range, and
+checksummed by the engine (`BLAKE3`). Cache hits cost zero fetch budget
+and make zero provider requests — repeat reads of the same snapshot
+serve entirely from disk. `--no-cache` disables the cache for a run.
+
+### Failover, budgets and `RemoteErrorClass`
+
+Per-slab reads are ordered failover targets with bounded retry, the
+engine's contract surfaced directly to operators:
+
+| Class | Behaviour |
+|---|---|
+| `unavailable` | transient failure (I/O, HTTP 408/429/5xx, truncated body): retried on the same locator up to `max_attempts_per_locator`, then the next mirror is tried |
+| `not_found` | not on this mirror: advance to the next mirror immediately |
+| `budget_exhausted` | a per-fetch or lifetime budget refusal; returned immediately, never routed around (checked before any transport call) |
+| `corrupt` | invalid response/data (e.g. HTTP 403); returned immediately, never masked |
+| `unsupported` | malformed URI or a scheme no locator serves (no supported remote locator); returned immediately |
+
+After a mirror serves one read, that slab's reader stays on it (sticky
+preferred locator), so a dead primary is not re-hit on every page. The
+`--json` output of `sync` includes a `remote` object recording the
+effective controls, every `locator_attempts` entry (`locator`, `class`
+= `ok` or a `RemoteErrorClass` name, `ok`, `bytes`, `error`),
+`locator_classes` counts, `failover`, `bytes_fetched`, and
+`final_error_class`. Failures also print class-tagged log lines to
+stderr (`limnium: remote read: ... [unavailable] ...`) and record a
+`remote_read_failure` alert (details carry `class`, `error_class`,
+`failover`, `snapshot`, `failed_locators`) visible in
+`limnium alerts list`. A failed `sync --json` returns `ok: false`,
+`error_class`, and the `remote` report.
+
+Encrypted (sealed) vaults keep the sealed-aware local slab source —
+the engine's manifest-only store does not open vault-sealed drops. The
+retrieval-tier ceiling is still enforced: locators above the ceiling
+are dropped, and a slab left with no allowed locator fails closed with
+`TierCeiling`.
+
 ## Tests
 
+- `limnium-core/tests/remote_locator.rs`: provider `Locator` adapter
+  routing + error classification, dense synthetic manifest locators,
+  failover across two mirrors with bounded retry, repeat reads served
+  from the disk cache with zero provider calls, lifetime/per-fetch
+  budget refusal (`budget_exhausted`), and unsupported-scheme
+  classification.
+- `limnium-cli/tests/remote_sync_cli.rs`: end-to-end `sync --json`
+  against two WebDAV mirror mocks (one failing primary): failover
+  attempts/classes in JSON, class-tagged stderr logs, alert-center
+  record, cache-hit run with zero provider requests, budget refusal,
+  `[remote]` config defaults, CLI flag overrides, and `--no-cache`.
 - `limnium-cli/tests/engine_surface_cli.rs`: membership and predicate
   proofs for inline and slice-backed files, predicate refusal, tamper
   detection, wrong-root failure, `.ots` and JSON anchor round-trips,
@@ -68,4 +162,6 @@ supplied.
   refusal, and human output.
 - Engine work tracked in limnifs/limnifs#591–#596 (serde/JSON
   contracts, deep verify/repair, `erase_drops`, locator extension,
-  hardware-key custody, EROFS verifier).
+  hardware-key custody, EROFS verifier); remote transport upgrades in
+  limnifs#611, #612 and #617 (keep-alive/TLS resumption, prefetch,
+  failover, persistent disk cache).

@@ -65,12 +65,16 @@ pub enum AlertKind {
     /// A scheduled or manual air-gap export onto detachable media
     /// failed (#209).
     ExportFailure,
+    /// A network-first remote read failed, failed over between
+    /// locators, or was refused by its budget / an unsupported scheme
+    /// (#271); `details.class` carries the `RemoteErrorClass`.
+    RemoteReadFailure,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 14] = [
+    pub const ALL: [AlertKind; 15] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -84,6 +88,7 @@ impl AlertKind {
         AlertKind::WaitingForMedia,
         AlertKind::HookFailure,
         AlertKind::ExportFailure,
+        AlertKind::RemoteReadFailure,
         AlertKind::Test,
     ];
 
@@ -104,6 +109,7 @@ impl AlertKind {
             AlertKind::WaitingForMedia => "waiting_for_media",
             AlertKind::HookFailure => "hook_failure",
             AlertKind::ExportFailure => "export_failure",
+            AlertKind::RemoteReadFailure => "remote_read_failure",
             AlertKind::Test => "test",
         }
     }
@@ -125,6 +131,7 @@ impl AlertKind {
             AlertKind::WaitingForMedia => "Waiting for media",
             AlertKind::HookFailure => "Snapshot hook failed",
             AlertKind::ExportFailure => "Export failed",
+            AlertKind::RemoteReadFailure => "Remote read failed",
             AlertKind::Test => "Test alert",
         }
     }
@@ -153,6 +160,9 @@ impl AlertKind {
             "waiting_for_media" | "waiting" | "media" => Some(AlertKind::WaitingForMedia),
             "hook_failure" | "hook" | "hooks" | "hook_failed" => Some(AlertKind::HookFailure),
             "export_failure" | "export_failed" | "export" => Some(AlertKind::ExportFailure),
+            "remote_read_failure" | "remote_read" | "remote" | "locator" | "failover" => {
+                Some(AlertKind::RemoteReadFailure)
+            }
             "test" => Some(AlertKind::Test),
             _ => None,
         }
@@ -567,6 +577,7 @@ const fn is_failure_kind(kind: AlertKind) -> bool {
             | AlertKind::VerifyFailure
             | AlertKind::PorFailure
             | AlertKind::AnchorRollback
+            | AlertKind::RemoteReadFailure
     )
 }
 

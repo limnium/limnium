@@ -753,11 +753,29 @@ fn handle_sync_request(
     delete: bool,
 ) -> Reply {
     let dest_dir = std::path::PathBuf::from(dest);
-    with_vault_json(shared, |vault| {
-        vault
-            .sync(from, to, &dest_dir, delete)
+    let config = match shared.lock() {
+        Ok(state) => {
+            limnium_core::VaultConfig::load_or_default(&state.vault_dir).map(|config| config.remote)
+        }
+        Err(_) => return Reply::err("daemon state poisoned"),
+    };
+    let config = match config {
+        Ok(config) => config,
+        Err(error) => return Reply::err(error.to_string()),
+    };
+    let reader = limnium_core::RemoteReader::new(config);
+    let reply = with_vault_json(shared, |vault| {
+        reader
+            .sync(vault, from, to, &dest_dir, delete)
             .map_err(|e| e.to_string())
-    })
+    });
+    let report = reader.report();
+    if let Some(event) =
+        limnium_core::remote_read::remote_read_alert(&report, to, reply.error.as_deref())
+    {
+        raise_alert(shared, &event);
+    }
+    reply
 }
 
 /// Run a cloud sync now through the daemon (#90).

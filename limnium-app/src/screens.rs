@@ -6708,7 +6708,8 @@ impl LimniumApp {
                     limnium_core::AlertKind::SnapshotSuccess => theme::ok(),
                     limnium_core::AlertKind::SnapshotFailure
                     | limnium_core::AlertKind::HookFailure
-                    | limnium_core::AlertKind::ExportFailure => theme::danger(),
+                    | limnium_core::AlertKind::ExportFailure
+                    | limnium_core::AlertKind::RemoteReadFailure => theme::danger(),
                     limnium_core::AlertKind::AtRisk
                     | limnium_core::AlertKind::LowSpace
                     | limnium_core::AlertKind::DuplicatesFound
@@ -15054,7 +15055,8 @@ impl LimniumApp {
                     limnium_core::notify::AlertKind::SnapshotSuccess => theme::ok(),
                     limnium_core::notify::AlertKind::SnapshotFailure
                     | limnium_core::notify::AlertKind::HookFailure
-                    | limnium_core::notify::AlertKind::ExportFailure => theme::danger(),
+                    | limnium_core::notify::AlertKind::ExportFailure
+                    | limnium_core::notify::AlertKind::RemoteReadFailure => theme::danger(),
                     limnium_core::notify::AlertKind::AtRisk
                     | limnium_core::notify::AlertKind::LowSpace
                     | limnium_core::notify::AlertKind::DuplicatesFound

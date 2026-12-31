@@ -766,13 +766,22 @@ impl Vault {
 
     /// Refresh the router's stored-bytes ledger from the vault's slab
     /// replicas (the free-egress allowance base for read routing).
+    ///
+    /// Computed from local slab sidecars only: opening a manifest-only
+    /// vault must not perform network I/O (remote slab lengths would
+    /// need HEAD/GetObject probes on every command). When any slab has
+    /// no local sidecar, the persisted ledger loaded from
+    /// `provider-usage.json` is kept; cost/tier projections still
+    /// resolve remote lengths on demand through [`Self::slab_size_bytes`].
     pub(crate) fn sync_provider_ledger(&self) {
         let mut stored: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
         for slab_id in self.store.index.slab_ids() {
             let Some(record) = self.store.index.slab_record(&slab_id) else {
                 continue;
             };
-            let size = self.slab_size_bytes(&slab_id, Some(record));
+            let Some(size) = self.local_slab_size_bytes(record) else {
+                return;
+            };
             for uri in &record.locators {
                 if let Some((provider, _)) = crate::provider_route::parse_provider_locator(uri) {
                     *stored.entry(provider.to_string()).or_insert(0) += size;
@@ -780,6 +789,20 @@ impl Vault {
             }
         }
         self.registry.set_provider_stored_bytes(stored);
+    }
+
+    /// Slab size from an existing local `file:` sidecar, without any
+    /// network probe.
+    fn local_slab_size_bytes(&self, record: &VaultSlabRecord) -> Option<u64> {
+        for uri in &record.locators {
+            if let Ok(name) = limnifs_core::locator::local_sidecar_name(uri) {
+                let path = self.dir.join(name);
+                if let Ok(meta) = fs::metadata(&path) {
+                    return Some(meta.len());
+                }
+            }
+        }
+        None
     }
 
     /// Snapshot of each slab's locator list and storage class.
@@ -3604,6 +3627,9 @@ impl Vault {
     /// represents snapshot `from` (#19). See [`crate::pit`] for the
     /// exact semantics (unchanged files untouched, removed paths left
     /// in place unless `delete` is set).
+    ///
+    /// Read-side remote controls come from `vault.toml` `[remote]`
+    /// (#271); override them per invocation with [`Self::sync_with_remote`].
     pub fn sync(
         &mut self,
         from: u64,
@@ -3611,29 +3637,25 @@ impl Vault {
         dest: &Path,
         delete: bool,
     ) -> Result<crate::pit::SyncReport> {
-        self.require_key_for_encrypted("sync")?;
-        if self.multi_host {
-            self.refresh()?;
-        }
-        let from_manifest = self.manifest_bytes(from)?;
-        let (from_blob, from_root) = parse_manifest(&from_manifest)?;
-        let from_paths = query::path_map(&from_blob, from_root)?;
-        let to_manifest = self.manifest_bytes(to)?;
-        let (to_blob, to_root) = parse_manifest(&to_manifest)?;
-        let to_paths = query::path_map(&to_blob, to_root)?;
-        self.with_slab_source(|source| {
-            crate::pit::sync_tree(
-                &from_blob,
-                &from_paths,
-                &to_blob,
-                &to_paths,
-                from,
-                to,
-                dest,
-                delete,
-                source,
-            )
-        })
+        let config = VaultConfig::load_or_default(&self.dir)?.remote;
+        self.sync_with_remote(from, to, dest, delete, &config)
+    }
+
+    /// [`Self::sync`] with explicit read-side remote controls (#271).
+    /// Slabs without a local sidecar are read through the engine's
+    /// manifest-only remote locator transport (provider replicas with
+    /// failover, bounded retry, prefetch, and the persistent disk
+    /// cache); the returned report records locator attempts and
+    /// [`crate::remote_read::RemoteErrorClass`] counts.
+    pub fn sync_with_remote(
+        &mut self,
+        from: u64,
+        to: u64,
+        dest: &Path,
+        delete: bool,
+        config: &crate::remote_read::RemoteReadConfig,
+    ) -> Result<crate::pit::SyncReport> {
+        crate::remote_read::RemoteReader::new(config.clone()).sync(self, from, to, dest, delete)
     }
 
     /// Project the retrieval cost of restoring `seq` (or its subtree)
