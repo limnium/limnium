@@ -288,7 +288,7 @@ fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
 
     // Tampering any value breaks digest + signature.
     let mut tampered = on_disk.clone();
-    tampered["evidence"]["snapshots"]["total"] = serde_json::json!(99);
+    tampered["evidence"]["compliance"]["snapshots"]["total"] = serde_json::json!(99);
     std::fs::write(&pack_path, serde_json::to_string_pretty(&tampered).unwrap()).expect("tamper");
     let tampered_out = json(
         &[
