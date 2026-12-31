@@ -1004,6 +1004,73 @@ boundaries; it adds a local derived inventory and policy enforcement.
   custom regexes can have false positives/negatives (mitigated by
   confidence values, Luhn/mod-97/format checks, and explicit fixtures).
 
+### 8.2 Governed agentic operations and MCP governance (#296)
+
+AI agents are treated as an insider-risk surface. The governance layer
+adds scoped MCP tokens, approvals, a hash-chained audit trail, local
+agent inventory, checkpoints, and byte-exact rollback.
+
+- **MCP auth and scopes**: bearer secrets are 256-bit random `lmt_…`
+  values; only SHA-256 hashes are stored (`<vault>/mcp-tokens.json`,
+  0600). Authentication compares all records in constant time. Scopes
+  restrict capability (read/write/destructive), tool allowlist,
+  snapshot ids, snapshot-relative path prefix, and workspace roots;
+  `tools/list` only advertises allowed tools and every `tools/call`
+  re-checks scope. With tokens configured and no/invalid token the
+  server denies all tool calls; with no tokens configured and no token
+  the server is the backward-compatible read-only `local` principal.
+  HTTP `/mcp` always requires a bearer token (401 otherwise).
+- **Transport**: stdio is the default. HTTP is plain `POST /mcp`;
+  non-loopback binds are refused unless `--allow-remote` is passed, and
+  documents that plain HTTP has no transport encryption (use a loopback
+  tunnel or reverse proxy with TLS for anything else). `GET /health`
+  exposes only server name/version.
+- **Approvals**: destructive tools (`restore`, `rollback`) are dry-run
+  by default and return a single-use, time-bounded approval id bound to
+  `(principal, tool, canonical argument digest[, plan_id])`
+  (`<vault>/mcp-approvals.json`, 0600). Replay, wrong principal/tool/
+  arguments/plan, expiry, and a workspace that changed after the dry
+  run are rejected. Approvals are consumed before policy checks so a
+  refused call cannot be replayed.
+- **Policy and legal holds**: destructive targets inside the vault
+  directory, snapshot sources under a legal hold, `agents.block_destructive`,
+  `agents.blocked_paths`, and destinations outside `agents.allowed_workspaces`
+  are refused (`VaultError::PolicyRefused`). `restore` auto-checkpoints
+  the destination first (default) so the destination can be reverted.
+- **Agent Rewind byte-exactness**: checkpoints copy workspace bytes to
+  `<vault>/agents/checkpoints/<id>/` with SHA-256/mode/mtime manifests
+  and a tree digest. Rewind validates `--confirm <plan_id>` against the
+  live workspace digest, creates a vault-backed undo checkpoint of the
+  pre-rollback state first, removes added entries, restores
+  deleted/modified bytes/modes, and verifies the resulting tree digest.
+  Symlinks are never followed during scans; a workspace inside the
+  vault is refused.
+- **Audit trail**: every MCP tool call, HTTP auth, and agent
+  guard/rewind appends a SHA-256 hash-chained JSON record
+  (`<vault>/agent-audit.jsonl`, `prev_hash` from 64 zeroes, canonical
+  JSON hashed with the previous hash). Records carry digests, counts,
+  and sanitized details only — never argument values, file contents,
+  tokens, or secrets. Appends are file-locked and fsynced;
+  `verify_audit`/`--verify` reports tampering or sequence/prev-hash
+  breaks.
+- **Inventory**: discovery reads known agent config/prompt/permission
+  files under explicit roots (default `$HOME`) without following
+  symlinks, bounded in depth/file count/size. It records environment
+  variable **names** only, never values; prompts are summarized into
+  capability flags (shell/write/network), not copied.
+- **Classification over MCP**: `classification.mcp` redacts or blocks
+  sensitive content in `read_text`/`search`; blocks raise
+  `data_exfiltration` alerts. Alerts/audit never contain matched values.
+- **Residual risks**: a user who can write `mcp-tokens.json`,
+  `policy.json`, or the audit file can weaken or forge governance (same
+  vault-directory trust boundary as other config); checkpoint copies
+  are unencrypted when the vault itself is unencrypted (run on an
+  encrypted volume/vault for at-rest confidentiality); local tokens are
+  bearer secrets and must be stored like passwords; the approval TTL
+  allows a captured approval id to be used once within its TTL if the
+  arguments still match; classification heuristics can miss values
+  (defense in depth alongside token scopes).
+
 ## 9. Hardening defaults and operating recommendations
 
 - **Air-gapped by default.** No network calls during snapshot,

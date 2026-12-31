@@ -84,12 +84,18 @@ pub enum AlertKind {
     /// A classification policy blocked an export/share/portal/MCP
     /// transfer of sensitive data (#299).
     DataExfiltration,
+    /// A governed agent/MCP action was refused by token scope or policy
+    /// (#296).
+    AgentBlocked,
+    /// A destructive agent change was detected against a checkpoint
+    /// (#296).
+    AgentAnomaly,
     Test,
 }
 
 impl AlertKind {
     /// Every kind in display order.
-    pub const ALL: [AlertKind; 20] = [
+    pub const ALL: [AlertKind; 22] = [
         AlertKind::SnapshotSuccess,
         AlertKind::SnapshotFailure,
         AlertKind::AtRisk,
@@ -109,6 +115,8 @@ impl AlertKind {
         AlertKind::SlaBreach,
         AlertKind::SensitiveData,
         AlertKind::DataExfiltration,
+        AlertKind::AgentBlocked,
+        AlertKind::AgentAnomaly,
         AlertKind::Test,
     ];
 
@@ -135,6 +143,8 @@ impl AlertKind {
             AlertKind::SlaBreach => "sla_breach",
             AlertKind::SensitiveData => "sensitive_data",
             AlertKind::DataExfiltration => "data_exfiltration",
+            AlertKind::AgentBlocked => "agent_blocked",
+            AlertKind::AgentAnomaly => "agent_anomaly",
             AlertKind::Test => "test",
         }
     }
@@ -162,6 +172,8 @@ impl AlertKind {
             AlertKind::SlaBreach => "Recovery SLA breach",
             AlertKind::SensitiveData => "Sensitive data detected",
             AlertKind::DataExfiltration => "Data exfiltration blocked",
+            AlertKind::AgentBlocked => "Agent action blocked",
+            AlertKind::AgentAnomaly => "Destructive agent change detected",
             AlertKind::Test => "Test alert",
         }
     }
@@ -203,6 +215,10 @@ impl AlertKind {
             }
             "data_exfiltration" | "exfiltration" | "exfil" | "dlp" | "dlp_block" => {
                 Some(AlertKind::DataExfiltration)
+            }
+            "agent_blocked" | "agent" | "governance" | "blocked" => Some(AlertKind::AgentBlocked),
+            "agent_anomaly" | "destructive" | "agent_change" | "rewind" => {
+                Some(AlertKind::AgentAnomaly)
             }
             "test" => Some(AlertKind::Test),
             _ => None,
@@ -624,6 +640,8 @@ const fn is_failure_kind(kind: AlertKind) -> bool {
             | AlertKind::SlaBreach
             | AlertKind::SensitiveData
             | AlertKind::DataExfiltration
+            | AlertKind::AgentBlocked
+            | AlertKind::AgentAnomaly
     )
 }
 

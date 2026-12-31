@@ -3,6 +3,8 @@
 //! protocol errors everywhere; every read-only tool plus daemon
 //! exclusions against a live `limniumd` on Unix.
 
+#![allow(clippy::too_many_lines)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -196,13 +198,19 @@ fn mcp_handshake_tools_list_and_protocol_errors() {
     assert_eq!(
         names,
         [
+            "agent_inventory",
             "anchor_status",
+            "audit_log",
+            "checkpoint_list",
+            "checkpoint_show",
             "health",
             "list",
+            "policy_status",
             "read_text",
             "restore_plan",
             "search",
             "snapshots",
+            "verify",
             "verify_status",
             "versions"
         ]
@@ -222,13 +230,29 @@ fn mcp_handshake_tools_list_and_protocol_errors() {
     // Unknown method, unknown tool (including write-like names), bad args.
     let unknown_method = client.request("vault/restore", json!({}));
     assert_eq!(unknown_method["error"]["code"], -32601);
-    for write_tool in ["restore", "erase", "prune", "backup"] {
-        let refused = client.request("tools/call", json!({ "name": write_tool, "arguments": {} }));
-        assert_eq!(refused["error"]["code"], -32602, "{write_tool}");
+    for unknown_tool in ["erase", "prune", "backup"] {
+        let refused = client.request(
+            "tools/call",
+            json!({ "name": unknown_tool, "arguments": {} }),
+        );
+        assert_eq!(refused["error"]["code"], -32602, "{unknown_tool}");
         assert!(refused["error"]["message"]
             .as_str()
             .expect("message")
             .contains("unknown tool"));
+    }
+    // Write/destructive tools exist but are not exposed to the local
+    // read-only principal: calls are refused as MCP tool errors.
+    for governed_tool in ["restore", "rollback", "checkpoint"] {
+        let refused = client.request(
+            "tools/call",
+            json!({ "name": governed_tool, "arguments": {} }),
+        );
+        assert_eq!(refused["result"]["isError"], true, "{governed_tool}");
+        let message = refused["result"]["content"][0]["text"]
+            .as_str()
+            .expect("message");
+        assert!(message.contains("permission denied"), "{message}");
     }
     let bad_arguments = client.request(
         "tools/call",
