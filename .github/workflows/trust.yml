@@ -1,0 +1,58 @@
+name: Trust kit
+
+# Trust/transparency/community kit checks (#306):
+#   * scripts/check-trust-kit.py — required docs, honesty markers
+#     (audit not performed, no certifications, illustrative scenarios are
+#     NOT real customers), scorecard + whitepaper freshness;
+#   * bench/scorecard.py --check — committed scorecard matches the
+#     committed benchmark results;
+#   * scripts/build-whitepaper.py --check — committed HTML matches the
+#     whitepaper Markdown source.
+# No secrets, no build, no external network.
+
+on:
+  pull_request:
+    paths:
+      - "docs/trust/**"
+      - "bench/**"
+      - "scripts/check-trust-kit.py"
+      - "scripts/build-whitepaper.py"
+      - "CONTRIBUTING.md"
+      - "GOVERNANCE.md"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/workflows/trust.yml"
+  push:
+    branches: [main]
+    paths:
+      - "docs/trust/**"
+      - "bench/**"
+      - "scripts/check-trust-kit.py"
+      - "scripts/build-whitepaper.py"
+      - "CONTRIBUTING.md"
+      - "GOVERNANCE.md"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/workflows/trust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  trust-kit:
+    name: Trust kit checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Trust kit checks
+        run: python3 scripts/check-trust-kit.py
+      - name: Scorecard freshness
+        run: python3 bench/scorecard.py --check
+      - name: Whitepaper freshness
+        run: python3 scripts/build-whitepaper.py --check

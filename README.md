@@ -112,6 +112,20 @@ redundancy + PoR audits (#21/#22), consolidation (#28), cross-vault
 snapshot copy/replication (#245, [`docs/replication.md`](docs/replication.md)),
 serve/agent (#30) and the GPUI desktop app (#26).
 
+### Trust, transparency, and benchmarks
+
+The security whitepaper (cryptography, format, threat model, verification/
+PoR, recovery, honest limitations), the reproducible benchmark scorecard
+generated from committed results, the design-partner/case-study
+templates, analyst/press kit, transparency report template, and the
+community/contribution program are collected in
+[`docs/trust/README.md`](docs/trust/README.md). Highlights:
+[`docs/trust/whitepaper.md`](docs/trust/whitepaper.md) and
+[`bench/SCORECARD.md`](bench/SCORECARD.md). No independent audit has been
+completed and no certifications or customers are claimed; contribution
+and governance rules are in [`CONTRIBUTING.md`](CONTRIBUTING.md) and
+[`GOVERNANCE.md`](GOVERNANCE.md).
+
 ## Releases and installation
 
 Prebuilt artifacts are attached to GitHub Releases

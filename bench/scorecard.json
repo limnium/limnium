@@ -1,0 +1,340 @@
+{
+  "baseline": {
+    "config": {
+      "corpus_mb": 256,
+      "incr_rounds": 5,
+      "logical_bytes": 268435456,
+      "mutation": {
+        "append": 1,
+        "append_bytes": 65536,
+        "delete": 1,
+        "modify": 1,
+        "modify_bytes": 4096,
+        "new": 1,
+        "new_bytes": 65536
+      },
+      "profile_compare": {
+        "corpus_mb": 16,
+        "incr_rounds": 2,
+        "profiles": [
+          "balanced",
+          "archive"
+        ]
+      },
+      "prune_keep": 3,
+      "verify_sample": null
+    },
+    "date": "2026-12-31",
+    "engine_version": "0.4.11",
+    "file": "2026-12-31.json",
+    "generated_utc": "2026-12-31T00:25:24Z",
+    "hardware": {
+      "cpu_count": 10,
+      "cpu_model": "Apple M1 Max",
+      "machine": "arm64",
+      "memory_bytes": 68719476736,
+      "platform": "macOS-14.1.1-arm64-arm-64bit",
+      "processor": "arm",
+      "release": "23.1.0",
+      "system": "Darwin"
+    },
+    "skipped": [
+      "restic: not installed \u2014 skipped",
+      "borg: not installed \u2014 skipped",
+      "kopia: not installed \u2014 skipped",
+      "limni-engine-lmsk: no LMSK seekable container found in the vault slab (writer may have chosen a non-seekable drop) \u2014 skipped"
+    ],
+    "tools": {
+      "bench": {
+        "borg": "not installed \u2014 skipped",
+        "kopia": "not installed \u2014 skipped",
+        "limnifs-engine": "0.4.11",
+        "limnium": "limnium 0.1.0",
+        "restic": "not installed \u2014 skipped"
+      },
+      "squashfs_amp": {
+        "mksquashfs": "mksquashfs version 4.7.5 (2026/03/01)",
+        "unsquashfs": "unsquashfs version 4.7.5 (2026/03/01)",
+        "zstd": "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***"
+      }
+    }
+  },
+  "competitors": {
+    "different_run_from_baseline": true,
+    "same_host_as_baseline": false,
+    "skipped": [],
+    "source_file": "2026-12-16.json",
+    "status": "measured",
+    "tools": {
+      "borg": {
+        "cold_backup_cpu_s": 1.33,
+        "cold_backup_wall_s": 37.04,
+        "cold_image_bytes": 134286083,
+        "cold_peak_rss_bytes": null,
+        "incremental_cpu_s": 2.38,
+        "incremental_peak_rss_bytes": null,
+        "incremental_rounds": 5,
+        "incremental_uploaded_bytes": 5176149,
+        "incremental_wall_s": 178.11,
+        "prune_cpu_s": 0.64,
+        "prune_wall_s": 70.8,
+        "restore_latest_cpu_s": 1.14,
+        "restore_latest_peak_rss_bytes": null,
+        "restore_latest_wall_s": 36.27,
+        "restore_path_wall_s": null,
+        "verify_cpu_s": 0.69,
+        "verify_wall_s": 35.78
+      },
+      "kopia": {
+        "cold_backup_cpu_s": 1.35,
+        "cold_backup_wall_s": 1.06,
+        "cold_image_bytes": 135328779,
+        "cold_peak_rss_bytes": null,
+        "incremental_cpu_s": 1.26,
+        "incremental_peak_rss_bytes": null,
+        "incremental_rounds": 5,
+        "incremental_uploaded_bytes": 6625952,
+        "incremental_wall_s": 1.3,
+        "prune_cpu_s": null,
+        "prune_wall_s": null,
+        "restore_latest_cpu_s": null,
+        "restore_latest_peak_rss_bytes": null,
+        "restore_latest_wall_s": null,
+        "restore_path_wall_s": null,
+        "verify_cpu_s": null,
+        "verify_wall_s": null
+      },
+      "restic": {
+        "cold_backup_cpu_s": 2.94,
+        "cold_backup_wall_s": 1.87,
+        "cold_image_bytes": 134262714,
+        "cold_peak_rss_bytes": null,
+        "incremental_cpu_s": 2.67,
+        "incremental_peak_rss_bytes": null,
+        "incremental_rounds": 5,
+        "incremental_uploaded_bytes": 5404477,
+        "incremental_wall_s": 3.66,
+        "prune_cpu_s": 0.5,
+        "prune_wall_s": 0.7,
+        "restore_latest_cpu_s": 1.39,
+        "restore_latest_peak_rss_bytes": null,
+        "restore_latest_wall_s": 1.53,
+        "restore_path_wall_s": null,
+        "verify_cpu_s": 0.43,
+        "verify_wall_s": 0.63
+      }
+    }
+  },
+  "kind": "limnium-benchmark-scorecard",
+  "methodology": {
+    "corpus": "deterministic synthetic corpus (compressible text + seeded noise)",
+    "harness": "bench/vault-bench.py",
+    "methodology_doc": "docs/trust/benchmark-methodology.md",
+    "mutation_model": {
+      "append": 1,
+      "append_bytes": 65536,
+      "delete": 1,
+      "modify": 1,
+      "modify_bytes": 4096,
+      "new": 1,
+      "new_bytes": 65536
+    },
+    "summary": "Every tool runs the same deterministic corpus and mutation sequence on the same machine; wall time (monotonic), CPU-s (children rusage), per-child peak RSS (POSIX wait4, where reported), uploaded bytes (on-disk repository/vault delta) and repository/vault bytes are recorded. Absent tools are reported as skipped."
+  },
+  "metrics": {
+    "dedup": {
+      "cold_image_bytes": 134670870,
+      "logical_bytes": 268435456,
+      "note": "Synthetic mixed corpus (compressible text + incompressible noise); ratio reflects dedup + compression (see benchmark-methodology.md).",
+      "reduction_percent": 49.831,
+      "size_ratio": 0.501688
+    },
+    "encryption_overhead": {
+      "note": "This baseline predates the `limnium[encrypted]` harness phase or could not run it; the next benchmark refresh records it (no number is fabricated).",
+      "status": "not_measured"
+    },
+    "limnium": {
+      "cold_backup_cpu_s": 1.071494,
+      "cold_backup_wall_s": 1.3702084579999791,
+      "cold_image_bytes": 134670870,
+      "cold_peak_rss_bytes": null,
+      "incremental_cpu_s": 2.118449,
+      "incremental_peak_rss_bytes": null,
+      "incremental_rounds": 5,
+      "incremental_uploaded_bytes": 2006402,
+      "incremental_wall_s": 2.401241,
+      "prune_cpu_s": 0.021619999999999973,
+      "prune_wall_s": 0.12323866700171493,
+      "restore_latest_cpu_s": 0.198693,
+      "restore_latest_peak_rss_bytes": null,
+      "restore_latest_wall_s": 0.4945392919908045,
+      "restore_path_wall_s": 0.05157820899330545,
+      "verify_cpu_s": 0.33021100000000025,
+      "verify_wall_s": 0.8769927919929614
+    },
+    "profiles": {
+      "archive": {
+        "cold_backup_cpu_s": 0.647078,
+        "cold_backup_wall_s": 0.30375929101137444,
+        "cold_image_bytes": 8393335,
+        "cold_peak_rss_bytes": null,
+        "incremental_cpu_s": 0.185669,
+        "incremental_peak_rss_bytes": null,
+        "incremental_rounds": 2,
+        "incremental_uploaded_bytes": 1385129,
+        "incremental_wall_s": 0.391168,
+        "prune_cpu_s": null,
+        "prune_wall_s": null,
+        "restore_latest_cpu_s": 0.03510599999999986,
+        "restore_latest_peak_rss_bytes": null,
+        "restore_latest_wall_s": 0.07991891700658016,
+        "restore_path_wall_s": null,
+        "verify_cpu_s": null,
+        "verify_wall_s": null
+      },
+      "balanced": {
+        "cold_backup_cpu_s": 0.09202399999999988,
+        "cold_backup_wall_s": 0.18663833300524857,
+        "cold_image_bytes": 8422068,
+        "cold_peak_rss_bytes": null,
+        "incremental_cpu_s": 0.093891,
+        "incremental_peak_rss_bytes": null,
+        "incremental_rounds": 2,
+        "incremental_uploaded_bytes": 585049,
+        "incremental_wall_s": 0.276042,
+        "prune_cpu_s": null,
+        "prune_wall_s": null,
+        "restore_latest_cpu_s": 0.01763600000000043,
+        "restore_latest_peak_rss_bytes": null,
+        "restore_latest_wall_s": 0.05099500001233537,
+        "restore_path_wall_s": null,
+        "verify_cpu_s": null,
+        "verify_wall_s": null
+      }
+    }
+  },
+  "notes": [
+    "limnium status after prune: 3 snapshots, 8 slabs, 135774459 slab bytes"
+  ],
+  "refresh": {
+    "cadence": "quarterly, or after an engine/product release that changes backup/restore/compression behavior",
+    "checklist": [
+      "Run `cargo build --release -p limnium-cli` on a quiet machine (record load average).",
+      "Install competitors (restic, borg, kopia) so the comparison rows are measured, not skipped.",
+      "Run `python3 bench/vault-bench.py` and commit the emitted JSON as `bench/results/YYYY-MM-DD.json`.",
+      "Run `python3 bench/scorecard.py` and commit the regenerated `bench/scorecard.json` + `bench/SCORECARD.md`.",
+      "Run `python3 bench/scorecard.py --check` and `python3 bench/compare_results.py <new.json> --baseline-dir bench/results`.",
+      "Update the Benchmarks page on limnium.github.io from the committed scorecard (owner-gated publish).",
+      "Note any skipped tool or harness in the scorecard; never fabricate a missing number."
+    ]
+  },
+  "same_run_comparison": {
+    "date": "2026-12-16",
+    "hardware": {
+      "machine": "arm64",
+      "platform": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+      "system": "Darwin"
+    },
+    "note": "Verdicts compare rows from the same benchmark run only (win = best measured, parity = within 10%, gap = more than 10% behind).",
+    "source_file": "2026-12-16.json",
+    "tools": {
+      "bench": {
+        "borg": "borg 1.4.5",
+        "kopia": "0.23.1 build: 72ec08fd8edb86c67ed27099bf1b955e1f308ffa from:",
+        "limnifs-engine": "0.3.68",
+        "limnium": "limnium 0.1.0",
+        "restic": "restic 0.20.0 compiled with go1.27.4 on darwin/arm64"
+      },
+      "squashfs_amp": {}
+    },
+    "verdicts": {
+      "cold_backup_wall_s": {
+        "borg": {
+          "value": 37.04,
+          "verdict": "gap"
+        },
+        "kopia": {
+          "value": 1.06,
+          "verdict": "win"
+        },
+        "limnium": {
+          "value": 1.19,
+          "verdict": "gap"
+        },
+        "restic": {
+          "value": 1.87,
+          "verdict": "gap"
+        }
+      },
+      "cold_image_bytes": {
+        "borg": {
+          "value": 134286083,
+          "verdict": "parity"
+        },
+        "kopia": {
+          "value": 135328779,
+          "verdict": "parity"
+        },
+        "limnium": {
+          "value": 134339600,
+          "verdict": "parity"
+        },
+        "restic": {
+          "value": 134262714,
+          "verdict": "win"
+        }
+      },
+      "incremental_uploaded_bytes": {
+        "borg": {
+          "value": 5176149,
+          "verdict": "gap"
+        },
+        "kopia": {
+          "value": 6625952,
+          "verdict": "gap"
+        },
+        "limnium": {
+          "value": 3965944,
+          "verdict": "win"
+        },
+        "restic": {
+          "value": 5404477,
+          "verdict": "gap"
+        }
+      },
+      "incremental_wall_s": {
+        "borg": {
+          "value": 178.11,
+          "verdict": "gap"
+        },
+        "kopia": {
+          "value": 1.3,
+          "verdict": "parity"
+        },
+        "limnium": {
+          "value": 1.21,
+          "verdict": "win"
+        },
+        "restic": {
+          "value": 3.66,
+          "verdict": "gap"
+        }
+      },
+      "restore_latest_wall_s": {
+        "borg": {
+          "value": 36.27,
+          "verdict": "gap"
+        },
+        "limnium": {
+          "value": 0.62,
+          "verdict": "win"
+        },
+        "restic": {
+          "value": 1.53,
+          "verdict": "gap"
+        }
+      }
+    }
+  },
+  "version": 1
+}

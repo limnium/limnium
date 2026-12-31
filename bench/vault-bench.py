@@ -8,8 +8,10 @@ kopia when their CLI is installed. Tools that are absent are reported as
 skipped, never fabricated.
 
 Every operation records wall time, CPU-s (children rusage user+sys),
-uploaded bytes (on-disk repository/vault delta) and repository/vault
-size after the operation. The companion `bench/squashfs_amp.py` harness
+per-child peak RSS where the platform reports it (POSIX wait4),
+uploaded bytes (on-disk repository/vault delta), and repository/vault
+size after the operation. A `limnium[encrypted]` phase measures the same
+workload on a recipient-encrypted vault (encryption overhead). The companion `bench/squashfs_amp.py` harness
 measures bytes decompressed per useful byte for cold 4 KiB random reads
 (zstd-15 SquashFS vs seekable frames).
 
@@ -82,28 +84,93 @@ def child_cpu():
 
 
 class OpResult:
-    def __init__(self, wall_s, cpu_s, stdout, stderr, rc):
+    def __init__(self, wall_s, cpu_s, stdout, stderr, rc, peak_rss_bytes=0):
         self.wall_s = wall_s
         self.cpu_s = cpu_s
         self.stdout = stdout
         self.stderr = stderr
         self.rc = rc
+        # Peak RSS of the measured child process tree when the platform
+        # reports it (POSIX `wait4`); 0 when unavailable.
+        self.peak_rss_bytes = peak_rss_bytes
+
+
+# Peak RSS of the most recent measured child (reset by every run_cmd).
+_LAST_RSS = 0
+
+
+def _rusage_peak_bytes(ru):
+    """Normalize `ru_maxrss` to bytes (macOS reports bytes, Linux KiB)."""
+    value = int(getattr(ru, "ru_maxrss", 0) or 0)
+    if value <= 0:
+        return 0
+    if sys.platform != "darwin":
+        value *= 1024
+    return value
+
+
+def _run_posix(args, env=None, cwd=None, timeout=7200):
+    """Run a child capture stdout/stderr and return its wait4 peak RSS."""
+    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        cpu0 = child_cpu()
+        start = time.monotonic()
+        proc = subprocess.Popen(
+            args,
+            env=env,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=err_f,
+        )
+        deadline = start + timeout if timeout else None
+        status = None
+        rusage = None
+        timed_out = False
+        while True:
+            pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
+            if pid == proc.pid:
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                proc.kill()
+                _pid, status, rusage = os.wait4(proc.pid, 0)
+                timed_out = True
+                break
+            time.sleep(0.002)
+        wall = time.monotonic() - start
+        try:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+        except ValueError:
+            proc.returncode = -1
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout = out_f.read().decode("utf-8", "replace")
+        stderr = err_f.read().decode("utf-8", "replace")
+        if timed_out:
+            raise subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
+        cpu = max(0.0, child_cpu() - cpu0)
+        return wall, cpu, stdout, stderr, proc.returncode, _rusage_peak_bytes(rusage)
 
 
 def run_cmd(args, env=None, cwd=None, timeout=7200):
-    cpu0 = child_cpu()
-    start = time.monotonic()
-    proc = subprocess.run(
-        args,
-        env=env,
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    wall = time.monotonic() - start
-    cpu = max(0.0, child_cpu() - cpu0)
-    return OpResult(wall, cpu, proc.stdout or "", proc.stderr or "", proc.returncode)
+    global _LAST_RSS
+    if os.name == "posix":
+        wall, cpu, stdout, stderr, rc, rss = _run_posix(args, env, cwd, timeout)
+    else:  # pragma: no cover - Windows fallback (no per-child wait4 RSS)
+        cpu0 = child_cpu()
+        start = time.monotonic()
+        proc = subprocess.run(
+            args,
+            env=env,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        wall = time.monotonic() - start
+        cpu = max(0.0, child_cpu() - cpu0)
+        stdout, stderr, rc, rss = proc.stdout or "", proc.stderr or "", proc.returncode, 0
+    _LAST_RSS = rss
+    return OpResult(wall, cpu, stdout, stderr, rc, rss)
 
 
 def run_checked(args, env=None, cwd=None, timeout=7200):
@@ -117,11 +184,15 @@ def run_checked(args, env=None, cwd=None, timeout=7200):
 
 def timed_block(actions):
     """Run zero-arg action callables as one measured operation."""
+    global _LAST_RSS
     cpu0 = child_cpu()
     start = time.monotonic()
     results = []
+    peak = 0
     for action in actions:
         results.append(action())
+        peak = max(peak, _LAST_RSS)
+    _LAST_RSS = peak
     return time.monotonic() - start, max(0.0, child_cpu() - cpu0), results
 
 
@@ -265,7 +336,10 @@ class Bench:
         notes="",
         measured=True,
         skipped=False,
+        peak_rss_bytes=None,
     ):
+        if peak_rss_bytes is None:
+            peak_rss_bytes = _LAST_RSS if measured and not skipped else 0
         self.rows.append(
             {
                 "tool": tool,
@@ -274,6 +348,7 @@ class Bench:
                 "cpu_s": cpu_s,
                 "uploaded_bytes": uploaded_bytes,
                 "total_bytes": total_bytes,
+                "peak_rss_bytes": int(peak_rss_bytes),
                 "notes": notes,
                 "measured": measured,
                 "skipped": skipped,
@@ -585,6 +660,107 @@ def bench_limnium_profiles(work, bench):
         except Exception as exc:  # noqa: BLE001 - record failure honestly
             bench.add(tool, "failed", notes=str(exc)[:240], measured=False, skipped=True)
             bench.skipped.append(f"{tool}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Encryption overhead (#306)
+# ---------------------------------------------------------------------------
+
+
+def bench_limnium_encryption(work, base_src, bench):
+    """Same workload with a recipient-encrypted vault (X25519 + AEAD).
+
+    Rows use the `limnium[encrypted]` tool label so the default-profile
+    regression gate never mixes them into the `limnium` baseline. The
+    scorecard compares these rows with the plain `limnium` rows from the
+    same run to report encryption overhead (wall/CPU/image size); when the
+    rows are absent the scorecard reports "not measured", never a guess.
+    """
+    tool = "limnium[encrypted]"
+    if not os.path.exists(limnium):
+        bench.skip_tool(tool, "limnium binary not found")
+        return
+    version = first_line(run_cmd([limnium, "--version"]).stdout)
+    bench.versions[tool] = version or "present"
+    pin_note = maybe_pin(tool, bench.versions[tool])
+    if pin_note:
+        bench.skip_tool(tool, pin_note)
+        return
+    try:
+        src = os.path.join(work, "encrypted-src")
+        shutil.copytree(base_src, src)
+        identity = os.path.join(work, "encrypted-identity.json")
+        generated = run_checked(
+            [limnium, "key", "generate", "--out", identity, "--json"]
+        )
+        public = json.loads(generated.stdout)["public_key"]
+        vault = os.path.join(work, "encrypted-vault")
+        env = {**os.environ, "LIMNIUM_VAULT": vault}
+        run_checked([limnium, "init", "--recipient", public], env=env)
+        base_files = base_file_list(src)
+
+        def backup(tag):
+            before = dir_bytes(vault)
+            out = run_checked(
+                [limnium, "backup", src, "--tag", tag, "--identity", identity, "--json"],
+                env=env,
+            )
+            after = dir_bytes(vault)
+            note = "encrypted vault (X25519 recipient, AEAD drop sealing)"
+            if tag == "cold":
+                try:
+                    entry = json.loads(out.stdout)
+                    note += (
+                        f"; {entry.get('new_slabs', '?')} new slab(s), "
+                        f"{entry.get('new_drops', '?')} new drop(s)"
+                    )
+                except ValueError:
+                    pass
+            bench.add(
+                tool,
+                f"backup ({tag})",
+                out.wall_s,
+                out.cpu_s,
+                after - before,
+                after,
+                notes=note,
+            )
+
+        backup("cold")
+        for i in range(1, INCR_ROUNDS + 1):
+            apply_mutation(src, i, base_files)
+            backup(f"incr{i}")
+        dest = os.path.join(work, "encrypted-restored")
+        restore = run_checked(
+            [
+                limnium,
+                "restore",
+                str(INCR_ROUNDS + 1),
+                "--to",
+                dest,
+                "--identity",
+                identity,
+                "--json",
+            ],
+            env=env,
+        )
+        try:
+            rj = json.loads(restore.stdout)
+            restored = f"{rj.get('files', 0)} file(s), {rj.get('bytes', 0)} B"
+        except ValueError:
+            restored = "restored"
+        bench.add(
+            tool,
+            "restore (latest)",
+            restore.wall_s,
+            restore.cpu_s,
+            0,
+            dir_bytes(vault),
+            notes=restored,
+        )
+    except Exception as exc:  # noqa: BLE001 - record failure honestly
+        bench.add(tool, "failed", notes=str(exc)[:240], measured=False, skipped=True)
+        bench.skipped.append(f"{tool}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -1409,19 +1585,22 @@ def render_report(bench, amp, budget=None):
     lines.append("## Operation detail")
     lines.append("")
     lines.append(
-        "| tool | operation | wall s | CPU s | uploaded/Δ bytes | repo/vault bytes after | notes |"
+        "| tool | operation | wall s | CPU s | peak RSS | uploaded/Δ bytes | "
+        "repo/vault bytes after | notes |"
     )
-    lines.append("|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|")
     for row in bench.rows:
         if row["skipped"]:
             lines.append(
-                f"| {row['tool']} | {row['op']} | — | — | — | — | "
+                f"| {row['tool']} | {row['op']} | — | — | — | — | — | "
                 f"{row['notes'].replace('|', '/')} |"
             )
             continue
+        rss = row.get("peak_rss_bytes", 0)
+        rss_text = _fmt_bytes(rss) if rss else "—"
         lines.append(
             f"| {row['tool']} | {row['op']} | {row['wall_s']:.2f} | "
-            f"{row['cpu_s']:.2f} | {row['uploaded_bytes']} "
+            f"{row['cpu_s']:.2f} | {rss_text} | {row['uploaded_bytes']} "
             f"({_fmt_bytes(row['uploaded_bytes'])}) | {row['total_bytes']} "
             f"({_fmt_bytes(row['total_bytes'])}) | "
             f"{row['notes'].replace('|', '/')} |"
@@ -1612,6 +1791,7 @@ def main():
         bench.logical_bytes = seed_corpus(base_src, CORPUS_MB)
         bench_limnium(work, base_src, bench)
         bench_limnium_profiles(work, bench)
+        bench_limnium_encryption(work, base_src, bench)
         bench_restic(work, base_src, bench)
         bench_borg(work, base_src, bench)
         bench_kopia(work, base_src, bench)
