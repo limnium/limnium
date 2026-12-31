@@ -160,6 +160,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-macos
+          # Release builds must not restore a shared cache (cache
+          # poisoning risk; zizmor cache-poisoning); lookup-only keeps
+          # any cache read-only and never writes a new one.
+          lookup-only: true
 
       - name: Select Xcode (or use the runner default)
         env:
@@ -228,6 +232,7 @@ jobs:
           SPARKLE_PUBLIC_ED_KEY: ${{ vars.SPARKLE_PUBLIC_ED_KEY }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2153 # provided by the step env
           if [[ "${HAS_NOTARY:-false}" == "true" ]]; then
             export ASC_API_KEY_P8="${RUNNER_TEMP}/asc/AuthKey_${ASC_API_KEY_ID}.p8"
           fi
@@ -237,9 +242,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/bin"
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b "${RUNNER_TEMP}/bin"
+          # Pinned syft release; its installer verifies the release
+          # archive checksum. Never track `main` for a release tool.
+          SYFT_VERSION="v1.58.0"
+          curl -sSfL "https://raw.githubusercontent.com/anchore/syft/${SYFT_VERSION}/install.sh" \
+            | sh -s -- -b "${RUNNER_TEMP}/bin" "${SYFT_VERSION}"
+          "${RUNNER_TEMP}/bin/syft" --version
           "${RUNNER_TEMP}/bin/syft" dir:. -o cyclonedx-json > dist/sbom.cyclonedx.json
-          echo "::notice::SBOM written to dist/sbom.cyclonedx.json"
+          python3 scripts/validate-sbom.py --require-crate limnifs-core dist/sbom.cyclonedx.json
+          echo "::notice::SBOM written to dist/sbom.cyclonedx.json and validated"
 
       - name: Append SBOM checksum to SHA256SUMS
         run: |
@@ -404,6 +415,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-linux
+          lookup-only: true
 
       - name: Build and package (CLI, daemon, app)
         run: ./scripts/package-linux.sh --with-app --output dist --version "${VERSION}" --checksums-name SHA256SUMS-linux
@@ -546,6 +558,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-windows
+          lookup-only: true
 
       - name: Build and package (CLI, daemon, app)
         shell: pwsh

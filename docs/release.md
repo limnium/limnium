@@ -104,6 +104,11 @@ Limnium.app/
 | `scripts/package-windows.ps1` | Build/collect `limnium.exe` + `limniumd.exe` + optional `limnium-app.exe` and write the deterministic `limnium-<version>-x86_64-windows.zip` + `SHA256SUMS`; optional WiX MSI when `candle.exe`/`light.exe` are available. |
 | `scripts/ci-release-dry-run-cross.sh` | No-secret cross-platform dry-run used by PR CI: Linux tarball/.deb/.rpm (+ optional AppImage when the app is built and appimagetool is available), checksum verification, unpack + `--version`/`--help`/`--self-test` smoke; plan-only on non-Linux hosts. |
 | `scripts/reproduce-release.sh <tag>` | Rebuild a release from its tag and compare unsigned Mach-O slices against the published DMG. |
+| `scripts/reproducibility-report.py` | Merge the two independent Linux/Windows rebuild comparisons into `reproducibility.json`/`REPRODUCIBILITY.md`; exits non-zero on mismatch. |
+| `scripts/sbom.py` | Deterministic CycloneDX 1.5 SBOM from `cargo metadata --locked` (stdlib Python; dry-runs and offline checks). |
+| `scripts/validate-sbom.py` | Validate a CycloneDX JSON SBOM (structure, unique refs, dependency graph, required crates); `--self-test` included. |
+| `scripts/assurance-checks.py` | CI/local gates: RFC 9116 `security.txt`, SECURITY.md links, audit readiness pack, SHA-pinned Actions + workflow permissions, script self-tests, conservative secret scan. |
+| `scripts/rustsec-triage.py` | Validate `deny.toml` ignores (id + reason) and triage `cargo deny --format json check advisories` / `cargo audit` reports. |
 | `scripts/macho-unsigned-hash.py` | Normalized SHA-256 of a stripped Mach-O (ignores `__LINKEDIT` vmsize page-rounding left by signing). |
 | `scripts/update-appcast.py` | Insert/update a signed `<item>` in the Sparkle appcast template. |
 | `scripts/update-homebrew-templates.py` | Render release-ready cask/formula copies with version, sha256, revision. |
@@ -240,7 +245,9 @@ shasum -a 256 -c SHA256SUMS
      and runs `scripts/release-macos.sh` (which fetches/embeds Sparkle
      2.11.0 + compiles the shim, and passes `--require-sparkle` to
      packaging and preflight),
-  4. generates a CycloneDX SBOM (`syft dir:. -o cyclonedx-json`) and
+  4. generates a CycloneDX SBOM with pinned `syft` `v1.58.0`
+     (`syft dir:. -o cyclonedx-json`), validates it with
+     `scripts/validate-sbom.py --require-crate limnifs-core`, and
      appends its hash to `SHA256SUMS`,
   5. renders the Homebrew templates from `SHA256SUMS` + tag commit SHA and
      stages uniquely named release copies (`limnium-cask.rb`,
@@ -297,7 +304,11 @@ Runs `scripts/ci-release-dry-run.sh` on pull requests touching packaging,
 scripts, workflows, or the crates — with no Apple secrets. It packages an
 ad-hoc signed universal app + DMG, runs the preflight audit, and verifies
 `SHA256SUMS`. It uploads the dry-run DMG/checksums as a workflow artifact
-and never publishes a release. `continue-on-error: true` keeps it
+and never publishes a release. The `assurance-dry-run` job generates and
+validates the deterministic SBOM (`scripts/sbom.py` +
+`scripts/validate-sbom.py`), records `SHA256SUMS` and a provenance note
+(unsigned; signed Sigstore attestations exist only in the release
+workflow), and uploads them as artifacts. `continue-on-error: true` keeps it
 informational while the pipeline beds in; make it required once stable.
 
 ## Cross-platform distribution (Linux and Windows, #108)
@@ -883,6 +894,12 @@ gh workflow run reproducibility.yml -f version=X.Y.Z
 - `docs/security/threat-model.md` §11 keeps its "reproducible-build
   verification" checkbox until a tagged run has produced a matching
   report; tick it with a link to that run.
+
+Verification instructions are published here and mirrored on the download
+page; the supply-chain overview (SBOM validation, provenance, SLSA target
+status, model provenance) is in
+[`docs/security/supply-chain.md`](security/supply-chain.md), and the CI
+gates live in `.github/workflows/assurance.yml`.
 
 ## Sparkle 2 auto-updater
 

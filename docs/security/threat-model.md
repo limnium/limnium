@@ -732,6 +732,15 @@ Threat-model limits of erasure (mirrored from the engine):
   pinned to a commit SHA, and workflows declare minimal `permissions`
   (`contents: read` by default; write scopes only in the release
   packaging jobs).
+- `.github/workflows/assurance.yml` gates every PR on the machine-checkable
+  assurance controls: `scripts/assurance-checks.py` (RFC 9116
+  `security.txt`, audit pack presence/honesty, SHA-pinned Actions,
+  permissions, secret scan), deterministic SBOM generation + validation
+  (`scripts/sbom.py` / `scripts/validate-sbom.py`), RustSec triage
+  (`scripts/rustsec-triage.py --cargo-deny`), dependency review,
+  zizmor/actionlint workflow lint, and a non-publishing OpenSSF
+  Scorecard run on main. The supply-chain overview is
+  [`supply-chain.md`](supply-chain.md).
 
 ### Release-pipeline gates before 1.0
 
@@ -1115,7 +1124,11 @@ release pipeline must produce signed releases and an SBOM.
 
 ### Independent review / pen-test plan
 
-- **Status**: planned, not yet performed (as of 2026-12-16).
+- **Status**: planned, not yet performed (as of 2026-12-16). The
+  audit readiness pack (scope, control matrix, crypto data-flow
+  diagrams, evidence pack, and publication process) is
+  [`audit-readiness.md`](audit-readiness.md); the report publication
+  template is [`audit-report-template.md`](audit-report-template.md).
 - **Scope for the review**:
   1. Vault confidentiality/integrity model and key management: HPKE
      envelope format (`vault.key`, versions 1 X25519 / 2 hybrid

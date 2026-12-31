@@ -1,0 +1,13 @@
+# Limnium security contact and vulnerability disclosure policy (RFC 9116).
+#
+# Source of truth for the repository. The website publishes the same
+# fields at https://limnium.com/.well-known/security.txt (mirrored into
+# the limnium.github.io repository by the owner at deploy time).
+# `scripts/assurance-checks.py` validates this file in CI.
+
+Contact: https://github.com/limnium/limnium/security/advisories/new
+Expires: 2028-12-31T00:00:00.000Z
+Preferred-Languages: en
+Canonical: https://limnium.com/.well-known/security.txt
+Policy: https://github.com/limnium/limnium/blob/main/SECURITY.md
+Acknowledgments: https://github.com/limnium/limnium/security/advisories

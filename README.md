@@ -972,4 +972,7 @@ daemon IPC access control, `serve`/agent bearer tokens, provider
 credentials, supply chain (SBOM, signed and reproducible releases),
 backup tampering/ransomware and Object Lock, hardening defaults, and
 the pre-1.0 independent review plan — is in
-[docs/security/threat-model.md](docs/security/threat-model.md).
+[docs/security/threat-model.md](docs/security/threat-model.md). The
+independent audit readiness pack, supply-chain/SBOM/provenance notes,
+and audit status (not yet performed) are collected in the
+[trust center](docs/trust-center.md).
