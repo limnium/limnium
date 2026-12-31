@@ -203,6 +203,7 @@ pub fn matched_fields_text(fields: &[MatchField]) -> String {
             MatchField::Path => "path",
             MatchField::Metadata => "metadata",
             MatchField::Content => "content",
+            MatchField::Semantic => "semantic",
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -542,6 +543,8 @@ mod tests {
             matched: vec![MatchField::Filename, MatchField::Path],
             snippet: None,
             content_truncated: false,
+            semantic_score: None,
+            extracted: None,
         }
     }
 
@@ -881,7 +884,13 @@ mod tests {
             content_scanned_bytes: 2048,
             content_redacted_files: 2,
             content_skipped_binary: 1,
+            content_extracted_files: 0,
+            extracted_records: 0,
             content_truncated: true,
+            semantic_enabled: false,
+            semantic_model: None,
+            semantic_threshold: 0.0,
+            semantic_scanned_files: 0,
         };
         let summary = search_report_summary(&report);
         assert!(summary.contains("12 hit(s)"), "{summary}");

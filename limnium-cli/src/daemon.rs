@@ -2249,6 +2249,23 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
         Request::IndexClear => with_vault_json(shared, |vault| {
             limnium_core::search_index::clear_index(vault).map_err(|e| e.to_string())
         }),
+        Request::IndexExtract { options } => with_vault_json(shared, |vault| {
+            limnium_core::text_extract::build_extracted_index(vault, options)
+                .map_err(|e| e.to_string())
+        }),
+        Request::SemanticFetch => with_vault_json(shared, |vault| {
+            limnium_core::semantic::fetch_pinned_semantic_model(vault).map_err(|e| e.to_string())
+        }),
+        Request::SemanticBuild { options, model } => with_vault_json(shared, |vault| {
+            limnium_core::semantic::build_semantic_index(vault, options, model)
+                .map_err(|e| e.to_string())
+        }),
+        Request::SemanticStatus => with_vault_json(shared, |vault| {
+            Ok::<_, String>(limnium_core::semantic::semantic_status(vault))
+        }),
+        Request::SemanticClear => with_vault_json(shared, |vault| {
+            limnium_core::semantic::clear_semantic_index(vault).map_err(|e| e.to_string())
+        }),
         Request::Restore {
             seq,
             path,

@@ -41,6 +41,16 @@
 //! never have their payload read unless
 //! [`SearchQuery::include_secrets`] is set.
 //!
+//! Extracted OCR/PDF text from the opt-in `limnium index extract`
+//! store ([`crate::text_extract`], #212) is matched in the same content
+//! field when a record exists for the file's content identity; hits
+//! carry `extracted: ocr|pdf` and the snippet comes from the extracted
+//! text. Semantic search ([`SearchQuery::semantic`], #212) embeds the
+//! query with the installed local model ([`crate::semantic`]), compares
+//! cosine similarity against indexed vectors for every entry that
+//! passes the same filters, and adds a `semantic` match with
+//! `semantic_score` to the hit.
+//!
 //! ## Version runs
 //!
 //! For each `(source, path)` the snapshots selected by the snapshot-level
@@ -78,6 +88,8 @@ pub use crate::search_index::SearchIndexUsage;
 use crate::search_index::{
     content_identity_for, ContentIdentity, SearchIndexFile, SearchIndexLoad,
 };
+use crate::semantic::{SemanticQueryEngine, DEFAULT_SEMANTIC_THRESHOLD};
+use crate::text_extract::{ExtractedKind, ExtractedTextIndex};
 use crate::vault::{parse_manifest, NodeKind, SnapshotEntry, Vault};
 
 /// Default maximum number of hits returned when [`SearchQuery::limit`] is
@@ -95,6 +107,8 @@ pub const MAX_HIT_SNAPSHOTS: usize = 128;
 pub const SCORE_METADATA_MATCH: u32 = 20;
 /// Content match weight.
 pub const SCORE_CONTENT_MATCH: u32 = 10;
+/// Semantic match base weight (plus up to 100 similarity points).
+pub const SCORE_SEMANTIC_MATCH: u32 = 30;
 /// Filename exact-match weight.
 pub const SCORE_NAME_EXACT: u32 = 100;
 /// Filename prefix-match weight.
@@ -163,11 +177,13 @@ pub enum MatchField {
     Path,
     Metadata,
     Content,
+    Semantic,
 }
 
 /// Search query and filters across snapshots (#113).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // independent opt-in query toggles
 pub struct SearchQuery {
     /// Query text. Required (non-empty after trimming). Case-insensitive;
     /// `*`/`?` are globs for filename/path matching only.
@@ -198,8 +214,16 @@ pub struct SearchQuery {
     /// uid/gid, mtime (UTC date-time), and size in decimal bytes.
     pub metadata: bool,
     /// Opt in to reading file payload prefixes and matching query text in
-    /// them (literal case-insensitive substring).
+    /// them (literal case-insensitive substring). Extracted OCR/PDF text
+    /// from `limnium index extract` is matched too when present.
     pub content: bool,
+    /// Opt in to on-device semantic search (#212): embed the query with
+    /// the installed local model and match indexed file vectors. Blends
+    /// with every filter on this query.
+    pub semantic: bool,
+    /// Cosine-similarity floor for semantic hits (`None` =
+    /// [`DEFAULT_SEMANTIC_THRESHOLD`]).
+    pub semantic_threshold: Option<f32>,
     /// Disable [`DEFAULT_CONTENT_EXCLUDES`] for content search.
     pub include_secrets: bool,
     /// Path patterns (prefix or glob) excluded from the results and from
@@ -292,6 +316,13 @@ impl SearchQuery {
                 ));
             }
         }
+        if let Some(threshold) = self.semantic_threshold {
+            if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+                return Err(VaultError::InvalidSearch(
+                    "semantic threshold must be between 0 and 1".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -329,12 +360,20 @@ pub struct SearchHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
     /// The content hit was found within a bounded prefix shorter than
-    /// the file.
+    /// the file (or extracted text cut at the per-content byte cap).
     pub content_truncated: bool,
+    /// Cosine similarity when `matched` includes `semantic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
+    /// Extraction kind when the content match came from indexed OCR/PDF
+    /// text rather than a raw payload prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted: Option<ExtractedKind>,
 }
 
 /// Result of one snapshot-wide search (#113).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // feature/capability flags on the report
 pub struct SearchReport {
     pub query: String,
     /// Catalog snapshots before snapshot-level filtering.
@@ -359,9 +398,27 @@ pub struct SearchReport {
     /// Version runs skipped by the default secret exclusion.
     pub content_redacted_files: usize,
     pub content_skipped_binary: usize,
+    /// Files whose content match consulted indexed extracted text (#212).
+    #[serde(default)]
+    pub content_extracted_files: usize,
+    /// Records available in the extracted-text store (#212).
+    #[serde(default)]
+    pub extracted_records: usize,
     /// The content budget was exhausted or a file's inspected prefix was
     /// cut by the budget.
     pub content_truncated: bool,
+    /// Semantic search was requested and its vector index was loaded.
+    #[serde(default)]
+    pub semantic_enabled: bool,
+    /// Name of the embedding model that served the semantic query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_model: Option<String>,
+    /// Cosine-similarity threshold applied to semantic hits.
+    #[serde(default)]
+    pub semantic_threshold: f32,
+    /// Eligible files that had an indexed vector compared to the query.
+    #[serde(default)]
+    pub semantic_scanned_files: usize,
 }
 
 /// Optional filters for [`path_history`].
@@ -430,17 +487,28 @@ pub fn search_vault_with_usage(
     query: &SearchQuery,
 ) -> Result<(SearchReport, SearchIndexUsage)> {
     search_vault_common_prepare(vault, query)?;
+    let extracted = if query.content {
+        Some(crate::text_extract::load_extracted_index_for_query(vault))
+    } else {
+        None
+    };
+    let semantic = if query.semantic {
+        Some(SemanticQueryEngine::load(vault, query.query.trim())?)
+    } else {
+        None
+    };
     if query.content {
-        let report = search_vault_inner(vault, query, None)?;
+        let report = search_vault_inner(vault, query, None, extracted.as_ref(), semantic.as_ref())?;
         return Ok((report, SearchIndexUsage::content_streaming()));
     }
     match crate::search_index::load_fresh_index(vault) {
         SearchIndexLoad::Fresh(index) => {
-            let report = search_vault_inner(vault, query, Some(index.as_ref()))?;
+            let report =
+                search_vault_inner(vault, query, Some(index.as_ref()), None, semantic.as_ref())?;
             Ok((report, SearchIndexUsage::used()))
         }
         SearchIndexLoad::Fallback { state, notice } => {
-            let report = search_vault_inner(vault, query, None)?;
+            let report = search_vault_inner(vault, query, None, None, semantic.as_ref())?;
             Ok((report, SearchIndexUsage::fallback(state, notice)))
         }
     }
@@ -455,7 +523,17 @@ pub fn search_vault_with_usage(
 /// Same as [`search_vault`].
 pub fn search_vault_streaming(vault: &mut Vault, query: &SearchQuery) -> Result<SearchReport> {
     search_vault_common_prepare(vault, query)?;
-    search_vault_inner(vault, query, None)
+    let extracted = if query.content {
+        Some(crate::text_extract::load_extracted_index_for_query(vault))
+    } else {
+        None
+    };
+    let semantic = if query.semantic {
+        Some(SemanticQueryEngine::load(vault, query.query.trim())?)
+    } else {
+        None
+    };
+    search_vault_inner(vault, query, None, extracted.as_ref(), semantic.as_ref())
 }
 
 fn search_vault_common_prepare(vault: &mut Vault, query: &SearchQuery) -> Result<()> {
@@ -472,6 +550,8 @@ fn search_vault_inner(
     vault: &mut Vault,
     query: &SearchQuery,
     index: Option<&SearchIndexFile>,
+    extracted: Option<&ExtractedTextIndex>,
+    semantic: Option<&SemanticQueryEngine>,
 ) -> Result<SearchReport> {
     let qtext = query.query.trim().to_string();
     let qlower = qtext.to_lowercase();
@@ -490,6 +570,9 @@ fn search_vault_inner(
         .content_budget_bytes
         .unwrap_or(DEFAULT_CONTENT_BUDGET_BYTES);
     let extension_filter = query.extension.as_deref().map(normalize_extension);
+    let semantic_threshold = query
+        .semantic_threshold
+        .unwrap_or(DEFAULT_SEMANTIC_THRESHOLD);
     let mut report = SearchReport {
         query: qtext.clone(),
         snapshots_total,
@@ -506,7 +589,13 @@ fn search_vault_inner(
         content_scanned_bytes: 0,
         content_redacted_files: 0,
         content_skipped_binary: 0,
+        content_extracted_files: 0,
+        extracted_records: extracted.map_or(0, |store| store.records.len()),
         content_truncated: false,
+        semantic_enabled: semantic.is_some(),
+        semantic_model: semantic.map(|engine| engine.model_name().to_string()),
+        semantic_threshold,
+        semantic_scanned_files: 0,
     };
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut tracks: BTreeMap<usize, BTreeMap<String, PathTrack>> = BTreeMap::new();
@@ -549,6 +638,9 @@ fn search_vault_inner(
                     prev_same,
                     &view,
                     content_enabled,
+                    extracted,
+                    semantic,
+                    semantic_threshold,
                     &mut report,
                     &mut hits,
                     &mut tracks,
@@ -598,6 +690,9 @@ fn search_vault_inner(
                 prev_same,
                 &view,
                 content_enabled,
+                extracted,
+                semantic,
+                semantic_threshold,
                 &mut report,
                 &mut hits,
                 &mut tracks,
@@ -1015,6 +1110,8 @@ struct PathTrack {
     matched_path: bool,
     matched_metadata: bool,
     content_match: Option<ContentMatch>,
+    semantic_score: Option<f32>,
+    extracted: Option<ExtractedKind>,
 }
 
 struct ContentTask<'a> {
@@ -1229,14 +1326,14 @@ fn metadata_matches(
     .any(|field| contains_ci(field, query_lower))
 }
 
-fn secret_excluded(path: &str) -> bool {
+pub(crate) fn secret_excluded(path: &str) -> bool {
     let lowered_path = path.to_lowercase();
     DEFAULT_CONTENT_EXCLUDES.iter().any(|pattern| {
         path_matches(pattern, path) || path_matches(&pattern.to_lowercase(), &lowered_path)
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn observe_entry<'b>(
     selection: &SnapshotSelection,
     query: &SearchQuery,
@@ -1248,6 +1345,9 @@ fn observe_entry<'b>(
     prev_same: Option<usize>,
     view: &EntryView<'_, 'b>,
     content_enabled: bool,
+    extracted: Option<&ExtractedTextIndex>,
+    semantic: Option<&SemanticQueryEngine>,
+    semantic_threshold: f32,
     report: &mut SearchReport,
     hits: &mut Vec<SearchHit>,
     tracks: &mut BTreeMap<usize, BTreeMap<String, PathTrack>>,
@@ -1275,6 +1375,21 @@ fn observe_entry<'b>(
             view.gid,
             view.size,
         );
+    let semantic_score = if let Some(engine) = semantic {
+        if eligible && kind == NodeKind::File {
+            match engine.similarity(view.content) {
+                Some(similarity) => {
+                    report.semantic_scanned_files += 1;
+                    (similarity >= semantic_threshold).then_some(similarity)
+                }
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let path_tracks = tracks.entry(source_id).or_default();
     if let Some(track) = path_tracks.get_mut(display) {
         if prev_same == Some(track.core.end_ord)
@@ -1284,6 +1399,9 @@ fn observe_entry<'b>(
             track.core.end_ord = ord;
             if matched_metadata {
                 track.matched_metadata = true;
+            }
+            if track.semantic_score.is_none() {
+                track.semantic_score = semantic_score;
             }
             return;
         }
@@ -1310,6 +1428,8 @@ fn observe_entry<'b>(
             matched_path,
             matched_metadata,
             content_match: None,
+            semantic_score,
+            extracted: None,
         },
     );
     if let Some(old) = old {
@@ -1325,6 +1445,23 @@ fn observe_entry<'b>(
             ) {
                 if !query.include_secrets && secret_excluded(display) {
                     report.content_redacted_files += 1;
+                } else if let Some(record) =
+                    extracted.and_then(|store| store.record_for(view.content))
+                {
+                    report.content_extracted_files += 1;
+                    if let Some((start, end)) = find_case_insensitive(&record.text, qtext) {
+                        let snippet = make_snippet(&record.text, start, end);
+                        if let Some(track) = tracks
+                            .get_mut(&source_id)
+                            .and_then(|path_tracks| path_tracks.get_mut(display))
+                        {
+                            track.content_match = Some(ContentMatch {
+                                snippet,
+                                truncated: record.truncated,
+                            });
+                            track.extracted = Some(record.kind);
+                        }
+                    }
                 } else {
                     tasks.push(ContentTask {
                         source_id,
@@ -1457,7 +1594,13 @@ fn finalize_run(
         return None;
     }
     let content_matched = track.content_match.is_some();
-    if track.name_score == 0 && !track.matched_path && !track.matched_metadata && !content_matched {
+    let semantic_matched = track.semantic_score.is_some();
+    if track.name_score == 0
+        && !track.matched_path
+        && !track.matched_metadata
+        && !content_matched
+        && !semantic_matched
+    {
         return None;
     }
     let mut score = track.name_score;
@@ -1476,6 +1619,10 @@ fn finalize_run(
     if content_matched {
         score += SCORE_CONTENT_MATCH;
         matched.push(MatchField::Content);
+    }
+    if let Some(similarity) = track.semantic_score {
+        score += SCORE_SEMANTIC_MATCH + (similarity.clamp(0.0, 1.0) * 100.0).round() as u32;
+        matched.push(MatchField::Semantic);
     }
     let core = track.core;
     let first = &selection.entries[core.start_ord];
@@ -1509,6 +1656,8 @@ fn finalize_run(
         matched,
         snippet,
         content_truncated,
+        semantic_score: track.semantic_score,
+        extracted: track.extracted,
     })
 }
 
