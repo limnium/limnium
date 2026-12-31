@@ -84,6 +84,7 @@ pub struct AlgorithmEntry {
 
 /// The complete Limnium algorithm registry (deterministic order).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn algorithm_registry() -> Vec<AlgorithmEntry> {
     fn entry(
         id: &str,
@@ -493,15 +494,19 @@ fn scan_signatures(vault_dir: &Path) -> Result<SignatureInventory> {
             let name = entry.file_name().to_string_lossy().to_string();
             if let Some(manifest_name) = name.strip_suffix(".sig") {
                 let bytes = fs::read(&path)?;
-                let scheme = limnifs_core::signing::decode_limsig(&bytes)
-                    .map(|sig| signature_scheme_name(sig.scheme).to_string())
-                    .unwrap_or_else(|_| "unknown".to_string());
+                let scheme = limnifs_core::signing::decode_limsig(&bytes).map_or_else(
+                    |_| "unknown".to_string(),
+                    |sig| signature_scheme_name(sig.scheme).to_string(),
+                );
                 *inventory.by_scheme.entry(scheme).or_insert(0) += 1;
                 sidecars += 1;
                 if !dir.join(manifest_name).is_file() {
                     manifests += 1;
                 }
-            } else if name.ends_with(".lim") {
+            } else if std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lim"))
+            {
                 manifests += 1;
             }
         }

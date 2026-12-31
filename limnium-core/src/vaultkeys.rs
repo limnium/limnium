@@ -1429,7 +1429,7 @@ pub fn verify_limsig(sig_bytes: &[u8]) -> Result<ManifestSignature> {
 ///
 /// Returns an error for a truncated or unknown header.
 pub fn limsig_blob_len(bytes: &[u8]) -> Result<usize> {
-    if bytes.len() < 6 || &bytes[..4] != signing::LIMSIG_MAGIC {
+    if bytes.len() < 6 || bytes[..4] != signing::LIMSIG_MAGIC {
         return Err(corrupt("signature: bad .limsig magic or truncated header"));
     }
     match bytes[4] {
@@ -5424,6 +5424,16 @@ pub fn vault_metadata_sealed(vault_dir: &Path) -> Result<bool> {
     VaultKeyStore::new(vault_dir).metadata_sealed()
 }
 
+/// Count per-drop `.lkey` envelopes under `vault_dir` by envelope
+/// version (#292 inventory helper).
+///
+/// # Errors
+///
+/// Returns an error when a `.lkey` file is unreadable or malformed.
+pub fn drop_envelope_inventory(vault_dir: &Path) -> Result<std::collections::BTreeMap<u8, u64>> {
+    VaultKeyStore::new(vault_dir).drop_envelope_versions()
+}
+
 #[cfg(test)]
 mod threshold_tests {
     use super::*;
@@ -5501,14 +5511,4 @@ mod threshold_tests {
         ];
         assert!(recover_threshold_key(&forged_set).is_err());
     }
-}
-
-/// Count per-drop `.lkey` envelopes under `vault_dir` by envelope
-/// version (#292 inventory helper).
-///
-/// # Errors
-///
-/// Returns an error when a `.lkey` file is unreadable or malformed.
-pub fn drop_envelope_inventory(vault_dir: &Path) -> Result<std::collections::BTreeMap<u8, u64>> {
-    VaultKeyStore::new(vault_dir).drop_envelope_versions()
 }

@@ -593,6 +593,7 @@ fn mtls_clients_push_probe_and_remote_restore_with_client_auth() {
         ca_file: None,
         client_cert: Some(client_cert.clone()),
         client_key: Some(client_key.clone()),
+        kx_policy: None,
     };
 
     // Agent push with client auth succeeds; without it the handshake fails.
@@ -667,6 +668,7 @@ fn mtls_clients_push_probe_and_remote_restore_with_client_auth() {
         ca_file: None,
         client_cert: Some(client_cert.clone()),
         client_key: None,
+        kx_policy: None,
     };
     let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &unpaired)
         .expect_err("unpaired client cert rejected")
@@ -679,6 +681,7 @@ fn mtls_clients_push_probe_and_remote_restore_with_client_auth() {
         ca_file: None,
         client_cert: Some(other_cert),
         client_key: Some(client_key.clone()),
+        kx_policy: None,
     };
     let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &mismatched)
         .expect_err("mismatched client key rejected")
@@ -691,6 +694,7 @@ fn mtls_clients_push_probe_and_remote_restore_with_client_auth() {
         ca_file: Some(work.0.join("missing-ca.pem")),
         client_cert: Some(client_cert),
         client_key: Some(client_key),
+        kx_policy: None,
     };
     let error = limnium_core::http::HttpClient::new_with_tls(&url, None, &missing)
         .expect_err("missing CA file rejected")

@@ -30,7 +30,7 @@
 //! `LDKE` magic with version byte 4 ([`encode_drop_envelope_v4`]).
 //!
 //! Pure Rust: `fips203` (ML-KEM, already in the engine's dependency
-//! tree), RustCrypto `aes-gcm`, `hkdf`/`sha2`, and `blake3`.
+//! tree), `RustCrypto` `aes-gcm`, `hkdf`/`sha2`, and `blake3`.
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
@@ -75,16 +75,16 @@ pub const VAULT_KEY_MAGIC: &[u8; 4] = b"LVKE";
 /// Magic for per-drop `.lkey` v4 envelopes.
 pub const DROP_ENVELOPE_MAGIC: &[u8; 4] = b"LDKE";
 /// Fixed v4 header length for `vault.key`: magic(4) + version(1) +
-/// aead_id(1) + count(4).
+/// `aead_id`(1) + count(4).
 const VAULT_HEADER_LEN: usize = 10;
 /// Fixed v4 header length for drop envelopes: magic(4) + version(1) +
-/// aead_id(1) + drop_id(32) + count(4).
+/// `aead_id`(1) + `drop_id`(32) + count(4).
 const DROP_HEADER_LEN: usize = 42;
 /// Fixed per-record suffix length: public key + ciphertext + nonce +
-/// wrapped_len.
+/// `wrapped_len`.
 const RECORD_FIXED_LEN: usize =
     MLKEM1024_ENCAPS_KEY_LEN + MLKEM1024_CIPHERTEXT_LEN + CNSA2_NONCE_LEN + 4;
-/// Minimum record size: alg(1) + ref_len(2) + fixed.
+/// Minimum record size: alg(1) + `ref_len`(2) + fixed.
 const MIN_RECORD_LEN: usize = 1 + 2 + RECORD_FIXED_LEN;
 
 fn corrupt(message: impl Into<String>) -> VaultError {

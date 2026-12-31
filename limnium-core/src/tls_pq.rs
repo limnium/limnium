@@ -280,7 +280,7 @@ impl ActiveKeyExchange for ActiveClient {
 }
 
 /// Build the pure-Rust rustls [`CryptoProvider`](rustls::crypto::CryptoProvider)
-/// for `policy`: the RustCrypto cipher suites and signature
+/// for `policy`: the `RustCrypto` cipher suites and signature
 /// verification algorithms with the KX group list selected by the
 /// policy.
 #[must_use]
@@ -402,6 +402,7 @@ mod tests {
 
     /// Real rustls handshake (no network socket) between a
     /// `hybrid-required` client and server.
+    #[allow(clippy::items_after_statements)]
     fn edge_handshake(
         client_policy: TlsKxPolicy,
         server_policy: TlsKxPolicy,
