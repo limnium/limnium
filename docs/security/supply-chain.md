@@ -86,8 +86,13 @@ Implemented controls:
   `.github/workflows/assurance.yml` fails any workflow that introduces
   an unpinned `uses:`, a `write-all` permission, or a missing
   `permissions:` block.
-- `actions/dependency-review-action` (pinned SHA) reviews dependency
-  changes on every pull request.
+- Dependency review (`actions/dependency-review-action`) is prepared
+  for repositories with the GitHub dependency graph / GitHub Advanced
+  Security enabled; that repository setting is owner-gated and currently
+  unsupported on `limnium/limnium`, so `cargo-deny` (license + advisory
+  gate) and the assurance RustSec triage job are the enforced dependency
+  controls today. If the owner enables dependency graph, re-add the
+  pinned `actions/dependency-review-action` job to `assurance.yml`.
 - Workflows are linted with `zizmor` and `actionlint` (pinned) and
   scored with the OpenSSF Scorecard action (pinned, scheduled).
 - Reproducibility (below) is part of the L3-style evidence: two

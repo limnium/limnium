@@ -7,8 +7,10 @@ name: Assurance
 #   * deterministic CycloneDX SBOM from `cargo metadata --locked`,
 #     validated by scripts/validate-sbom.py;
 #   * RustSec advisory triage against deny.toml (`scripts/rustsec-triage.py`);
-#   * dependency review on pull requests;
 #   * zizmor + actionlint workflow audit (all actions pinned by SHA);
+# (GitHub dependency review requires the dependency graph / GHAS to be
+# enabled for the repository — an owner-gated setting; `cargo-deny` and
+# the RustSec triage job enforce dependency advisories/licenses in CI.)
 #   * OpenSSF Scorecard (scheduled / main; non-publish, SARIF artifact).
 #
 # The release workflow keeps the canonical syft SBOM + Sigstore build
@@ -84,23 +86,6 @@ jobs:
       - name: Triage advisories (unignored findings fail; ignores need reasons)
         run: python3 scripts/rustsec-triage.py --deny-toml deny.toml --cargo-deny
 
-  dependency-review:
-    name: Dependency review
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/dependency-review-action@56339e523c0409420f6c2c9a2f4292bbb3c07dd3 # v4.8.0
-        with:
-          fail-on-severity: high
-          comment-summary-in-pr: on-failure
-
   workflow-lint:
     name: Workflow audit (zizmor + actionlint)
     runs-on: ubuntu-latest
@@ -116,9 +101,15 @@ jobs:
           online-audits: false
           version: 1.30.1
           advanced-security: false
-      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2
-        with:
-          tool: actionlint@1.7.9
+      - name: Install actionlint (pinned release + SHA-256)
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          curl -sSfL -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.9/actionlint_1.7.9_linux_amd64.tar.gz
+          echo "233b280d05e100837f4af1433c7b40a5dcb306e3aa68fb4f17f8a7f45a7df7b4  actionlint.tar.gz" | sha256sum -c -
+          tar xzf actionlint.tar.gz actionlint
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
       - name: actionlint
         run: actionlint
 
