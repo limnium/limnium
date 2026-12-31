@@ -55,7 +55,7 @@ use crate::error::{Result, VaultError};
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource};
 use crate::pit::normalize_snapshot_path;
-use crate::vault::parse_manifest;
+use crate::vault::parse_manifest_at;
 use crate::vaultkeys::{RecipientIdentity, VaultKeyStore};
 
 /// FUSE root inode number: the kernel always addresses node `1` as the
@@ -424,7 +424,7 @@ impl SnapshotFs {
             sealed_state,
             &format!("snapshot {} manifest", choice.seq),
         )?;
-        let (blob, root_inode) = parse_manifest(&bytes)?;
+        let (blob, root_inode) = parse_manifest_at(&bytes, vault_dir)?;
         Self::from_manifest(
             choice.seq,
             &choice.name,

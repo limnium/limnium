@@ -169,6 +169,10 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "getrandom"] }
 sha1 = "0.10"
+# MD5 for PostgreSQL `md5` password authentication (#302): MIT/Apache-2.0,
+# pure Rust (RustCrypto digest 0.11, already in Cargo.lock through the
+# SMB mock/NTLM dev tree). Only the DB client uses it in the product build.
+md-5 = "0.11"
 # chacha20-poly1305@openssh.com SSH packet cipher: chacha20 0.9 +
 # poly1305 0.8 (both MIT OR Apache-2.0, MSRV 1.56, pure Rust, no C;
 # already in Cargo.lock through chacha20poly1305 0.10.1).
@@ -270,8 +274,9 @@ windows = { version = "0.58", features = [
 # response signing use the pure-Rust primitives directly). Dev-dependencies
 # only; not in the core/CLI/daemon build.
 [dev-dependencies]
+# `md-5` is a regular dependency (PostgreSQL md5 auth, #302) so the SMB
+# test mock can reuse it; only `md4` is test-only.
 md4 = "0.11"
-md-5 = "0.11"
 
 # Test-only platform crates for building fidelity fixtures.
 [target.'cfg(unix)'.dev-dependencies]

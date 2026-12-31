@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+pub mod db;
 pub mod identity;
 pub mod saas;
 #[allow(unused_imports)]

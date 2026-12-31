@@ -55,7 +55,7 @@ use limnifs_core::vault::VaultIndex;
 use crate::hydrate::HydrationCache;
 use crate::locator::{LocatorRegistry, LocatorSlabSource};
 use crate::serve::TokenScope;
-use crate::vault::parse_manifest;
+use crate::vault::parse_manifest_at;
 
 /// URL prefix of the `WebDAV` bridge.
 pub const DAV_PREFIX: &str = "/dav";
@@ -602,7 +602,8 @@ fn load_manifest_snapshot(
         &format!("snapshot {seq} manifest"),
     )
     .ok()?;
-    let (blob, root_inode) = parse_manifest(&bytes).ok()?;
+    let (blob, root_inode) =
+        parse_manifest_at(&bytes, manifests_dir.parent().unwrap_or(manifests_dir)).ok()?;
     let paths = query::path_map(&blob, root_inode).ok()?;
     Some(DavSnapshot {
         seq,

@@ -17,16 +17,36 @@ table and the nightly regression gate.
   | `config` | corpus size (MiB), incremental rounds, prune keep-latest, mutation model, logical bytes, and the `profile_compare` block (`corpus_mb`, `incr_rounds`, `profiles`) for the #273 profile-comparison rows |
   | `hardware` | platform, machine, CPU count, memory, CPU model |
   | `tools` | tool versions for the vault benchmark and squashfs harness |
-  | `rows` | one object per measured operation: `tool`, `op`, `wall_s`, `cpu_s`, `peak_rss_bytes` (per-child peak RSS where POSIX `wait4` reports it; absent in older baselines), `uploaded_bytes`, `total_bytes`, `notes`, `measured`, `skipped`. Profile-comparison rows use `tool` values `limnium[<profile>]` (e.g. `limnium[balanced]`, `limnium[archive]`), and the encryption-overhead phase uses `limnium[encrypted]`, so the regression gate — which filters `tool == "limnium"` — never mixes them into the default-profile baseline phases |
+  | `rows` | one object per measured operation: `tool`, `op`, `wall_s`, `cpu_s`, `peak_rss_bytes` (per-child peak RSS where POSIX `wait4` reports it; absent in older baselines), `uploaded_bytes`, `total_bytes`, `notes`, `measured`, `skipped` (`wall_s`/`cpu_s` are medians when `config.rounds > 1`; rows also carry `rounds`, `wall_samples_s`, `wall_min_s`, `wall_max_s`). Profile-comparison rows use `tool` values `limnium[<profile>]` (e.g. `limnium[balanced]`, `limnium[archive]`), and the encryption-overhead phase uses `limnium[encrypted]`, so the regression gate — which filters `tool == "limnium"` — never mixes them into the default-profile baseline phases |
+  | `config.engine_version` | limnifs engine version (also in `tools.bench.limnifs-engine`); the gate refuses to compare across engine versions |
+  | `config.rounds`, `config.warmup_rounds` | timed rounds and discarded warm-up rounds (#304) |
+  | `config.chunk_kb`, `config.profile` | default-profile overrides used for tuning sweeps (`BENCH_CHUNK_KB`, `BENCH_PROFILE`); part of the gate's config key |
+  | `phase_samples` | per-phase wall seconds for every timed round (`backup_cold_s`, `backup_incremental_total_s`, `verify_full_s`, `prune_s`, `restore_path_s`, `restore_latest_s`) |
+  | `phase_stats` | per-phase median, min, max, q1, q3, IQR, mean, trimmed mean, stdev, samples |
+  | `peak_child_rss_bytes` | peak RSS observed across benchmark child processes (`getrusage` maxrss; macOS bytes, Linux KiB-normalized) |
+  | `hardware.load_average` | 1/5/15-minute load average at measurement time (disclosed, not hidden) |
   | `cold_restore_budget` | deterministic 100-file / 10 TiB-simulated cold-restore budget harness row |
   | `squashfs_amp` | squashfs amplification harness rows/versions |
   | `skipped` | every tool or harness that was absent or failed (never fabricated) |
 
 - Newest dated file = the committed baseline. The nightly `bench.yml`
-  regression gate compares each fresh run against it and opens/updates
-  the `bench-regression` tracking issue when any Limnium phase (cold
-  backup, incremental backup total, full verify, prune, single-file
-  restore, full restore) is more than 10% slower than the baseline.
+  regression gate picks the newest **comparable** baseline (same config,
+  engine version and hardware signature; see `bench/compare_results.py`)
+  and opens/updates the `bench-regression` tracking issue when any
+  Limnium phase (cold backup, incremental backup total, full verify,
+  prune, single-file restore, full restore) is more than 10% slower than
+  the baseline **and** the median delta exceeds the larger IQR (the
+  noise band). A change over the threshold that stays inside the noise
+  band is reported as `ok (noise)`. Results from a different engine
+  version or hardware are reported as `not comparable` and skipped
+  rather than mis-flagged; `--ignore-engine` / `--ignore-hardware` force
+  a comparison for triage.
+- `bench/scale-bench.py` emits a separate `kind: limnium-scale-bench`
+  JSON: realistic corpora (source tree, media, archives, databases, VM
+  disk), a metadata-heavy million-file tree, incremental transfer,
+  restore/verify/prune timings, peak RSS, and a clearly-labelled
+  `petabyte_projection` derived only from measured rates (every formula
+  and input is recorded).
 
 ## Reproduce
 
@@ -49,6 +69,26 @@ Check a fresh run against the committed baseline:
 python3 bench/compare_results.py bench_results.json --baseline-dir bench/results
 ```
 
+Multi-round variance run (median + IQR per phase; recommended for
+gate/re-baseline work):
+
+```sh
+BENCH_ROUNDS=3 BENCH_WARMUP=1 python3 bench/vault-bench.py
+```
+
+Scale suite (realistic corpora + million-file metadata tree + peak
+RSS + petabyte projection):
+
+```sh
+BENCH_MILLION_FILES=1000000 python3 bench/scale-bench.py
+```
+
+Gate unit tests (pure Python):
+
+```sh
+python3 -m unittest discover -s bench -p "test_*.py"
+```
+
 ## Methodology and verdicts
 
 - Every tool runs the same deterministic synthetic corpus and mutation
@@ -63,6 +103,21 @@ python3 bench/compare_results.py bench_results.json --baseline-dir bench/results
   verdict.
 
 ## Current baseline
+
+`2026-12-31-engine-0.4.13.json` is the current committed baseline for
+limnifs engine **0.4.13** (#304): three timed rounds plus one warm-up
+round (`BENCH_ROUNDS=3 BENCH_WARMUP=1`) on `macOS-14.1.1-arm64`
+(Apple M1 Max, 10 cores, 64 GiB), with per-phase `phase_samples`,
+`phase_stats` (median/min/max/IQR), `hardware.load_average`
+(`[95.9, 109.48, 133.09]` at run end), and the #88 cold-restore budget
+PASS row. The regression gate selects the newest **comparable**
+baseline (same config, engine version and hardware signature), so this
+file supersedes the older engine 0.4.11 / 0.4.9 / 0.3.68 points for
+engine 0.4.13 runs while those files remain as history (see
+`docs/performance.md` for the #243 triage: the 12-16 engine 0.3.68
+baseline used 256 KiB chunks vs the `balanced` profile's 64 KiB chunks,
+657 vs 2,746 cold drops, so the +34.7% incremental gate hit was a
+stale cross-engine baseline, not a product regression).
 
 `2026-12-31.json` is the re-baselined run with LimniFS engine **0.4.11**
 (#280), recorded on `macOS-14.1.1-arm64-arm-64bit` (Apple M1 Max, 10

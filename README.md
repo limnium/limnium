@@ -1073,6 +1073,38 @@ NBD/iSCSI client scripts
 ecosystem: Python/JS/Rust SDKs (`sdk/`), plugin/hook SDK and conformance
 vectors ([`docs/plugin-sdk.md`](docs/plugin-sdk.md)), and a deterministic
 CycloneDX SBOM generator (`scripts/generate-sbom.py`).
+### Database point-in-time and CDC backups (#302)
+
+`limnium db backup|restore|pitr|list` protects PostgreSQL, MySQL/MariaDB,
+SQL Server, MongoDB, and Redis directly: consistent base backups plus
+incremental change-log archiving (WAL streaming, binlog dump, TDS
+full/differential/log chain, oplog tail, Redis replication stream) with
+point-in-time recovery to a chosen timestamp or LSN. Every wire protocol
+is implemented in pure Rust (no `pg_dump`/`mysqldump`/`sqlcmd`/`redis-cli`
+subprocesses, no C client libraries); credentials are references only
+(`env:`, `file:`, `keychain:`); TLS uses the same pure-Rust rustls stack
+with no insecure-skip-verify mode. Backups are committed as ordinary flat
+vault snapshots (tag `db:<id>`), so client-side encryption, dedup,
+`verify`, `prune`, and `drill` apply unchanged; checkpoints make log
+streams resumable and every archived segment carries a verified SHA-256.
+See [`docs/database-backup.md`](docs/database-backup.md) for the
+compatibility matrix, PITR guarantees and limitations, CLI reference,
+and test layout.
+
+### Performance and benchmarks (#304)
+
+The benchmark suite measures backup (cold + incremental mutation rounds),
+restore, single-file restore, verify (full/sample/frame audit), prune,
+and peak RSS on deterministic corpora, with multi-round medians and IQR
+noise bands (`BENCH_ROUNDS`), a variance-aware regression gate that only
+compares matching config/engine/hardware (`bench/compare_results.py`),
+a PR smoke benchmark, and a scale suite (`bench/scale-bench.py`) covering
+realistic source/media/archive/database/VM-disk corpora, a million-file
+metadata-heavy tree, and a clearly-labelled petabyte projection derived
+from measured rates. See
+[`docs/performance.md`](docs/performance.md) and
+[`bench/results/README.md`](bench/results/README.md) for methodology,
+results, and reproduction commands.
 
 ### Guarantees
 

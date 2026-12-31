@@ -1108,7 +1108,7 @@ impl Vault {
     /// skipped; a missing or corrupt manifest is an error.
     pub fn snapshot_slab_ids(&mut self, seq: u64) -> Result<Vec<SlabId>> {
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let drops = crate::restore::drop_universe(&blob, root_inode)?;
         let mut slabs: std::collections::BTreeSet<SlabId> = std::collections::BTreeSet::new();
         for drop in drops {
@@ -1129,7 +1129,7 @@ impl Vault {
         };
         let seq = seq.unwrap_or(latest.seq);
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let mut drops = crate::restore::drop_universe(&blob, root_inode)?;
         drops.sort_unstable();
         drops.dedup();
@@ -1662,7 +1662,7 @@ impl Vault {
             VaultError::InvalidInput(format!("snapshot {seq} is not a device snapshot"))
         })?;
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let paths = query::path_map(&blob, root_inode)?;
         let image_path = PathBuf::from(crate::device::DEVICE_IMAGE_NAME);
         let path_entry = paths.get(&image_path).ok_or_else(|| {
@@ -1834,7 +1834,7 @@ impl Vault {
         device: Option<crate::device::DeviceMetadata>,
     ) -> Result<SnapshotEntry> {
         let root_hex = hex(&written.root);
-        let (blob, root_inode) = parse_manifest(&written.thin_manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&written.thin_manifest, &self.dir)?;
         let summary = query::size_summary(&blob, root_inode)?;
 
         self.ensure_catalog_unlocked()?;
@@ -2429,7 +2429,7 @@ impl Vault {
         let mut births = std::collections::BTreeMap::new();
         for entry in &self.catalog.snapshots {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             for drop in crate::restore::drop_universe(&blob, root_inode)? {
                 if let Some(slab) = DropRegistry::slab_of(&self.store.index, drop.as_bytes()) {
                     births
@@ -3015,7 +3015,7 @@ impl Vault {
             return Ok(CostsReport::default());
         };
         let manifest = self.manifest_bytes(entry.seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let slab_index = self.engine_slab_index();
         let mut slab_store = SlabStore::load_mmap_in(&self.dir, &slab_index)?;
         if let Some(ring) = self.drop_keyring.clone() {
@@ -3416,7 +3416,7 @@ impl Vault {
         self.require_key_for_encrypted("verify frames")?;
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let mut ids: Vec<DropId> = crate::restore::drop_universe(&blob, root_inode)?;
         ids.sort_unstable();
         ids.dedup();
@@ -3525,7 +3525,7 @@ impl Vault {
         }
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let mut ids: Vec<DropId> = crate::restore::drop_universe(&blob, root_inode)?;
         ids.dedup();
         if ids.is_empty() {
@@ -3599,8 +3599,13 @@ impl Vault {
         let root = self.entry_owned(seq)?.root;
         let manifest = self.manifest_bytes(seq)?;
         if opts.mode == ScrubMode::Hashes {
-            let check =
-                crate::scrub::check_manifest_chain(&manifest, &root, seq, &self.store.index);
+            let check = crate::scrub::check_manifest_chain(
+                &manifest,
+                &root,
+                seq,
+                &self.store.index,
+                &self.dir,
+            );
             return Ok(crate::scrub::ScrubReport {
                 snapshot: seq,
                 mode: ScrubMode::Hashes.as_str().to_string(),
@@ -3635,7 +3640,7 @@ impl Vault {
         opts: &crate::scrub::ScrubOptions,
     ) -> Result<crate::scrub::ScrubReport> {
         use crate::scrub::ScrubMode;
-        let (blob, root_inode) = parse_manifest(manifest)?;
+        let (blob, root_inode) = parse_manifest_at(manifest, &self.dir)?;
         let mut ids = crate::restore::drop_universe(&blob, root_inode)?;
         ids.sort_unstable();
         ids.dedup();
@@ -3925,7 +3930,7 @@ impl Vault {
         self.ensure_catalog_unlocked()?;
         let seq = seq.or_else(|| self.latest().map(|e| e.seq)).unwrap_or(0);
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         Ok(crate::restore::drop_universe(&blob, root_inode)?
             .into_iter()
             .map(|d| drop_prefix(&d))
@@ -3982,7 +3987,7 @@ impl Vault {
             self.refresh()?;
         }
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let paths = query::path_map(&blob, root_inode)?;
         let prefix = Self::restore_prefix(&paths, subpath)?;
         let drops = crate::restore::selected_drops(&blob, &paths, &prefix)?;
@@ -4008,7 +4013,7 @@ impl Vault {
             self.refresh()?;
         }
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let paths = query::path_map(&blob, root_inode)?;
         let key = PathBuf::from(crate::pit::normalize_snapshot_path(path));
         let Some(entry) = paths.get(&key) else {
@@ -4035,10 +4040,10 @@ impl Vault {
     ) -> Result<crate::pit::DiffReport> {
         self.ensure_catalog_unlocked()?;
         let from_manifest = self.manifest_bytes(from)?;
-        let (from_blob, from_root) = parse_manifest(&from_manifest)?;
+        let (from_blob, from_root) = parse_manifest_at(&from_manifest, &self.dir)?;
         let from_paths = query::path_map(&from_blob, from_root)?;
         let to_manifest = self.manifest_bytes(to)?;
-        let (to_blob, to_root) = parse_manifest(&to_manifest)?;
+        let (to_blob, to_root) = parse_manifest_at(&to_manifest, &self.dir)?;
         let to_paths = query::path_map(&to_blob, to_root)?;
         crate::pit::diff_maps(
             &from_blob,
@@ -4092,7 +4097,7 @@ impl Vault {
     pub fn restore_estimate(&self, seq: u64, subpath: Option<&str>) -> Result<RestoreCostPlan> {
         self.ensure_catalog_unlocked()?;
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let paths = query::path_map(&blob, root_inode)?;
         let prefix = Self::restore_prefix(&paths, subpath)?;
         let drops = crate::restore::selected_drops(&blob, &paths, &prefix)?;
@@ -4204,7 +4209,7 @@ impl Vault {
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
         for entry in &self.catalog.snapshots {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             let root = entry.root_bytes()?;
             if keep.contains(&entry.seq) {
                 keep_roots.push(root);
@@ -4265,7 +4270,7 @@ impl Vault {
         let mut keep_roots: Vec<[u8; 32]> = Vec::new();
         for entry in &self.catalog.snapshots {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             let root = entry.root_bytes()?;
             if keep.contains(&entry.seq) {
                 keep_roots.push(root);
@@ -4641,7 +4646,7 @@ impl Vault {
         let mut live = std::collections::BTreeSet::new();
         for entry in &self.catalog.snapshots {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             for drop in crate::restore::drop_universe(&blob, root_inode)? {
                 live.insert(*drop.as_bytes());
             }
@@ -5058,19 +5063,39 @@ pub struct GcReport {
     pub failed: Vec<String>,
 }
 
-/// Parse a thin (or standalone) manifest into its metadata blob and
-/// root inode number.
+/// Parse a thin (or standalone) manifest with inline metadata into its
+/// metadata blob and root inode number.
 pub fn parse_manifest(bytes: &[u8]) -> Result<(MetadataBlob, u64)> {
+    parse_manifest_inner(bytes, None)
+}
+
+/// Parse a manifest whose metadata may be externalized to a sidecar
+/// file stored in `vault_dir` (metadata-heavy snapshots above the
+/// engine's 1 MiB inline ceiling — e.g. 100k+ file trees; engine
+/// `read_external_metadata` path, #304).
+pub fn parse_manifest_at(bytes: &[u8], vault_dir: &Path) -> Result<(MetadataBlob, u64)> {
+    parse_manifest_inner(bytes, Some(vault_dir))
+}
+
+fn parse_manifest_inner(bytes: &[u8], vault_dir: Option<&Path>) -> Result<(MetadataBlob, u64)> {
     let mut cursor = ManifestCursor::new(bytes);
     limnifs_core::parse_manifest_header(&mut cursor)?;
     limnifs_core::parse_feature_flags_section(&mut cursor)?;
     let meta_ref = limnifs_core::parse_metadata_reference(&mut cursor)?;
-    let Some(raw) = meta_ref.inline_metadata else {
-        return Err(VaultError::Corrupt(
-            "manifest carries external metadata; vault manifests must inline it".to_string(),
-        ));
+    let raw = if let Some(raw) = meta_ref.inline_metadata {
+        Vec::from(&*raw)
+    } else {
+        let dir = vault_dir.ok_or_else(|| {
+            VaultError::Corrupt(
+                "manifest carries external metadata and no vault directory was provided"
+                    .to_string(),
+            )
+        })?;
+        limnifs_core::metadata_reference::read_external_metadata(
+            &meta_ref,
+            &dir.join("vault-manifest"),
+        )?
     };
-    let raw = Vec::from(&*raw);
     let blob = parse_metadata_blob(&mut ManifestCursor::new(&raw))?;
     let root = blob
         .root_inode_number()
@@ -5344,7 +5369,7 @@ impl Vault {
             .find(|e| e.seq == seq)
             .ok_or(VaultError::SnapshotNotFound(seq))?;
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let paths = query::path_map(&blob, root_inode)?;
 
         // Previous snapshot of the same source, for carried markers.
@@ -5358,7 +5383,7 @@ impl Vault {
             .map(|e| {
                 self.manifest_bytes(e.seq)
                     .ok()
-                    .and_then(|bytes| parse_manifest(&bytes).ok())
+                    .and_then(|bytes| parse_manifest_at(&bytes, &self.dir).ok())
                     .and_then(|(blob, root)| query::path_map(&blob, root).ok())
             })
             .unwrap_or_default();
@@ -5450,7 +5475,7 @@ impl Vault {
         let mut versions: Vec<FileVersion> = Vec::new();
         for entry in &self.catalog.snapshots {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             let paths = query::path_map(&blob, root_inode)?;
             let Some(item) = paths.get(target) else {
                 continue;
@@ -5486,7 +5511,7 @@ impl Vault {
             std::collections::BTreeMap::new();
         for entry in self.catalog.snapshots.iter().rev() {
             let manifest = self.manifest_bytes(entry.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
             for (path, item) in query::path_map(&blob, root_inode)? {
                 let key = path.to_string_lossy().replace('\\', "/");
                 let slot = seen.entry(key).or_insert((0, None, entry.created_ms));
@@ -5502,7 +5527,7 @@ impl Vault {
             }
         }
         let manifest = self.manifest_bytes(seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, &self.dir)?;
         let cold_drops = self.cold_drop_bytes()?;
         let rows = query::path_map(&blob, root_inode)?
             .into_iter()
@@ -6338,7 +6363,7 @@ mod sealed_metadata_tests {
         };
         vault.snapshot(&src, "s2", &opts).expect("snapshot 2");
         let manifest2 = vault.manifest_bytes(2).expect("manifest 2");
-        let (blob, root) = parse_manifest(&manifest2).expect("parse manifest 2");
+        let (blob, root) = parse_manifest_at(&manifest2, vault.dir()).expect("parse manifest 2");
         assert!(query::size_summary(&blob, root).is_ok());
         drop(vault);
         for (rel, bytes) in snapshot_dir_bytes(&vault_dir) {
@@ -6400,7 +6425,7 @@ mod sealed_metadata_tests {
         vault.unlock_with_identity(&identity).expect("unlock");
         assert!(!vault.metadata_sealed());
         let manifest = vault.manifest_bytes(1).expect("plaintext manifest");
-        let (blob, root) = parse_manifest(&manifest).expect("parse");
+        let (blob, root) = parse_manifest_at(&manifest, vault.dir()).expect("parse");
         assert!(query::size_summary(&blob, root).is_ok());
     }
 
@@ -6474,7 +6499,7 @@ mod sealed_metadata_tests {
         assert!(!vault.is_catalog_locked());
         assert_eq!(vault.snapshots().len(), 2);
         let manifest = vault.manifest_bytes(1).expect("manifest 1");
-        let (blob, root) = parse_manifest(&manifest).expect("parse manifest 1");
+        let (blob, root) = parse_manifest_at(&manifest, vault.dir()).expect("parse manifest 1");
         assert!(query::size_summary(&blob, root).is_ok());
     }
 }

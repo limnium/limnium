@@ -77,7 +77,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VaultError};
 use crate::http::read_chunked_body_limited;
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
-use crate::vault::{now_ms, parse_manifest, SnapshotEntry};
+use crate::vault::{now_ms, parse_manifest_at, SnapshotEntry};
 use crate::webdav::{DavResponse, WebDavBridge};
 
 pub use crate::tls::TlsInfo;
@@ -1522,7 +1522,7 @@ fn load_local_catalog(
             raw
         };
         let created_ms = file_mtime_ms(&path).unwrap_or_else(now_ms);
-        if let Some(entry) = local_catalog_entry(&name, &bytes, created_ms) {
+        if let Some(entry) = local_catalog_entry(&name, &bytes, created_ms, vault_dir) {
             catalog.snapshots.push(entry);
         }
     }
@@ -1538,7 +1538,12 @@ fn file_mtime_ms(path: &Path) -> Option<u64> {
     u64::try_from(elapsed.as_millis()).ok()
 }
 
-fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<SnapshotEntry> {
+fn local_catalog_entry(
+    name: &str,
+    manifest: &[u8],
+    created_ms: u64,
+    vault_dir: &Path,
+) -> Option<SnapshotEntry> {
     let stem = name.strip_suffix(".lim")?;
     let (seq_text, root) = stem.split_once('-')?;
     let seq = seq_text.parse::<u64>().ok()?;
@@ -1547,7 +1552,7 @@ fn local_catalog_entry(name: &str, manifest: &[u8], created_ms: u64) -> Option<S
     }
     let mut logical_bytes = 0;
     let mut regular_files = 0;
-    if let Ok((blob, root_inode)) = parse_manifest(manifest) {
+    if let Ok((blob, root_inode)) = parse_manifest_at(manifest, vault_dir) {
         if let Ok(summary) = query::size_summary(&blob, root_inode) {
             logical_bytes = summary.logical_bytes;
             regular_files = summary.regular_files;
@@ -2596,7 +2601,9 @@ fn put_object(ctx: &ServerCtx, host: &str, kind: ObjectKind, name: &str, body: &
         ObjectKind::Manifest => None,
     };
     let catalog_entry = match kind {
-        ObjectKind::Manifest => local_catalog_entry(name, &plaintext_body, now_ms()),
+        ObjectKind::Manifest => {
+            local_catalog_entry(name, &plaintext_body, now_ms(), &ctx.vault_dir)
+        }
         ObjectKind::Slab => None,
     };
 
@@ -3220,7 +3227,7 @@ fn finalize_upload(
             Response::json(201, "Created", &payload)
         }
         ObjectKind::Manifest => {
-            let entry = local_catalog_entry(name, body, now_ms());
+            let entry = local_catalog_entry(name, body, now_ms(), &ctx.vault_dir);
             if let Err(error) = register_catalog_entry(ctx, state, entry) {
                 return Response::text(500, "Internal Server Error", format!("catalog: {error}"));
             }

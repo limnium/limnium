@@ -319,7 +319,7 @@ pub fn export_vm_image(
     let _guard = TempGuard(staging.clone());
     std::fs::create_dir_all(&staging)?;
     let erofs_path = staging.join("root.erofs");
-    let (blob, root_inode) = crate::vault::parse_manifest(&manifest)?;
+    let (blob, root_inode) = crate::vault::parse_manifest_at(&manifest, vault.dir())?;
     let (stats, erofs_verification) =
         vault.with_slab_source(|source| -> Result<(ErofsStats, ErofsVerificationReport)> {
             let mut writer = BufWriter::new(File::create(&erofs_path)?);
@@ -1676,7 +1676,8 @@ mod tests {
             .snapshot(&src, "erofs", &SnapshotOptions::default())
             .expect("snapshot");
         let manifest = vault.manifest_bytes(1).expect("manifest");
-        let (blob, root) = crate::vault::parse_manifest(&manifest).expect("parse manifest");
+        let (blob, root) =
+            crate::vault::parse_manifest_at(&manifest, vault.dir()).expect("parse manifest");
         let image_path = dir.join("root.erofs");
         let (stats, verification) = vault
             .with_slab_source(|source| {

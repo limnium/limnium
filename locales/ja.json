@@ -246,6 +246,7 @@
     "cli.cmd.man.about": "`limnium` と全サブコマンド、および `limniumd` の roff man ページをディレクトリに生成（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
     "cli.cmd.alerts.about": "アラート: デッドマンスイッチのハートビートとテストアラート (#211)。Webhook は `limnium notify` で設定します",
     "cli.cmd.import.about": "既存のバックアップリポジトリを接続してインポートします (#205)",
+    "cli.cmd.db.about": "データベースのポイントインタイムおよび CDC バックアップ (#302): PostgreSQL、MySQL/MariaDB、SQL Server (TDS)、MongoDB、Redis — 純粋な Rust のワイヤプロトコル、クライアントバイナリなし",
     "cli.cmd.ai.about": "オプトインの AI アシスタント: OpenAI 互換のモデルエンドポイントによる読み取り専用の Q&A、重複レビュー、フォルダー整理プラン（助言のみ）",
     "web.title": "Limnium ボールト",
     "web.access_token": "アクセストークン",

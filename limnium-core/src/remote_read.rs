@@ -66,7 +66,7 @@ use crate::error::{Result, VaultError};
 use crate::notify::{AlertEvent, AlertKind};
 use crate::provider_route::{self, ProviderRouter};
 use crate::tier::RetrievalTier;
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 
 /// Default remote slab cache directory, relative to the vault
 /// directory. Nested under the vault's owner-only hydration cache
@@ -1159,10 +1159,10 @@ impl RemoteReader {
             vault.refresh()?;
         }
         let from_manifest = vault.manifest_bytes(from)?;
-        let (from_blob, from_root) = parse_manifest(&from_manifest)?;
+        let (from_blob, from_root) = parse_manifest_at(&from_manifest, vault.dir())?;
         let from_paths = limnifs_core::query::path_map(&from_blob, from_root)?;
         let to_manifest = vault.manifest_bytes(to)?;
-        let (to_blob, to_root) = parse_manifest(&to_manifest)?;
+        let (to_blob, to_root) = parse_manifest_at(&to_manifest, vault.dir())?;
         let to_paths = limnifs_core::query::path_map(&to_blob, to_root)?;
 
         let remote_only = snapshot_uses_remote_only_slabs(vault, to)?;

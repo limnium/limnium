@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::restore::{self, FidelityMode, RestoreOptions};
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 use crate::vm_export::{verify_erofs_image, ErofsVerificationReport};
 
 /// Default number of files sampled per drill.
@@ -194,7 +194,7 @@ pub fn run_drill(vault: &mut Vault, opts: &DrillOptions) -> Result<DrillReport> 
     let wall_start = Instant::now();
     let (seq, entry) = resolve_snapshot(vault, opts.seq)?;
     let manifest = vault.manifest_bytes(seq)?;
-    let (blob, root_inode) = parse_manifest(&manifest)?;
+    let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
     let paths = query::path_map(&blob, root_inode)?;
     let files_total = regular_file_count(&paths);
     let selected = select_files(&paths, opts.seed, opts.sample_count);

@@ -3581,6 +3581,67 @@ fn handle_policy_reload(shared: &Arc<Mutex<Shared>>) -> Reply {
 /// Reload the resolved policy from disk, run one maintenance pass, and
 /// persist the resulting cadence state. Returns the outcome so callers
 /// can serialize the report; alerts are raised through the alert center.
+/// Run due database backups (#302) on the daemon's schedule loop. Each
+/// source's `--schedule-secs` cadence is evaluated inside
+/// `limnium_core::db::backup_due`; failures are reported as telemetry
+/// and never abort the snapshot schedule.
+fn run_scheduled_db_backups(shared: &Arc<Mutex<Shared>>) {
+    let (vault, vault_dir) = match shared.lock() {
+        Ok(state) => (Arc::clone(&state.vault), state.vault_dir.clone()),
+        Err(_) => return,
+    };
+    let Ok(config) = limnium_core::db::load_config(&vault_dir) else {
+        return;
+    };
+    if config
+        .sources
+        .iter()
+        .all(|source| source.schedule_secs.is_none())
+    {
+        return;
+    }
+    let backend: Arc<dyn limnium_core::credentials::KeychainBackend> =
+        Arc::new(limnium_core::credentials::SystemKeychain);
+    let now = now_ms();
+    let Ok(mut vault_guard) = vault.lock() else {
+        return;
+    };
+    match limnium_core::db::backup_due(&mut vault_guard, now, backend) {
+        Ok(report) => {
+            for entry in &report.reports {
+                telemetry(
+                    "db-backup",
+                    serde_json::json!({
+                        "source": entry.source,
+                        "engine": entry.engine,
+                        "kind": entry.kind,
+                        "backup_id": entry.backup_id,
+                        "snapshot_seq": entry.snapshot.as_ref().map(|s| s.seq),
+                        "bytes": entry.bytes_written,
+                    }),
+                );
+            }
+            for failure in &report.failures {
+                telemetry(
+                    "error",
+                    serde_json::json!({
+                        "message": format!(
+                            "scheduled db backup failed for {}: {}",
+                            failure.source, failure.error
+                        ),
+                    }),
+                );
+            }
+        }
+        Err(error) => telemetry(
+            "error",
+            serde_json::json!({
+                "message": format!("scheduled db backups failed: {error}"),
+            }),
+        ),
+    }
+}
+
 fn run_policy_maintenance(
     shared: &Arc<Mutex<Shared>>,
     options: &MaintenanceOptions,
@@ -3873,6 +3934,7 @@ fn otel_snapshot(shared: &Arc<Mutex<Shared>>) -> Option<crate::otel::OtelSnapsho
 /// state plus the on-disk verify-coverage ledger (#202). Vault figures
 /// come from a fresh status when the vault lock is free, otherwise from
 /// the cached status a running snapshot leaves behind.
+#[allow(clippy::too_many_lines)]
 fn metrics_snapshot(shared: &Arc<Mutex<Shared>>) -> crate::metrics::MetricsSnapshot {
     let (
         vault_dir,
@@ -3930,6 +3992,15 @@ fn metrics_snapshot(shared: &Arc<Mutex<Shared>>) -> crate::metrics::MetricsSnaps
     let paused_reason = paused
         .or(schedule_paused.then_some("user"))
         .map(str::to_string);
+    let db_list = (!vault_dir.as_os_str().is_empty())
+        .then(|| limnium_core::db::list(&vault_dir, None).ok())
+        .flatten();
+    let db_last_backup_ms = db_list.as_ref().and_then(|list| {
+        list.sources
+            .iter()
+            .filter_map(|status| status.state.last_success_ms)
+            .max()
+    });
     crate::metrics::MetricsSnapshot {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         now_ms: now_ms(),
@@ -3962,6 +4033,10 @@ fn metrics_snapshot(shared: &Arc<Mutex<Shared>>) -> crate::metrics::MetricsSnaps
         paused_reason,
         snapshot_in_progress: in_progress,
         alerts_by_kind,
+        db_sources: db_list.as_ref().map(|list| list.sources.len()),
+        db_backups: db_list.as_ref().map(|list| list.backups.len()),
+        db_segments: db_list.as_ref().map(|list| list.segments),
+        db_last_backup_ms,
     }
 }
 
@@ -5550,6 +5625,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBo
                     if run_source_snapshot_extra(shared, source, manual_exclusions.as_ref()) && once
                     {
                         run_scheduled_maintenance(shared);
+                        run_scheduled_db_backups(shared);
                         run_scheduled_export(shared);
                         run_scheduled_duplicates_monitor(shared);
                         return 0;
@@ -5557,6 +5633,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBo
                 }
                 cycle += 1;
                 run_scheduled_maintenance(shared);
+                run_scheduled_db_backups(shared);
                 run_scheduled_export(shared);
                 if cycle % AUDIT_EVERY_CYCLES == 0 {
                     run_periodic_audit(shared, cycle);

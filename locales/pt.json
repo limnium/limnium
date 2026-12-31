@@ -246,6 +246,7 @@
     "cli.cmd.man.about": "Gera páginas man roff para `limnium` e cada subcomando além de `limniumd` em um diretório (`limnium.1`, `limnium-<cmd>.1`, `limniumd.1`)",
     "cli.cmd.alerts.about": "Alertas: batimentos dead-man's switch e alertas de teste (#211); os webhooks são configurados com `limnium notify`",
     "cli.cmd.import.about": "Anexar e importar repositórios de backup existentes (#205)",
+    "cli.cmd.db.about": "Backups de bancos de dados point-in-time e CDC (#302): PostgreSQL, MySQL/MariaDB, SQL Server (TDS), MongoDB e Redis — protocolos de rede em Rust puro, sem binários clientes",
     "cli.cmd.ai.about": "Assistente de IA opcional: endpoint de modelo compatível com OpenAI para perguntas e respostas somente leitura, revisão de duplicatas e planos de organização de pastas (apenas consultivo)",
     "web.title": "Cofre Limnium",
     "web.access_token": "Token de acesso",

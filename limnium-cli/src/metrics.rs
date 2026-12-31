@@ -50,6 +50,14 @@ pub struct MetricsSnapshot {
     pub snapshot_in_progress: bool,
     /// Alert-center records by kind wire name (bounded history).
     pub alerts_by_kind: BTreeMap<String, usize>,
+    /// Configured database backup sources (#302).
+    pub db_sources: Option<usize>,
+    /// Recorded database backups across sources (#302).
+    pub db_backups: Option<usize>,
+    /// Archived database log segments across sources (#302).
+    pub db_segments: Option<usize>,
+    /// Latest successful database backup time (unix ms, #302).
+    pub db_last_backup_ms: Option<u64>,
 }
 
 /// One HTTP response from [`handle_request`].
@@ -376,6 +384,38 @@ pub fn render(snapshot: &MetricsSnapshot) -> String {
             })
             .collect::<Vec<_>>(),
     );
+    if let Some(sources) = snapshot.db_sources {
+        push_metric(
+            &mut out,
+            "db_sources",
+            "gauge",
+            "Configured database backup sources.",
+            sources,
+        );
+        push_metric(
+            &mut out,
+            "db_backups",
+            "gauge",
+            "Recorded database backups across sources.",
+            snapshot.db_backups.unwrap_or(0),
+        );
+        push_metric(
+            &mut out,
+            "db_segments",
+            "gauge",
+            "Archived database log segments across sources.",
+            snapshot.db_segments.unwrap_or(0),
+        );
+    }
+    if let Some(last) = snapshot.db_last_backup_ms {
+        push_metric(
+            &mut out,
+            "db_last_backup_timestamp_seconds",
+            "gauge",
+            "Unix time of the last successful database backup.",
+            seconds(last),
+        );
+    }
     out
 }
 

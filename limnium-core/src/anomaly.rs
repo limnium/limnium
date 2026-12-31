@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::retention::path_matches;
-use crate::vault::{parse_manifest, SnapshotEntry, Vault};
+use crate::vault::{parse_manifest_at, SnapshotEntry, Vault};
 
 /// Anomaly report layout version.
 pub const ANOMALY_REPORT_VERSION: u32 = 1;
@@ -531,7 +531,7 @@ fn content_key(blob: &MetadataBlob, inode_number: u64) -> String {
 
 fn load_snapshot_state(vault: &Vault, entry: &SnapshotEntry) -> Result<SnapshotState> {
     let manifest = vault.manifest_bytes(entry.seq)?;
-    let (blob, root) = parse_manifest(&manifest)?;
+    let (blob, root) = parse_manifest_at(&manifest, vault.dir())?;
     let paths = query::path_map(&blob, root)?;
     let mut files = BTreeMap::new();
     let mut total_bytes = 0u64;

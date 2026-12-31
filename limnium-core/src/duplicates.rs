@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
 use crate::space::{hardlink_key, mtime_ms, CleanupCandidate, ScanIssue};
-use crate::vault::{parse_manifest, SnapshotEntry, Vault};
+use crate::vault::{parse_manifest_at, SnapshotEntry, Vault};
 
 /// Default Jaccard overlap threshold for near-duplicate clusters.
 pub const DEFAULT_MIN_JACCARD: f64 = 0.25;
@@ -3744,7 +3744,7 @@ fn collect_vault_records(
         }
         scanned.push(entry.seq);
         let manifest = vault.manifest_bytes(entry.seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
         let paths = query::path_map(&blob, root_inode)?;
         for (path, info) in &paths {
             if path.as_os_str().is_empty() {
