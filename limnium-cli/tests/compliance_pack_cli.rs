@@ -109,14 +109,6 @@ const FRAMEWORKS: [&str; 6] = ["iso27001", "soc2", "nis2", "dora", "gdpr", "eu-a
 #[test]
 #[allow(clippy::too_many_lines)]
 fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
-    // A fixed report time just after the backups so RPO checks pass and the
-    // signed bundles are byte-deterministic across runs.
-    let fixed_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis() as u64
-        + 1_000;
-    let fixed_at_text = fixed_at.to_string();
     let work = workdir("pack");
     let _guard = Guard(work.clone());
     let vault = work.join("vault");
@@ -137,6 +129,14 @@ fn compliance_pack_signs_verifies_offline_and_detects_tamper_and_drift() {
     signed_backup(&vault, &src, &signer, "one");
     signed_backup(&vault, &src, &signer, "two");
     run(&["verify", "--json"], &vault);
+    // A fixed report time just after the backups so RPO and signed-snapshot
+    // checks pass and the signed bundles are byte-deterministic across runs.
+    let fixed_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as u64
+        + 1_000;
+    let fixed_at_text = fixed_at.to_string();
 
     let pack_path = work.join("pack.json");
     let markdown_path = work.join("pack.md");
