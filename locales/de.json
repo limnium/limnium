@@ -253,6 +253,8 @@
     "cli.cmd.storage-anchor-verify.about": "Einen Storage-Anker-Beweis (JSON oder `.ots`) gegen Manifest-Root und optionalen Bitcoin-Block-Header prüfen (#201).",
     "cli.cmd.por.about": "Proof-of-Retrievability-Stichprobenprüfungen über LMSK-v2-Frame-Commitments (#201): Drops herausfordern, nur die geforderten Frames dekodieren und gegen den Container-Footer prüfen, ohne zu dekodieren",
     "cli.cmd.erase.about": "Drops in einem mit Per-Drop-Schlüsseln versiegelten Vault kryptografisch löschen (#201): ihre Per-Drop-Schlüsselumschläge vernichten und einen hash-verketteten Löschdatensatz anhängen (zuerst Plan; Ausführung mit --confirm <plan_id>)",
-    "cli.cmd.verify-erasure.about": "Das Lösch-Auditprotokoll prüfen (#201): Hash-Ketten-Integrität und dass jeder erfasste Drop keinen Schlüsselumschlag mehr hat"
+    "cli.cmd.verify-erasure.about": "Das Lösch-Auditprotokoll prüfen (#201): Hash-Ketten-Integrität und dass jeder erfasste Drop keinen Schlüsselumschlag mehr hat",
+    "cli.cmd.residency.about": "Datenresidenz- und Souveränitätsrichtlinie: anwenden, anzeigen, prüfen, Bericht, verifizieren (#295).",
+    "cli.cmd.dsr.about": "Betroffenenanfragen / eDiscovery: suchen, exportieren, löschen, verifizieren über Snapshots mit Audit-Protokoll (#295)."
   }
 }

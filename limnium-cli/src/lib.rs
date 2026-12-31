@@ -3,6 +3,7 @@
 //! and output helpers.
 
 pub mod compliance;
+pub mod compliance_pack;
 pub mod config;
 pub mod daemon;
 pub mod diagnostics;

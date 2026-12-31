@@ -1,0 +1,919 @@
+{
+  "version": 1,
+  "kind": "limnium-compliance-catalog",
+  "description": "Control catalog for `limnium compliance pack`. Mappings are self-assessment evidence maps, not certifications.",
+  "frameworks": [
+    {
+      "id": "iso27001",
+      "name": "ISO/IEC 27001:2022",
+      "version": "2022",
+      "description": "Information security management system \u2014 Annex A controls mapped to Limnium capabilities and vault evidence.",
+      "certification_note": "Self-assessment evidence mapping only. Limnium holds no ISO/IEC 27001 certificate; certification requires an accredited certification audit (owner-gated).",
+      "controls": [
+        {
+          "id": "A.5.1",
+          "title": "Policies for information security",
+          "requirement": "Information security policy and topic-specific policies shall be defined, approved by management, published, and reviewed at planned intervals.",
+          "capability": "Versioned policy engine (`policy.json`) with a BLAKE3 digest recorded in the evidence bundle.",
+          "evidence_checks": [
+            "policy.defined"
+          ],
+          "evidence_sources": [
+            "policy.json",
+            "docs/policy.md"
+          ],
+          "attestation": "Management approval and periodic review of the security policy are organizational controls not evidenced by vault state."
+        },
+        {
+          "id": "A.5.15",
+          "title": "Access control",
+          "requirement": "Rules to control physical and logical access to information and other associated assets shall be established and implemented.",
+          "capability": "Scoped, hashed bearer tokens for `limnium serve` (per-host quotas, snapshot/path scopes, expiry) with an access review summary.",
+          "evidence_checks": [
+            "access.tokens",
+            "access.transport"
+          ],
+          "evidence_sources": [
+            "serve.json (token hashes only)",
+            "serve-stats.json",
+            "access review in compliance pack"
+          ],
+          "attestation": "Token issuance, revocation, and periodic access review are operator procedures.",
+          "gap": "No SSO/RBAC or per-user MFA: access is OS account permissions plus scoped shared-secret bearer tokens."
+        },
+        {
+          "id": "A.5.24",
+          "title": "Information security incident management planning and preparation",
+          "requirement": "The organization shall plan and prepare for managing information security incidents.",
+          "capability": "Alert center (`alerts.json`) records verification failures, PoR failures, rollback, hold changes, and remote-read failures; disclosure runbook in `SECURITY.md`.",
+          "evidence_checks": [
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "SECURITY.md",
+            "docs/security/vulnerability-disclosure.md"
+          ],
+          "attestation": "Incident response roles, escalation, and tabletop exercises are organizational processes."
+        },
+        {
+          "id": "A.5.33",
+          "title": "Protection of records",
+          "requirement": "Records shall be protected from loss, destruction, unauthorized access, unauthorized alteration, and unauthorized release.",
+          "capability": "Append-only WORM audit chain, legal holds, signed catalog anchor, and retention policy digest.",
+          "evidence_checks": [
+            "integrity.worm",
+            "integrity.audit_chain",
+            "integrity.anchor"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "catalog.anchor.json",
+            "policy.json"
+          ]
+        },
+        {
+          "id": "A.5.34",
+          "title": "Privacy and protection of personally identifiable information (PII)",
+          "requirement": "The organization shall identify and meet requirements regarding the protection of PII.",
+          "capability": "Data residency/egress policy with hash-chained egress ledger, DSR search/export/delete ledger, legal-hold refusal.",
+          "evidence_checks": [
+            "residency.policy",
+            "residency.ledger",
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "residency.json",
+            "egress-ledger.jsonl",
+            "dsr-ledger.jsonl"
+          ],
+          "attestation": "Data protection impact assessments, records of processing, and DSR identity verification are organizational."
+        },
+        {
+          "id": "A.8.8",
+          "title": "Management of technical vulnerabilities",
+          "requirement": "Information about technical vulnerabilities shall be obtained in a timely fashion, exposure evaluated, and appropriate measures taken.",
+          "capability": "Coordinated disclosure policy, GitHub private advisories, RustSec triage (`cargo-deny` + `scripts/rustsec-triage.py`), SBOM and provenance.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "SECURITY.md",
+            "docs/security/vulnerability-disclosure.md",
+            "docs/security/supply-chain.md",
+            "deny.toml"
+          ],
+          "attestation": "Vulnerability intake, patching SLAs, and release approval are documented processes; no independent audit has been completed."
+        },
+        {
+          "id": "A.8.10",
+          "title": "Information deletion",
+          "requirement": "Information stored in information systems, devices, or any other storage media shall be deleted when no longer required.",
+          "capability": "Cryptographic erasure through per-drop key envelopes (`limnium erase`, `erasure.log`) and DSR delete with decision report and ledger.",
+          "evidence_checks": [
+            "erasure.log",
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "erasure.log",
+            "dsr-ledger.jsonl",
+            "docs/verifiable-storage.md"
+          ],
+          "gap": "Cryptographic erasure requires per-drop-key vaults (`limnium init --per-drop-keys`); unencrypted or shared-key vaults cannot guarantee selective deletion of historical copies, and remote replicas or backups carry independent key envelopes."
+        },
+        {
+          "id": "A.8.13",
+          "title": "Information backup",
+          "requirement": "Backup copies of information, software, and systems shall be maintained and regularly tested.",
+          "capability": "Flat content-addressed snapshots, signed manifests, RPO target checks, and scheduled restore drills.",
+          "evidence_checks": [
+            "rpo.target",
+            "snapshots.signed",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "catalog.json",
+            "maintenance.json",
+            "health.json"
+          ],
+          "attestation": "Backup scope, RPO/RTO targets, and offsite/immutable copy policy are operator responsibilities."
+        },
+        {
+          "id": "A.8.15",
+          "title": "Logging",
+          "requirement": "Logs that record activities, exceptions, faults, and other relevant events shall be produced, stored, protected, and analysed.",
+          "capability": "Hash-chained WORM audit log, alert history, egress ledger, and DSR ledger; diagnostics redact secrets and paths.",
+          "evidence_checks": [
+            "integrity.audit_chain",
+            "alerts.incidents",
+            "residency.ledger",
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "alerts.json",
+            "egress-ledger.jsonl",
+            "dsr-ledger.jsonl"
+          ]
+        },
+        {
+          "id": "A.8.16",
+          "title": "Monitoring activities",
+          "requirement": "Networks, systems, and applications shall be monitored for anomalous behaviour and appropriate actions taken.",
+          "capability": "Alert center with optional webhook delivery, heartbeat dead-man's-switch, verify/scrub/PoR schedules, and restore drills.",
+          "evidence_checks": [
+            "alerts.incidents",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "maintenance.json"
+          ],
+          "attestation": "Alert destinations, on-call rotation, and acknowledgement tracking are operator-configured."
+        },
+        {
+          "id": "A.8.24",
+          "title": "Use of cryptography",
+          "requirement": "Rules for the effective use of cryptography shall be defined and implemented.",
+          "capability": "AEAD drop sealing, Ed25519 (or opt-in ML-DSA-65) manifest signatures, HPKE X25519/hybrid envelopes, signed catalog anchors.",
+          "evidence_checks": [
+            "snapshots.signed",
+            "integrity.anchor",
+            "integrity.worm"
+          ],
+          "evidence_sources": [
+            "keys/signers.json",
+            "catalog.anchor.json",
+            "docs/design/encryption.md"
+          ],
+          "attestation": "Algorithm approval, key custody policy, and rotation cadence are organizational decisions."
+        }
+      ]
+    },
+    {
+      "id": "soc2",
+      "name": "SOC 2 Trust Services Criteria",
+      "version": "2017 (rev. 2022)",
+      "description": "Security, availability, confidentiality, processing integrity, and privacy criteria mapped to Limnium capabilities and evidence.",
+      "certification_note": "Self-assessment evidence mapping only. Limnium holds no SOC 2 report; a SOC 2 examination requires an independent CPA firm (owner-gated).",
+      "controls": [
+        {
+          "id": "CC6.1",
+          "title": "Logical access security software, infrastructure, and architectures",
+          "requirement": "The entity implements logical access security measures to protect against threats from sources outside its system boundaries.",
+          "capability": "Scoped bearer tokens for `limnium serve` (hashed at rest, optional expiry and snapshot/path scope), optional TLS/mTLS, OS-level daemon IPC permissions.",
+          "evidence_checks": [
+            "access.tokens",
+            "access.transport"
+          ],
+          "evidence_sources": [
+            "serve.json",
+            "serve-stats.json"
+          ],
+          "gap": "No built-in SSO/RBAC or MFA; access relies on the OS user boundary and scoped bearer tokens."
+        },
+        {
+          "id": "CC6.6",
+          "title": "Protection of information in transit and system boundaries",
+          "requirement": "The entity implements logical access security measures to protect information from threats originating outside its boundaries.",
+          "capability": "Optional in-process TLS with mTLS for `serve`; TLS for provider clients; append-only protocol invariants.",
+          "evidence_checks": [
+            "access.transport",
+            "integrity.anchor"
+          ],
+          "evidence_sources": [
+            "serve.json",
+            "catalog.anchor.json"
+          ]
+        },
+        {
+          "id": "CC6.7",
+          "title": "Restriction of information movement",
+          "requirement": "The entity restricts the transmission, movement, and removal of information to authorized internal and external users and processes.",
+          "capability": "Residency policy with allowed regions, per-provider and per-source rules, air-gap mode, and a hash-chained egress ledger.",
+          "evidence_checks": [
+            "residency.policy",
+            "residency.ledger"
+          ],
+          "evidence_sources": [
+            "residency.json",
+            "egress-ledger.jsonl"
+          ],
+          "attestation": "Provider selection and contractual data-location clauses are organizational controls."
+        },
+        {
+          "id": "CC7.2",
+          "title": "Monitoring of system components for anomalies",
+          "requirement": "The entity monitors system components and the operation of those components for anomalies indicative of malicious acts, natural disasters, and errors.",
+          "capability": "Alert center records verify/PoR/anchor/remote-read failures; scheduled scrub and verification.",
+          "evidence_checks": [
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "alerts.json"
+          ]
+        },
+        {
+          "id": "CC7.3",
+          "title": "Evaluation of security events",
+          "requirement": "The entity evaluates security events to determine whether they could or have resulted in a failure to meet system objectives.",
+          "capability": "Hash-chained WORM audit log, append-only erasure log, threat model with residual risks.",
+          "evidence_checks": [
+            "integrity.audit_chain",
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "erasure.log",
+            "docs/security/threat-model.md"
+          ]
+        },
+        {
+          "id": "CC7.4",
+          "title": "Response to identified security incidents",
+          "requirement": "The entity responds to identified security incidents by executing a defined incident-response program.",
+          "capability": "Vulnerability disclosure and advisory runbook; advisory template; alert history for technical evidence.",
+          "evidence_checks": [
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "SECURITY.md",
+            "docs/security/vulnerability-disclosure.md",
+            "docs/security/advisory-template.md"
+          ],
+          "attestation": "Incident-response program execution, forensics, and customer notification are organizational processes."
+        },
+        {
+          "id": "A1.2",
+          "title": "Availability \u2014 recovery from incidents",
+          "requirement": "The entity authorizes, designs, develops, implements, operates, maintains, and monitors environmental protections, software, data backup processes, and recovery infrastructure.",
+          "capability": "RPO target checks, verify coverage, scheduled restore drills, and parity repair.",
+          "evidence_checks": [
+            "rpo.target",
+            "integrity.verify_coverage",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "catalog.json",
+            "coverage.json",
+            "maintenance.json"
+          ]
+        },
+        {
+          "id": "A1.3",
+          "title": "Availability \u2014 recovery testing",
+          "requirement": "The entity tests recovery plan procedures supporting system recovery to meet its commitments.",
+          "capability": "Deterministic `limnium drill` (content + metadata + EROFS verification) with RPO/RTO reporting.",
+          "evidence_checks": [
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "maintenance.json",
+            "limnium drill output"
+          ],
+          "attestation": "Offsite disaster-recovery exercises outside the vault are operator-run."
+        },
+        {
+          "id": "PI1.4",
+          "title": "Processing integrity \u2014 output completeness and accuracy",
+          "requirement": "The entity implements policies and procedures to provide reasonable assurance of processing integrity.",
+          "capability": "Per-drop BLAKE3 verification, verify-coverage ledger, signed manifests and catalog anchor.",
+          "evidence_checks": [
+            "integrity.verify_coverage",
+            "snapshots.signed",
+            "integrity.anchor"
+          ],
+          "evidence_sources": [
+            "coverage.json",
+            "catalog.json",
+            "catalog.anchor.json"
+          ]
+        },
+        {
+          "id": "CC8.1",
+          "title": "Change management",
+          "requirement": "The entity authorizes, designs, develops, configures, documents, tests, approves, and implements changes to infrastructure, data, software, and procedures.",
+          "capability": "Branch \u2192 PR workflow, CI gates (fmt, clippy, tests, MSRV, cargo-deny, fuzz), SBOM and build-provenance attestations.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/security/supply-chain.md",
+            ".github/workflows/"
+          ],
+          "attestation": "Code review approval, branch-protection settings, and release approval are owner-gated repository and organizational controls."
+        }
+      ]
+    },
+    {
+      "id": "nis2",
+      "name": "NIS2 Directive (EU) 2022/2555 \u2014 Article 21 measures",
+      "version": "2022",
+      "description": "Cybersecurity risk-management measures mapped to Limnium capabilities and evidence.",
+      "certification_note": "Self-assessment evidence mapping only; no NIS2 registration, audit, or certification is claimed.",
+      "controls": [
+        {
+          "id": "21(2)(a)",
+          "title": "Risk analysis and information system security policies",
+          "requirement": "Policies on risk analysis and information system security.",
+          "capability": "Versioned policy engine with digest; public threat model and hardening defaults.",
+          "evidence_checks": [
+            "policy.defined"
+          ],
+          "evidence_sources": [
+            "policy.json",
+            "docs/security/threat-model.md"
+          ],
+          "attestation": "Risk assessment and management approval are organizational."
+        },
+        {
+          "id": "21(2)(b)",
+          "title": "Incident handling",
+          "requirement": "Incident handling policies and procedures.",
+          "capability": "Alert center, disclosure process, advisory template, and hash-chained audit log.",
+          "evidence_checks": [
+            "alerts.incidents",
+            "integrity.audit_chain"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "worm-lock.json",
+            "SECURITY.md"
+          ],
+          "attestation": "Detection, triage, and notification procedures are documented and run by operators."
+        },
+        {
+          "id": "21(2)(c)",
+          "title": "Business continuity and backup management",
+          "requirement": "Business continuity and crisis management, including backup management and disaster recovery.",
+          "capability": "RPO checks, signed snapshots, verify coverage, restore drills, parity repair.",
+          "evidence_checks": [
+            "rpo.target",
+            "drills.restore_test",
+            "integrity.verify_coverage"
+          ],
+          "evidence_sources": [
+            "catalog.json",
+            "maintenance.json",
+            "coverage.json"
+          ]
+        },
+        {
+          "id": "21(2)(d)",
+          "title": "Supply chain security",
+          "requirement": "Supply chain security, including security-related aspects concerning the relationships between each entity and its direct suppliers or service providers.",
+          "capability": "Pinned lockfile, cargo-deny license/advisory gate, CycloneDX SBOM, Sigstore build provenance, reproducible-build verification.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/security/supply-chain.md",
+            "docs/security/audit-readiness.md"
+          ],
+          "attestation": "Supplier due diligence and contractual security terms are organizational; SLSA level is not formally assessed."
+        },
+        {
+          "id": "21(2)(e)",
+          "title": "Security in network and information systems acquisition, development and maintenance",
+          "requirement": "Security in network and information systems acquisition, development and maintenance, including vulnerability handling and disclosure.",
+          "capability": "CI gates (tests on three OSes, MSRV 1.85, clippy pedantic, cargo-deny, fuzzing), vulnerability disclosure policy, advisory process.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "SECURITY.md",
+            "docs/security/vulnerability-disclosure.md",
+            ".github/workflows/cli.yml"
+          ],
+          "attestation": "Secure development training and code-review requirements are organizational."
+        },
+        {
+          "id": "21(2)(f)",
+          "title": "Policies and procedures to assess the effectiveness of cybersecurity risk-management measures",
+          "requirement": "Policies and procedures to assess the effectiveness of cybersecurity risk-management measures.",
+          "capability": "Verify-coverage ledger, restore drills, and the compliance evidence pack with explicit gaps.",
+          "evidence_checks": [
+            "integrity.verify_coverage",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "coverage.json",
+            "maintenance.json",
+            "docs/compliance.md"
+          ]
+        },
+        {
+          "id": "21(2)(g)",
+          "title": "Basic cyber hygiene practices and cybersecurity training",
+          "requirement": "Basic cyber hygiene practices and cybersecurity training.",
+          "capability": "Hardening defaults and documentation; no training tracking in the vault.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/security/threat-model.md"
+          ],
+          "gap": "Security awareness training and cyber-hygiene programs are not tracked in this repository (owner-gated)."
+        },
+        {
+          "id": "21(2)(h)",
+          "title": "Policies and procedures regarding the use of cryptography and encryption",
+          "requirement": "Policies and procedures regarding the use of cryptography and encryption.",
+          "capability": "AEAD drop sealing, signed manifests, HPKE/hybrid envelopes, signed anchors, cryptographic erasure.",
+          "evidence_checks": [
+            "snapshots.signed",
+            "integrity.anchor",
+            "integrity.worm"
+          ],
+          "evidence_sources": [
+            "keys/signers.json",
+            "docs/design/encryption.md"
+          ]
+        },
+        {
+          "id": "21(2)(i)",
+          "title": "Human resources security, access control policies and asset management",
+          "requirement": "Human resources security, access control policies, and asset management.",
+          "capability": "Scoped `serve` tokens with hashes/expiry; access review evidence in the pack.",
+          "evidence_checks": [
+            "access.tokens"
+          ],
+          "evidence_sources": [
+            "serve.json",
+            "serve-stats.json"
+          ],
+          "gap": "No SSO/MFA or per-user RBAC; access is OS account permissions plus scoped shared-secret bearer tokens."
+        },
+        {
+          "id": "21(2)(j)",
+          "title": "Use of multi-factor authentication, secured voice/video/text communications and secured emergency communication systems",
+          "requirement": "Multi-factor authentication or continuous authentication solutions, secured voice, video and text communications, and secured emergency communication systems.",
+          "capability": "Optional in-process TLS with mTLS for `serve`; plain HTTP remains the default.",
+          "evidence_checks": [
+            "access.transport"
+          ],
+          "evidence_sources": [
+            "serve.json"
+          ],
+          "gap": "No built-in multi-factor authentication; secure communications require enabling serve TLS/mTLS or a TLS reverse proxy."
+        },
+        {
+          "id": "21(2)(k)",
+          "title": "Logging, monitoring, and access control",
+          "requirement": "Logging, monitoring, and access control.",
+          "capability": "Hash-chained WORM audit log, alert history, egress and DSR ledgers, diagnostics redaction.",
+          "evidence_checks": [
+            "integrity.audit_chain",
+            "alerts.incidents",
+            "residency.ledger",
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "alerts.json",
+            "egress-ledger.jsonl",
+            "dsr-ledger.jsonl"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dora",
+      "name": "DORA \u2014 Regulation (EU) 2022/2554",
+      "version": "2022",
+      "description": "Digital operational resilience requirements for ICT risk management, incident management, resilience testing, and third-party risk.",
+      "certification_note": "Self-assessment evidence mapping only; no DORA compliance attestation is claimed.",
+      "controls": [
+        {
+          "id": "Art.5",
+          "title": "Governance and organisation",
+          "requirement": "ICT risk management framework approved and reviewed by the management body.",
+          "capability": "Versioned policy engine and documented threat model.",
+          "evidence_checks": [
+            "policy.defined"
+          ],
+          "evidence_sources": [
+            "policy.json",
+            "docs/security/threat-model.md"
+          ],
+          "attestation": "Board/management approval, roles, and training are organizational."
+        },
+        {
+          "id": "Art.6",
+          "title": "ICT risk management framework",
+          "requirement": "A documented ICT risk management framework including strategies, policies, procedures, and tools.",
+          "capability": "Policy projection/explanation, verify-coverage ledger, alert center, and compliance evidence.",
+          "evidence_checks": [
+            "policy.defined",
+            "integrity.verify_coverage"
+          ],
+          "evidence_sources": [
+            "policy.json",
+            "coverage.json",
+            "docs/compliance.md"
+          ],
+          "attestation": "Risk appetite and periodic framework review are organizational."
+        },
+        {
+          "id": "Art.8",
+          "title": "Protection and prevention",
+          "requirement": "ICT systems and tools to minimise the impact of ICT risk, including security of data in transit and at rest.",
+          "capability": "AEAD encryption, signed manifests, signed anchor, WORM audit chain, optional TLS/mTLS, scoped tokens.",
+          "evidence_checks": [
+            "snapshots.signed",
+            "integrity.anchor",
+            "integrity.worm",
+            "access.transport"
+          ],
+          "evidence_sources": [
+            "catalog.anchor.json",
+            "worm-lock.json",
+            "serve.json"
+          ]
+        },
+        {
+          "id": "Art.9",
+          "title": "Detection",
+          "requirement": "Mechanisms to detect anomalous activities, including ICT network performance issues and ICT-related incidents.",
+          "capability": "Alert center (verify/PoR/anchor/hold/remote-read failures), scheduled scrub and verification.",
+          "evidence_checks": [
+            "alerts.incidents",
+            "integrity.audit_chain"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "worm-lock.json"
+          ]
+        },
+        {
+          "id": "Art.10",
+          "title": "Response and recovery",
+          "requirement": "ICT business continuity policy and disaster recovery plans, including response and recovery measures.",
+          "capability": "Restore drills with RPO/RTO reporting, RPO target checks, parity repair.",
+          "evidence_checks": [
+            "drills.restore_test",
+            "rpo.target"
+          ],
+          "evidence_sources": [
+            "maintenance.json",
+            "catalog.json"
+          ],
+          "attestation": "Crisis management and communication procedures are organizational."
+        },
+        {
+          "id": "Art.11",
+          "title": "Backup policies, procedures and methods",
+          "requirement": "ICT backup policies, procedures, and methods ensuring restoration with minimal data loss.",
+          "capability": "Flat content-addressed snapshots, signed manifests, verify coverage, scheduled restore drills.",
+          "evidence_checks": [
+            "rpo.target",
+            "integrity.verify_coverage",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "catalog.json",
+            "coverage.json",
+            "maintenance.json"
+          ]
+        },
+        {
+          "id": "Art.12",
+          "title": "Learning and evolving",
+          "requirement": "Lessons learned from incidents and testing, and post-incident reviews.",
+          "capability": "Advisory template, incident/alert history, threat model updates.",
+          "evidence_checks": [
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "docs/security/vulnerability-disclosure.md",
+            "alerts.json"
+          ],
+          "gap": "Post-incident review tracking and dissemination to management are organizational processes not recorded in the vault."
+        },
+        {
+          "id": "Art.17",
+          "title": "ICT-related incident management process",
+          "requirement": "A process to detect, manage, record, and report ICT-related incidents.",
+          "capability": "Alert history and hash-chained audit log as technical evidence; disclosure runbook.",
+          "evidence_checks": [
+            "alerts.incidents",
+            "integrity.audit_chain"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "worm-lock.json",
+            "SECURITY.md"
+          ],
+          "attestation": "DORA major-incident classification and regulatory reporting are organizational."
+        },
+        {
+          "id": "Art.24-27",
+          "title": "Digital operational resilience testing",
+          "requirement": "A sound and comprehensive digital operational resilience testing programme, including threat-led penetration testing.",
+          "capability": "Deterministic restore drills, fuzz targets, soak and fault-injection CI jobs.",
+          "evidence_checks": [
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "maintenance.json",
+            ".github/workflows/fuzz.yml",
+            ".github/workflows/fault-matrix.yml"
+          ],
+          "gap": "Independent threat-led penetration testing required by DORA Art.26-27 has not been performed (readiness pack prepared)."
+        },
+        {
+          "id": "Art.28",
+          "title": "ICT third-party risk",
+          "requirement": "Management of ICT third-party risk, including contractual provisions and register of information.",
+          "capability": "Data residency policy and hash-chained egress ledger for provider regions; provider configuration.",
+          "evidence_checks": [
+            "residency.policy",
+            "residency.ledger"
+          ],
+          "evidence_sources": [
+            "residency.json",
+            "egress-ledger.jsonl",
+            "docs/providers.md"
+          ],
+          "attestation": "Provider due diligence, contract clauses, and exit strategies are organizational."
+        }
+      ]
+    },
+    {
+      "id": "gdpr",
+      "name": "GDPR \u2014 Regulation (EU) 2016/679",
+      "version": "2016",
+      "description": "Data protection obligations mapped to Limnium privacy, residency, DSR, and security capabilities.",
+      "certification_note": "Self-assessment evidence mapping only; no legal opinion or supervisory-authority determination is claimed.",
+      "controls": [
+        {
+          "id": "Art.5",
+          "title": "Principles relating to processing of personal data",
+          "requirement": "Lawfulness, fairness, transparency, purpose limitation, data minimisation, accuracy, storage limitation, integrity, and confidentiality.",
+          "capability": "Versioned retention policy, residency policy, integrity evidence.",
+          "evidence_checks": [
+            "policy.defined",
+            "residency.policy"
+          ],
+          "evidence_sources": [
+            "policy.json",
+            "residency.json"
+          ],
+          "attestation": "Lawful basis, records of processing, and DPIA are organizational."
+        },
+        {
+          "id": "Art.15",
+          "title": "Right of access by the data subject",
+          "requirement": "Data subject right to obtain confirmation and a copy of personal data.",
+          "capability": "DSR search and export across snapshots with metadata-only or content modes and an audit trail (`limnium dsr`).",
+          "evidence_checks": [
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "dsr-ledger.jsonl",
+            "docs/compliance.md"
+          ],
+          "attestation": "Request intake, identity verification, and response timelines are organizational."
+        },
+        {
+          "id": "Art.17",
+          "title": "Right to erasure",
+          "requirement": "Data subject right to obtain erasure of personal data without undue delay.",
+          "capability": "DSR delete plan/confirm with legal-hold refusal, override-with-justification decision report, and cryptographic erasure ledger.",
+          "evidence_checks": [
+            "dsr.ledger",
+            "erasure.log"
+          ],
+          "evidence_sources": [
+            "dsr-ledger.jsonl",
+            "erasure.log",
+            "docs/verifiable-storage.md"
+          ],
+          "gap": "Selective erasure relies on per-drop-key vault encryption and destroys key envelopes only; unencrypted or shared-key vaults, remote replicas, provider copies, and external backups are not covered."
+        },
+        {
+          "id": "Art.20",
+          "title": "Right to data portability",
+          "requirement": "Data subject right to receive personal data in a structured, commonly used, machine-readable format.",
+          "capability": "DSR export writes original file bytes plus a JSON manifest and audit entry; metadata-only mode available.",
+          "evidence_checks": [
+            "dsr.ledger"
+          ],
+          "evidence_sources": [
+            "dsr-ledger.jsonl",
+            "export manifest"
+          ]
+        },
+        {
+          "id": "Art.25",
+          "title": "Data protection by design and by default",
+          "requirement": "Implement appropriate technical and organisational measures, such as data minimisation and pseudonymisation.",
+          "capability": "Air-gapped defaults, opt-in encryption, signed manifests, optional TLS/mTLS, sealed metadata, diagnostics redaction.",
+          "evidence_checks": [
+            "snapshots.signed",
+            "integrity.anchor",
+            "access.transport"
+          ],
+          "evidence_sources": [
+            "catalog.anchor.json",
+            "docs/design/encryption.md",
+            "docs/security/threat-model.md"
+          ],
+          "attestation": "DPIA and design-review documentation are organizational."
+        },
+        {
+          "id": "Art.30",
+          "title": "Records of processing activities",
+          "requirement": "Each controller and processor shall maintain a record of processing activities.",
+          "capability": "Hash-chained audit chain, alert history, and signed compliance evidence bundles.",
+          "evidence_checks": [
+            "integrity.audit_chain",
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "alerts.json",
+            "compliance pack"
+          ]
+        },
+        {
+          "id": "Art.32",
+          "title": "Security of processing",
+          "requirement": "Implement appropriate technical and organisational measures to ensure a level of security appropriate to the risk.",
+          "capability": "AEAD encryption, Ed25519/ML-DSA signatures, WORM audit chain, verify coverage, access tokens, TLS/mTLS.",
+          "evidence_checks": [
+            "snapshots.signed",
+            "integrity.anchor",
+            "integrity.worm",
+            "integrity.verify_coverage",
+            "access.tokens"
+          ],
+          "evidence_sources": [
+            "catalog.anchor.json",
+            "worm-lock.json",
+            "coverage.json",
+            "serve.json"
+          ]
+        },
+        {
+          "id": "Art.33",
+          "title": "Notification of a personal data breach to the supervisory authority",
+          "requirement": "Notify the supervisory authority within 72 hours of becoming aware of a personal data breach.",
+          "capability": "Alert history and audit chain provide technical breach evidence.",
+          "evidence_checks": [
+            "alerts.incidents",
+            "integrity.audit_chain"
+          ],
+          "evidence_sources": [
+            "alerts.json",
+            "worm-lock.json"
+          ],
+          "attestation": "Breach detection-to-notification procedure and decision log are organizational."
+        },
+        {
+          "id": "Art.44-49",
+          "title": "Transfers of personal data to third countries",
+          "requirement": "Transfers outside the EEA are subject to appropriate safeguards and transfer impact assessments.",
+          "capability": "Residency policy enforces allowed regions and per-provider egress rules; hash-chained egress ledger records decisions.",
+          "evidence_checks": [
+            "residency.policy",
+            "residency.ledger"
+          ],
+          "evidence_sources": [
+            "residency.json",
+            "egress-ledger.jsonl"
+          ],
+          "gap": "The residency policy enforces configured provider regions but cannot verify the provider's actual infrastructure location; provider due diligence and supplementary measures remain organizational."
+        }
+      ]
+    },
+    {
+      "id": "eu-ai-act",
+      "name": "EU AI Act \u2014 Regulation (EU) 2024/1689",
+      "version": "2024",
+      "description": "AI transparency and record-keeping mapped to Limnium's optional, opt-in AI features (Limnium is not an AI system provider for its core backup product).",
+      "certification_note": "Limnium does not claim to be an AI system provider or to hold any EU AI Act conformity assessment; the optional AI assistant and on-device semantic search are opt-in and documented.",
+      "controls": [
+        {
+          "id": "Art.4",
+          "title": "AI literacy",
+          "requirement": "Providers and deployers shall take measures to ensure sufficient AI literacy of staff and persons dealing with AI systems.",
+          "capability": "Documentation for the optional AI assistant and semantic search (`docs/ai.md`, `docs/search.md`).",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/ai.md",
+            "docs/search.md"
+          ],
+          "gap": "AI literacy measures and training records are not tracked in this repository (owner-gated)."
+        },
+        {
+          "id": "Art.10",
+          "title": "Data and data governance",
+          "requirement": "Training, validation, and testing datasets shall be subject to data governance practices.",
+          "capability": "Limnium does not train models on user data; the optional on-device embedding model is pinned by revision and SHA-256 (no default download).",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/security/supply-chain.md#6-mbom-optional-ai-model-provenance",
+            "limnium-core/src/embedding.rs"
+          ],
+          "attestation": "No user data is used for model training; the pinned model's upstream data governance is recorded in its model card."
+        },
+        {
+          "id": "Art.12",
+          "title": "Record-keeping",
+          "requirement": "High-risk AI systems shall technically allow for the automatic recording of events over the lifetime of the system.",
+          "capability": "Hash-chained audit chain and alert history record vault operations; AI assistant requests are read-only and local-only by default.",
+          "evidence_checks": [
+            "integrity.audit_chain",
+            "alerts.incidents"
+          ],
+          "evidence_sources": [
+            "worm-lock.json",
+            "alerts.json",
+            "docs/ai.md"
+          ]
+        },
+        {
+          "id": "Art.15",
+          "title": "Accuracy, robustness and cybersecurity",
+          "requirement": "High-risk AI systems shall be designed to achieve an appropriate level of accuracy, robustness, and cybersecurity.",
+          "capability": "Verify coverage, signed manifests, restore drills; semantic search is on-device with a hashed/pinned model and fails closed on tampering.",
+          "evidence_checks": [
+            "integrity.verify_coverage",
+            "snapshots.signed",
+            "drills.restore_test"
+          ],
+          "evidence_sources": [
+            "coverage.json",
+            "maintenance.json",
+            "limnium-core/src/embedding.rs"
+          ]
+        },
+        {
+          "id": "Art.26",
+          "title": "Obligations of deployers of high-risk AI systems",
+          "requirement": "Deployers shall take appropriate measures including human oversight and input data relevance.",
+          "capability": "AI assistant features are advisory-only (duplicate review, folder plans), require explicit configuration, and never delete data autonomously.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/ai.md"
+          ],
+          "gap": "Limnium is not an AI system provider for its core product; deployers of the optional assistant remain responsible for their own AI Act obligations and human-oversight measures."
+        },
+        {
+          "id": "Art.43",
+          "title": "Conformity assessment",
+          "requirement": "High-risk AI systems shall undergo conformity assessment before placing on the market.",
+          "capability": "No high-risk AI system is offered; no CE marking or conformity assessment is claimed.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/trust-center.md"
+          ],
+          "gap": "No EU AI Act conformity assessment, CE marking, or notified-body involvement exists or is claimed."
+        },
+        {
+          "id": "Art.50",
+          "title": "Transparency obligations for certain AI systems",
+          "requirement": "Providers shall ensure AI systems interacting with natural persons are designed so persons are informed they are interacting with an AI system.",
+          "capability": "The AI assistant is explicitly opt-in (`limnium ai`), documented as advisory, and disabled by default; semantic search runs local embeddings with no network call.",
+          "evidence_checks": [],
+          "evidence_sources": [
+            "docs/ai.md",
+            "docs/search.md"
+          ],
+          "attestation": "The optional AI assistant is opt-in and documented; deployers are responsible for end-user transparency notices."
+        }
+      ]
+    }
+  ]
+}

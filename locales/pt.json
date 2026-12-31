@@ -253,6 +253,8 @@
     "cli.cmd.storage-anchor-verify.about": "Verificar uma prova de âncora de armazenamento (JSON ou `.ots`) contra uma raiz de manifesto e um cabeçalho de bloco Bitcoin opcional (#201).",
     "cli.cmd.por.about": "Verificações pontuais de prova de recuperabilidade sobre compromissos de quadros LMSK v2 (#201): desafie drops, decodifique apenas os quadros desafiados e verifique contra o rodapé do contêiner sem decodificar",
     "cli.cmd.erase.about": "Apagamento criptográfico de drops em um cofre selado com chaves por drop (#201): destrua seus envelopes de chave por drop e anexe um registro de apagamento encadeado por hash (primeiro plano; execute com --confirm <plan_id>)",
-    "cli.cmd.verify-erasure.about": "Verifica o log de auditoria de apagamento (#201): integridade da cadeia de hash e ausência do envelope de chave de cada drop registrado"
+    "cli.cmd.verify-erasure.about": "Verifica o log de auditoria de apagamento (#201): integridade da cadeia de hash e ausência do envelope de chave de cada drop registrado",
+    "cli.cmd.residency.about": "Política de residência e soberania de dados: aplicar, mostrar, verificar, relatório, verificar (#295).",
+    "cli.cmd.dsr.about": "Pedidos de titulares / eDiscovery: pesquisar, exportar, excluir, verificar em instantâneos com registro de auditoria (#295)."
   }
 }

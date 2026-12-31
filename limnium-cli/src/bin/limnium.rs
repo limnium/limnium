@@ -1581,6 +1581,193 @@ enum ComplianceAction {
         /// Report file written by `limnium compliance report`.
         report: PathBuf,
     },
+    /// Build a signed, verifiable compliance evidence pack for a
+    /// framework (`iso27001`, `soc2`, `nis2`, `dora`, `gdpr`,
+    /// `eu-ai-act`) from the vault's evidence, with explicit gaps and
+    /// attestations (#295).
+    Pack {
+        /// Framework id: `iso27001`, `soc2`, `nis2`, `dora`, `gdpr`, or
+        /// `eu-ai-act`.
+        #[arg(long)]
+        framework: String,
+        /// Reporting period: days (`90`, `90d`), weeks (`12w`), or years
+        /// (`2y`); default 90 days.
+        #[arg(long, default_value = "90d")]
+        period: String,
+        /// Write the JSON bundle here (default:
+        /// `<vault>/compliance-pack-<framework>.json`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the pack as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Also render the pack as PDF here (requires a build with the
+        /// `pdf` feature).
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+        /// Sign the bundle with the Ed25519 signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Ed25519 signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key (daemon.json / policy).
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+        /// Fixed report time in Unix milliseconds (for deterministic
+        /// bundles; default: now).
+        #[arg(long, value_name = "MS")]
+        at: Option<u64>,
+    },
+    /// Verify a compliance evidence pack's digest and signature offline,
+    /// or against a vault (adds signer pinning and drift detection).
+    VerifyPack {
+        /// Bundle file written by `limnium compliance pack`.
+        bundle: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, Default, clap::Args)]
+struct DsrQueryArgs {
+    /// Text to match: case-insensitive substring; `*`/`?` globs for
+    /// filenames/paths; literal substring for --content.
+    query: String,
+    /// Snapshot source path prefix or glob.
+    #[arg(long)]
+    source: Option<String>,
+    /// Exact snapshot tag.
+    #[arg(long)]
+    tag: Option<String>,
+    /// First snapshot sequence number to include (inclusive).
+    #[arg(long = "from")]
+    from: Option<u64>,
+    /// Last snapshot sequence number to include (inclusive).
+    #[arg(long = "to")]
+    to: Option<u64>,
+    /// Earliest snapshot creation time: unix ms or `YYYY-MM-DD`.
+    #[arg(long)]
+    since: Option<String>,
+    /// Latest snapshot creation time: unix ms or `YYYY-MM-DD`.
+    #[arg(long)]
+    until: Option<String>,
+    /// Minimum entry size (e.g. 1KB, 4MiB).
+    #[arg(long)]
+    min_size: Option<String>,
+    /// Maximum entry size (e.g. 10MB).
+    #[arg(long)]
+    max_size: Option<String>,
+    /// Entry kind: `file` or `dir`.
+    #[arg(long, value_enum)]
+    kind: Option<KindArg>,
+    /// Extension filter without the dot (e.g. `pdf`, `md`).
+    #[arg(long)]
+    extension: Option<String>,
+    /// Snapshot path prefix or glob (e.g. `docs` or `*.rs`).
+    #[arg(long)]
+    path: Option<String>,
+    /// Also match file content (bounded payload prefixes; local only).
+    #[arg(long)]
+    content: bool,
+    /// Include paths matching the default secret exclusions in content
+    /// search.
+    #[arg(long)]
+    include_secrets: bool,
+    /// Exclude paths matching this prefix or glob (repeatable).
+    #[arg(long = "exclude")]
+    exclude: Vec<String>,
+    /// Maximum results returned (default 10000 for export/delete).
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Maximum payload prefix read per file for --content (default 1MiB).
+    #[arg(long)]
+    content_max_file_bytes: Option<String>,
+    /// Total payload budget for --content (default 64MiB).
+    #[arg(long)]
+    content_budget: Option<String>,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum DsrAction {
+    /// Search snapshots for a data-subject request and record the query
+    /// digest and hit summary in the DSR ledger (#295).
+    Search {
+        #[command(flatten)]
+        query: DsrQueryArgs,
+    },
+    /// Export matching files (or metadata only) to a directory outside
+    /// the vault, with a manifest and DSR ledger entry (#295).
+    Export {
+        #[command(flatten)]
+        query: DsrQueryArgs,
+        /// Destination directory (must be outside the vault).
+        #[arg(long = "dest", value_name = "DIR")]
+        dest: PathBuf,
+        /// Export metadata only (no file contents).
+        #[arg(long)]
+        metadata_only: bool,
+        /// Show the cost/impact preview without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Plan (dry-run) or execute cryptographic erasure of data matching
+    /// a request; legal holds refuse by default (#295).
+    Delete {
+        #[command(flatten)]
+        query: DsrQueryArgs,
+        /// Exact plan id from the read-only plan to execute.
+        #[arg(long)]
+        confirm: Option<String>,
+        /// Override a legal hold (requires --justification; recorded in
+        /// the decision report and ledger).
+        #[arg(long)]
+        override_legal_hold: bool,
+        /// Justification recorded with a legal-hold override.
+        #[arg(long)]
+        justification: Option<String>,
+    },
+    /// Verify the DSR ledger hash chain.
+    Verify,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+enum ResidencyAction {
+    /// Validate and install a residency policy JSON file.
+    Apply {
+        /// Residency policy JSON file.
+        policy: PathBuf,
+    },
+    /// Show the active residency policy and its digest.
+    Show,
+    /// Evaluate (and record) one provider operation against the policy.
+    Check {
+        /// Provider id (as in `providers.json`).
+        provider: String,
+        /// Operation direction: `read` or `write` (default write).
+        #[arg(long, default_value = "write")]
+        direction: String,
+        /// Source path/identifier the data comes from.
+        #[arg(long)]
+        source: Option<String>,
+        /// Operation size in bytes.
+        #[arg(long, default_value_t = 0)]
+        bytes: u64,
+        /// Evaluate without appending an egress-ledger entry.
+        #[arg(long)]
+        dry_run: bool,
+        /// Exit non-zero when the operation is refused.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Residency report: policy, provider regions, egress ledger, denials.
+    Report {
+        /// Write the JSON report here (default: print only).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+    },
+    /// Verify the egress ledger hash chain.
+    Verify,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -3417,6 +3604,18 @@ enum Cmd {
         #[command(subcommand)]
         action: ComplianceAction,
     },
+    /// Data residency and sovereignty policy: apply, show, check,
+    /// report, verify (#295).
+    Residency {
+        #[command(subcommand)]
+        action: ResidencyAction,
+    },
+    /// Data-subject requests / eDiscovery: search, export, delete,
+    /// verify across snapshots with an audit ledger (#295).
+    Dsr {
+        #[command(subcommand)]
+        action: DsrAction,
+    },
     /// iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94).
     Device {
         #[command(subcommand)]
@@ -4145,6 +4344,8 @@ fn run_cli() -> ExitCode {
                 | Cmd::Erase { .. }
                 | Cmd::VerifyErasure
                 | Cmd::Compliance { .. }
+                | Cmd::Residency { .. }
+                | Cmd::Dsr { .. }
                 | Cmd::Export {
                     action: ExportAction::Init { .. }
                         | ExportAction::Verify { .. }
@@ -6078,6 +6279,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => erase_cmd(vault_dir, &drops, dry_run, confirm.as_deref(), identity),
         Cmd::VerifyErasure => verify_erasure_cmd(vault_dir),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
+        Cmd::Residency { action } => residency_cmd(vault_dir, &action),
+        Cmd::Dsr { action } => dsr_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
         Cmd::Disk { action } => disk_cmd(vault_dir, identity, &action),
         Cmd::Photos { action } => photos_cmd(vault_dir, identity, &action),
@@ -15835,6 +16038,14 @@ fn print_report(cmd: &str, value: &serde_json::Value) {
         "verify-erasure" => print_verify_erasure(value),
         "compliance-report" => print_compliance_report(value),
         "compliance-verify" => print_compliance_verify(value),
+        "compliance-pack" => print_compliance_pack(value),
+        "compliance-verify-pack" => print_compliance_verify_pack(value),
+        "residency-apply" | "residency-show" | "residency-check" | "residency-report"
+        | "residency-verify" => print_residency(value),
+        "dsr-search" => print_dsr_search(value),
+        "dsr-export" => print_dsr_export(value),
+        "dsr-delete" => print_dsr_delete(value),
+        "dsr-verify" => print_dsr_verify(value),
         "device-inspect" => print_ios_info(value),
         "device-import" => print_ios_import(value),
         "disk-backup" => print_disk_backup(value),
@@ -17674,6 +17885,7 @@ fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> C
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn compliance_cmd(vault_dir: &Path, action: &ComplianceAction) -> CmdResult {
     match action {
         ComplianceAction::Report {
@@ -17755,6 +17967,527 @@ fn compliance_cmd(vault_dir: &Path, action: &ComplianceAction) -> CmdResult {
             value["report"] = serde_json::Value::String(report.to_string_lossy().to_string());
             Ok(value)
         }
+        ComplianceAction::Pack {
+            framework,
+            period,
+            out,
+            markdown,
+            pdf,
+            sign,
+            signing_key,
+            at,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let period_days = limnium_cli::compliance::parse_period_days(period)
+                .map_err(limnium_core::VaultError::InvalidInput)?;
+            let now_ms = at.unwrap_or_else(limnium_core::now_ms);
+            let mut pack = limnium_cli::compliance_pack::build_pack(
+                vault_dir,
+                framework,
+                &limnium_cli::compliance_pack::PackOptions {
+                    period_days,
+                    now_ms,
+                },
+            )?;
+            if *sign {
+                let key_path = signing_key
+                    .clone()
+                    .or_else(|| vault_signing_key_path(vault_dir))
+                    .ok_or_else(|| {
+                        limnium_core::VaultError::InvalidInput(
+                            "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                                .to_string(),
+                        )
+                    })?;
+                let identity = SigningIdentity::load(&key_path)?;
+                limnium_cli::compliance_pack::sign_pack(vault_dir, &mut pack, &identity)?;
+            }
+            let framework_id = pack.framework.id.clone();
+            let out_path = out.clone().unwrap_or_else(|| {
+                vault_dir.join(format!(
+                    "{}{}.json",
+                    limnium_cli::compliance_pack::COMPLIANCE_PACK_FILE_PREFIX,
+                    framework_id
+                ))
+            });
+            let text = serde_json::to_string_pretty(&pack)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            limnium_core::vault::atomic_write(&out_path, format!("{text}\n").as_bytes())?;
+            if let Some(path) = markdown {
+                limnium_core::vault::atomic_write(
+                    path,
+                    limnium_cli::compliance_pack::render_pack_markdown(&pack).as_bytes(),
+                )?;
+            }
+            if let Some(path) = pdf {
+                #[cfg(feature = "pdf")]
+                limnium_core::vault::atomic_write(
+                    path,
+                    &limnium_cli::compliance_pack::render_pack_pdf(&pack),
+                )?;
+                #[cfg(not(feature = "pdf"))]
+                {
+                    let _ = path;
+                    return Err(limnium_core::VaultError::InvalidInput(
+                        "--pdf requires a build with the `pdf` feature".to_string(),
+                    ));
+                }
+            }
+            let mut value = serde_json::to_value(&pack)?;
+            value["out"] = serde_json::Value::String(out_path.to_string_lossy().to_string());
+            if let Some(path) = markdown {
+                value["markdown"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            if let Some(path) = pdf {
+                value["pdf"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            Ok(value)
+        }
+        ComplianceAction::VerifyPack { bundle } => {
+            let bytes = std::fs::read(bundle)?;
+            let parsed: limnium_cli::compliance_pack::CompliancePack =
+                serde_json::from_slice(&bytes).map_err(|e| {
+                    limnium_core::VaultError::Corrupt(format!("compliance pack: {e}"))
+                })?;
+            let live = if vault_dir.join("catalog.json").is_file() {
+                Some(vault_dir)
+            } else {
+                None
+            };
+            let verification = limnium_cli::compliance_pack::verify_pack(live, &parsed)?;
+            let mut value = serde_json::to_value(verification)?;
+            value["bundle"] = serde_json::Value::String(bundle.to_string_lossy().to_string());
+            Ok(value)
+        }
+    }
+}
+
+fn dsr_query(
+    args: &DsrQueryArgs,
+) -> Result<limnium_core::search::SearchQuery, limnium_core::VaultError> {
+    let min_size = args
+        .min_size
+        .as_deref()
+        .map(|text| parse_search_size("--min-size", text))
+        .transpose()?;
+    let max_size = args
+        .max_size
+        .as_deref()
+        .map(|text| parse_search_size("--max-size", text))
+        .transpose()?;
+    let since_ms = args
+        .since
+        .as_deref()
+        .map(|text| limnium_core::search::parse_time_ms(text, false))
+        .transpose()?;
+    let until_ms = args
+        .until
+        .as_deref()
+        .map(|text| limnium_core::search::parse_time_ms(text, true))
+        .transpose()?;
+    let content_max_file_bytes = args
+        .content_max_file_bytes
+        .as_deref()
+        .map(|text| parse_search_size("--content-max-file-bytes", text))
+        .transpose()?;
+    let content_budget_bytes = args
+        .content_budget
+        .as_deref()
+        .map(|text| parse_search_size("--content-budget", text))
+        .transpose()?;
+    Ok(limnium_core::search::SearchQuery {
+        query: args.query.clone(),
+        source: args.source.clone(),
+        tag: args.tag.clone(),
+        seq_from: args.from,
+        seq_to: args.to,
+        since_ms,
+        until_ms,
+        min_size,
+        max_size,
+        kind: args.kind.map(|kind| match kind {
+            KindArg::File => limnium_core::search::SearchKind::File,
+            KindArg::Dir => limnium_core::search::SearchKind::Dir,
+        }),
+        extension: args.extension.clone(),
+        path: args.path.clone(),
+        metadata: false,
+        content: args.content,
+        semantic: false,
+        semantic_threshold: None,
+        include_secrets: args.include_secrets,
+        exclude: args.exclude.clone(),
+        limit: args.limit,
+        content_max_file_bytes,
+        content_budget_bytes,
+    })
+}
+
+fn dsr_cmd(vault_dir: &Path, identity: Option<&Path>, action: &DsrAction) -> CmdResult {
+    match action {
+        DsrAction::Search { query } => {
+            let query = dsr_query(query)?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::dsr::dsr_search(vault, &query, limnium_core::now_ms())?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+        DsrAction::Export {
+            query,
+            dest,
+            metadata_only,
+            dry_run,
+        } => {
+            let query = dsr_query(query)?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::dsr::dsr_export(
+                    vault,
+                    &query,
+                    dest,
+                    *metadata_only,
+                    *dry_run,
+                    limnium_core::now_ms(),
+                )?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+        DsrAction::Delete {
+            query,
+            confirm,
+            override_legal_hold,
+            justification,
+        } => {
+            let query = dsr_query(query)?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::dsr::dsr_delete(
+                    vault,
+                    &query,
+                    confirm.as_deref(),
+                    *override_legal_hold,
+                    justification.as_deref(),
+                    limnium_core::now_ms(),
+                )?;
+                serde_json::to_value(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
+        DsrAction::Verify => {
+            ensure_vault_dir(vault_dir)?;
+            let verification = limnium_core::dsr::verify_dsr_ledger(vault_dir)?;
+            let summary = limnium_core::dsr::dsr_ledger_summary(vault_dir)?;
+            Ok(serde_json::json!({
+                "verification": verification,
+                "summary": summary,
+            }))
+        }
+    }
+}
+
+fn residency_cmd(vault_dir: &Path, action: &ResidencyAction) -> CmdResult {
+    use limnium_core::residency::{
+        self, Direction, ResidencyEnforcer, ResidencyPolicy, ResidencyRequest,
+    };
+    match action {
+        ResidencyAction::Apply { policy } => {
+            ensure_vault_dir(vault_dir)?;
+            let text = std::fs::read_to_string(policy)?;
+            let parsed = ResidencyPolicy::parse(&text)?;
+            parsed.save(vault_dir)?;
+            let digest = parsed.digest()?;
+            Ok(serde_json::json!({
+                "applied": true,
+                "path": vault_dir.join(residency::RESIDENCY_POLICY_FILE).to_string_lossy(),
+                "digest": digest,
+                "policy": parsed,
+            }))
+        }
+        ResidencyAction::Show => {
+            ensure_vault_dir(vault_dir)?;
+            let policy = ResidencyPolicy::load(vault_dir)?;
+            let digest = policy.as_ref().map(ResidencyPolicy::digest).transpose()?;
+            Ok(serde_json::json!({
+                "present": policy.is_some(),
+                "digest": digest,
+                "policy": policy,
+            }))
+        }
+        ResidencyAction::Check {
+            provider,
+            direction,
+            source,
+            bytes,
+            dry_run,
+            strict,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let direction = Direction::parse(direction).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown residency direction `{direction}` (use read or write)"
+                ))
+            })?;
+            let policy = ResidencyPolicy::load(vault_dir)?.ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(
+                    "no residency policy configured (`limnium residency apply <policy.json>`)"
+                        .to_string(),
+                )
+            })?;
+            let request =
+                ResidencyRequest::new(provider.clone(), direction, source.as_deref(), *bytes);
+            let now = limnium_core::now_ms();
+            let decision = if *dry_run {
+                residency::evaluate_operation(vault_dir, &policy, &request, now)?
+            } else {
+                ResidencyEnforcer::new(vault_dir, policy).enforce(&request, now)?
+            };
+            if *strict && !decision.allowed {
+                return Err(limnium_core::VaultError::PolicyRefused(format!(
+                    "residency policy refused {} on provider `{provider}`: {}",
+                    direction.as_str(),
+                    decision.reason
+                )));
+            }
+            Ok(serde_json::json!({
+                "dry_run": dry_run,
+                "recorded": !dry_run,
+                "decision": decision,
+            }))
+        }
+        ResidencyAction::Report { out, markdown } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = residency::residency_report(vault_dir, limnium_core::now_ms())?;
+            let mut value = serde_json::to_value(&report)?;
+            if let Some(path) = out {
+                let text = serde_json::to_string_pretty(&report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                limnium_core::vault::atomic_write(path, format!("{text}\n").as_bytes())?;
+                value["out"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            if let Some(path) = markdown {
+                limnium_core::vault::atomic_write(path, report.render_markdown().as_bytes())?;
+                value["markdown"] = serde_json::Value::String(path.to_string_lossy().to_string());
+            }
+            Ok(value)
+        }
+        ResidencyAction::Verify => {
+            ensure_vault_dir(vault_dir)?;
+            let verification = residency::verify_egress_ledger(vault_dir)?;
+            Ok(serde_json::json!({
+                "policy_present": ResidencyPolicy::load(vault_dir)?.is_some(),
+                "ledger": verification,
+            }))
+        }
+    }
+}
+
+fn print_compliance_pack(value: &serde_json::Value) {
+    println!(
+        "compliance pack: {} · {} control(s) · overall {} · signed {}",
+        value["framework"]["id"].as_str().unwrap_or("?"),
+        value["summary"]["total"].as_u64().unwrap_or(0),
+        value["summary"]["overall"]
+            .as_str()
+            .unwrap_or("?")
+            .to_uppercase(),
+        if value["signature"].is_string() {
+            "yes"
+        } else {
+            "no"
+        },
+    );
+    println!(
+        "  controls: {} pass · {} warn · {} fail · {} gap · {} attestation",
+        value["summary"]["pass"],
+        value["summary"]["warn"],
+        value["summary"]["fail"],
+        value["summary"]["gap"],
+        value["summary"]["attestation"],
+    );
+    println!("  written to {}", value["out"].as_str().unwrap_or("?"));
+    for gap in value["gaps"].as_array().into_iter().flatten() {
+        println!("  gap: {}", gap.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_compliance_verify_pack(value: &serde_json::Value) {
+    println!(
+        "compliance verify-pack: {} · {} · signature_valid={} · digest_valid={} · signer {}",
+        if value["ok"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        if value["offline"].as_bool().unwrap_or(false) {
+            "offline"
+        } else {
+            "live vault"
+        },
+        value["signature_valid"],
+        value["digest_valid"],
+        value["signer"].as_str().unwrap_or("none"),
+    );
+    for entry in value["drift"].as_array().into_iter().flatten() {
+        println!("  drift: {}", entry.as_str().unwrap_or("?"));
+    }
+    for error in value["errors"].as_array().into_iter().flatten() {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_residency(value: &serde_json::Value) {
+    if let Some(present) = value.get("present").and_then(serde_json::Value::as_bool) {
+        println!(
+            "residency policy: {} · digest {}",
+            if present { "configured" } else { "absent" },
+            value["digest"].as_str().unwrap_or("none")
+        );
+        return;
+    }
+    if let Some(decision) = value.get("decision") {
+        println!(
+            "residency check: {} · {} on {} · {} byte(s) — {}",
+            if decision["allowed"].as_bool().unwrap_or(false) {
+                "ALLOWED"
+            } else {
+                "REFUSED"
+            },
+            decision["direction"].as_str().unwrap_or("?"),
+            decision["provider"].as_str().unwrap_or("?"),
+            decision["bytes"],
+            decision["reason"].as_str().unwrap_or("")
+        );
+        return;
+    }
+    if let Some(ledger) = value.get("ledger") {
+        if ledger.get("entries").is_some() && value.get("policy").is_none() {
+            println!(
+                "residency ledger: {} · {} entries · chain valid={}",
+                if ledger["valid"].as_bool().unwrap_or(false) {
+                    "ok"
+                } else {
+                    "FAILED"
+                },
+                ledger["entries"],
+                ledger["valid"]
+            );
+            for error in ledger["errors"].as_array().into_iter().flatten() {
+                println!("  ! {}", error.as_str().unwrap_or("?"));
+            }
+            return;
+        }
+    }
+    println!(
+        "residency: policy {} · {} ledger entries ({} allowed, {} denied), chain valid={}",
+        if value["policy_present"].as_bool().unwrap_or(false) {
+            "configured"
+        } else {
+            "absent"
+        },
+        value["ledger"]["entries"].as_u64().unwrap_or(0),
+        value["ledger"]["allowed"].as_u64().unwrap_or(0),
+        value["ledger"]["denied"].as_u64().unwrap_or(0),
+        value["ledger"]["valid"]
+    );
+    if value["applied"].as_bool() == Some(true) {
+        println!(
+            "  applied; digest {}",
+            value["digest"].as_str().unwrap_or("?")
+        );
+    }
+    for denial in value["denials"].as_array().into_iter().flatten() {
+        println!(
+            "  denied: {} on {} — {}",
+            denial["direction"].as_str().unwrap_or("?"),
+            denial["provider"].as_str().unwrap_or("?"),
+            denial["reason"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn print_dsr_search(value: &serde_json::Value) {
+    let report = &value["report"];
+    println!(
+        "dsr search: {} hit(s) ({} returned, {} snapshot(s) scanned) · audit {}",
+        report["total_hits"],
+        report["returned"],
+        report["snapshots_scanned"],
+        value["audit"]["hash"].as_str().unwrap_or("?")
+    );
+}
+
+fn print_dsr_export(value: &serde_json::Value) {
+    println!(
+        "dsr export: {} · {} file(s) exported ({} planned), {} byte(s){} · {}",
+        if value["dry_run"].as_bool().unwrap_or(false) {
+            "plan"
+        } else {
+            "done"
+        },
+        value["files_exported"],
+        value["files_planned"],
+        value["bytes_exported"],
+        if value["metadata_only"].as_bool().unwrap_or(false) {
+            " (metadata only)"
+        } else {
+            ""
+        },
+        value["destination"].as_str().unwrap_or("?")
+    );
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", warning.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_dsr_delete(value: &serde_json::Value) {
+    let plan = &value["plan"];
+    let status = if value["executed"].as_bool().unwrap_or(false) {
+        "EXECUTED"
+    } else if value["refused"].as_bool().unwrap_or(false) {
+        "REFUSED"
+    } else {
+        "PLAN"
+    };
+    println!(
+        "dsr delete: {} · plan {} · {} hit(s) · {} drop(s) · {}",
+        status,
+        plan["plan_id"].as_str().unwrap_or("?"),
+        plan["total_hits"],
+        plan["drops"].as_array().map_or(0, Vec::len),
+        if value["override_used"].as_bool().unwrap_or(false) {
+            "override used"
+        } else {
+            "no override"
+        }
+    );
+    if let Some(reason) = value["refused_reason"].as_str() {
+        println!("  refused: {reason}");
+    }
+    for line in value["decision_report"].as_array().into_iter().flatten() {
+        println!("  {}", line.as_str().unwrap_or("?"));
+    }
+    for warning in value["warnings"].as_array().into_iter().flatten() {
+        println!("  ! {}", warning.as_str().unwrap_or("?"));
+    }
+}
+
+fn print_dsr_verify(value: &serde_json::Value) {
+    let verification = &value["verification"];
+    println!(
+        "dsr ledger: {} · {} entries · chain valid={}",
+        if verification["valid"].as_bool().unwrap_or(false) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        verification["entries"],
+        verification["valid"]
+    );
+    for error in verification["errors"].as_array().into_iter().flatten() {
+        println!("  ! {}", error.as_str().unwrap_or("?"));
     }
 }
 
@@ -19169,6 +19902,21 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",
             ComplianceAction::Verify { .. } => "compliance-verify",
+            ComplianceAction::Pack { .. } => "compliance-pack",
+            ComplianceAction::VerifyPack { .. } => "compliance-verify-pack",
+        },
+        Cmd::Residency { action } => match action {
+            ResidencyAction::Apply { .. } => "residency-apply",
+            ResidencyAction::Show => "residency-show",
+            ResidencyAction::Check { .. } => "residency-check",
+            ResidencyAction::Report { .. } => "residency-report",
+            ResidencyAction::Verify => "residency-verify",
+        },
+        Cmd::Dsr { action } => match action {
+            DsrAction::Search { .. } => "dsr-search",
+            DsrAction::Export { .. } => "dsr-export",
+            DsrAction::Delete { .. } => "dsr-delete",
+            DsrAction::Verify => "dsr-verify",
         },
         Cmd::Device { action } => match action {
             DeviceAction::Inspect { .. } => "device-inspect",

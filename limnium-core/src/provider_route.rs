@@ -36,6 +36,9 @@ use crate::http::{ClientTlsOptions, HttpClient};
 use crate::locator::{LocateError, RestoreJobState, RestoreJournal};
 use crate::onedrive::{OneDriveClient, OneDriveError, OneDriveTransport};
 use crate::ratelimit::{RateLimitConfig, RateLimiter, TransferDirection};
+use crate::residency::{
+    Direction as ResidencyDirection, ResidencyEnforcer, ResidencyPolicy, ResidencyRequest,
+};
 use crate::s3::{RestoreProgress, S3Client, S3Error, S3ObjectInfo, S3Transport};
 use crate::sftp::{SftpClient, SftpError, SftpTransport};
 use crate::smb::{SmbClient, SmbError, SmbTransport};
@@ -1233,6 +1236,10 @@ pub struct ProviderRouter {
     allow_archive: bool,
     state: Arc<Mutex<RouterState>>,
     limits: Option<Arc<RateLimiter>>,
+    /// Optional data-residency enforcer (#295), loaded from
+    /// `<vault>/residency.json`; every remote read/write is authorized
+    /// and recorded in `<vault>/egress-ledger.jsonl` when present.
+    residency: Option<Arc<ResidencyEnforcer>>,
 }
 
 impl ProviderRouter {
@@ -1244,6 +1251,7 @@ impl ProviderRouter {
             allow_archive: false,
             state: Arc::new(Mutex::new(RouterState::default())),
             limits: None,
+            residency: None,
         }
     }
 
@@ -1312,6 +1320,8 @@ impl ProviderRouter {
                 },
             );
         }
+        let residency = ResidencyPolicy::load(vault_dir)?
+            .map(|policy| Arc::new(ResidencyEnforcer::new(vault_dir, policy)));
         Ok(Self {
             book: Arc::new(book.clone()),
             allow_archive: config.allow_archive,
@@ -1325,7 +1335,50 @@ impl ProviderRouter {
             } else {
                 Some(Arc::new(RateLimiter::from_config(&config.limits)?))
             },
+            residency,
         })
+    }
+
+    /// Install (or replace) the residency policy enforced on every
+    /// provider operation. The policy is recorded relative to
+    /// `vault_dir` (`egress-ledger.jsonl` lives there).
+    pub fn set_residency_policy(&mut self, vault_dir: &Path, policy: ResidencyPolicy) {
+        self.residency = Some(Arc::new(ResidencyEnforcer::new(vault_dir, policy)));
+    }
+
+    /// Disable residency enforcement for this router.
+    pub fn clear_residency_policy(&mut self) {
+        self.residency = None;
+    }
+
+    /// The active residency policy, if any.
+    #[must_use]
+    pub fn residency_policy(&self) -> Option<&ResidencyPolicy> {
+        self.residency.as_deref().map(ResidencyEnforcer::policy)
+    }
+
+    fn authorize_residency(
+        &self,
+        provider_id: &str,
+        direction: ResidencyDirection,
+        bytes: u64,
+    ) -> std::result::Result<(), LocateError> {
+        let Some(enforcer) = &self.residency else {
+            return Ok(());
+        };
+        let request = ResidencyRequest::new(provider_id, direction, None, bytes);
+        let decision = enforcer
+            .enforce(&request, crate::now_ms())
+            .map_err(|error| LocateError::Provider(format!("residency policy: {error}")))?;
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(LocateError::Provider(format!(
+                "residency policy refused {} on provider `{provider_id}`: {}",
+                decision.direction.as_str(),
+                decision.reason
+            )))
+        }
     }
 
     /// Register an in-process provider transport (overrides a
@@ -1384,6 +1437,11 @@ impl ProviderRouter {
         bytes: &[u8],
     ) -> std::result::Result<(), LocateError> {
         let runtime = self.runtime(provider_id)?;
+        self.authorize_residency(
+            provider_id,
+            ResidencyDirection::Write,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        )?;
         // Provider uploads respect the configured upload limit (#97).
         if let Some(limits) = &self.limits {
             limits.throttle(TransferDirection::Upload, bytes.len() as u64);
@@ -1420,6 +1478,12 @@ impl ProviderRouter {
         name: &str,
     ) -> std::result::Result<Vec<u8>, LocateError> {
         let runtime = self.runtime(provider_id)?;
+        let expected = if self.residency.is_some() {
+            runtime.backend.length(name).ok().flatten().unwrap_or(0)
+        } else {
+            0
+        };
+        self.authorize_residency(provider_id, ResidencyDirection::Read, expected)?;
         match runtime.backend.read(name) {
             Ok(bytes) => {
                 let fetched = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1462,6 +1526,7 @@ impl ProviderRouter {
         length: u64,
     ) -> std::result::Result<Vec<u8>, LocateError> {
         let runtime = self.runtime(provider_id)?;
+        self.authorize_residency(provider_id, ResidencyDirection::Read, length)?;
         match runtime.backend.read_range(name, offset, length) {
             Ok(bytes) => {
                 let fetched = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1507,6 +1572,7 @@ impl ProviderRouter {
         name: &str,
     ) -> std::result::Result<(), LocateError> {
         let runtime = self.runtime(provider_id)?;
+        self.authorize_residency(provider_id, ResidencyDirection::Write, 0)?;
         runtime.backend.delete(name).map_err(LocateError::Locator)
     }
 
@@ -1706,6 +1772,28 @@ impl ProviderRouter {
             let Some(candidate) = candidates.iter().find(|c| c.provider == *provider_id) else {
                 continue;
             };
+            let bytes_estimate = match range {
+                Some((_, length)) => length,
+                None => {
+                    if self.residency.is_some() {
+                        candidate
+                            .runtime
+                            .backend
+                            .length(&candidate.name)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    }
+                }
+            };
+            if let Err(error) =
+                self.authorize_residency(provider_id, ResidencyDirection::Read, bytes_estimate)
+            {
+                failures.push(format!("{provider_id}: {error}"));
+                continue;
+            }
             let outcome = match range {
                 Some((offset, length)) => {
                     candidate
@@ -1951,6 +2039,120 @@ mod tests {
         assert_eq!(stats["r2"].failures, 1, "failed replica counted");
         assert_eq!(stats["b2"].requests, 1, "fallback served the read");
         assert_eq!(stats["b2"].bytes_fetched, 10);
+    }
+
+    #[test]
+    fn router_enforces_residency_policy_on_mock_providers() {
+        use crate::residency::{
+            self, ProviderResidency, ResidencyPolicy, RESIDENCY_POLICY_VERSION,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-router-residency-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let book = PriceBook::default_2026();
+        let mut router = ProviderRouter::new(book);
+        let eu = Arc::new(crate::cost::MemoryProvider::new("b2"));
+        let us = Arc::new(crate::cost::MemoryProvider::new("r2"));
+        router.register_custom(eu.clone(), 0, None);
+        router.register_custom(us.clone(), 0, None);
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "b2".to_string(),
+            ProviderResidency {
+                region: "eu".to_string(),
+                allowed_source_regions: vec![],
+                allow_writes: true,
+                allow_reads: true,
+                max_egress_bytes_30d: None,
+            },
+        );
+        let policy = ResidencyPolicy {
+            version: RESIDENCY_POLICY_VERSION,
+            home_region: "eu".to_string(),
+            allowed_regions: vec![],
+            enforce: true,
+            air_gap: false,
+            providers,
+            sources: BTreeMap::new(),
+        };
+        router.set_residency_policy(&dir, policy);
+        assert!(router.residency_policy().is_some());
+
+        // Declared in-region mock provider: write + read allowed.
+        router
+            .write_object("b2", "slab-0.bin", b"lake")
+            .expect("eu write allowed");
+        assert_eq!(eu.len(), 1);
+        let bytes = router.read_object("b2", "slab-0.bin").expect("eu read");
+        assert_eq!(bytes, b"lake");
+        let range = router
+            .read_object_range("b2", "slab-0.bin", 1, 2)
+            .expect("eu range");
+        assert_eq!(range, b"ak");
+
+        // Undeclared provider: write/read/delete refused, nothing stored.
+        let denied = router
+            .write_object("r2", "slab-1.bin", b"nope")
+            .expect_err("us write refused");
+        assert!(
+            denied.to_string().contains("residency policy refused"),
+            "{denied}"
+        );
+        assert_eq!(us.len(), 0, "refused write must not reach the provider");
+        let read_denied = router
+            .read_object("r2", "slab-1.bin")
+            .expect_err("us read refused");
+        assert!(read_denied.to_string().contains("residency policy refused"));
+        let delete_denied = router
+            .delete_object("r2", "slab-1.bin")
+            .expect_err("us delete refused");
+        assert!(delete_denied
+            .to_string()
+            .contains("residency policy refused"));
+
+        // A routed fetch skips a residency-refused replica and uses an
+        // allowed one (the refused attempt is recorded in the ledger).
+        let locators = vec![
+            provider_locator("r2", "slab-0.bin").expect("us locator"),
+            provider_locator("b2", "slab-0.bin").expect("eu locator"),
+        ];
+        let fetched = router
+            .fetch(&locators, None, None, false)
+            .expect("fetch")
+            .expect("route");
+        assert_eq!(fetched.provider, "b2");
+        assert_eq!(fetched.bytes, b"lake");
+
+        // Every decision (allowed and refused) is in the hash-chained ledger.
+        let ledger = residency::load_egress_ledger(&dir).expect("ledger");
+        assert!(
+            ledger.len() >= 6,
+            "expected decisions in ledger, got {}",
+            ledger.len()
+        );
+        assert!(ledger
+            .iter()
+            .any(|entry| !entry.allowed && entry.provider == "r2"));
+        assert!(ledger
+            .iter()
+            .any(|entry| entry.allowed && entry.provider == "b2"));
+        let verified = residency::verify_egress_ledger(&dir).expect("verify");
+        assert!(verified.valid, "{verified:?}");
+
+        // Air-gap mode refuses even the declared in-region provider.
+        let mut airgap = router.residency_policy().expect("policy").clone();
+        airgap.air_gap = true;
+        router.set_residency_policy(&dir, airgap);
+        let refused = router
+            .read_object("b2", "slab-0.bin")
+            .expect_err("air-gap refuses");
+        assert!(refused.to_string().contains("air-gap"), "{refused}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

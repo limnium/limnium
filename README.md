@@ -826,6 +826,32 @@ limnium compliance verify <vault>/compliance-report.json --json   # signature + 
 Control mapping, check semantics, and what the report does not claim:
 [`docs/compliance.md`](docs/compliance.md).
 
+### Compliance evidence packs, residency, and DSR (#295)
+
+`limnium compliance pack --framework iso27001|soc2|nis2|dora|gdpr|eu-ai-act`
+emits a signed, verifiable JSON/Markdown/PDF evidence bundle mapped to
+the framework's controls, with explicit gaps and manual attestations;
+`limnium compliance verify-pack` verifies it offline (digest + signature)
+or against the vault (signer pinning + drift). `limnium residency`
+applies and enforces a data-residency/egress policy with a hash-chained
+egress ledger, and `limnium dsr search|export|delete|verify` handles
+data-subject requests across snapshots with a decision report and audit
+ledger (legal holds refuse by default; overrides are audited).
+
+```sh
+limnium compliance pack --framework iso27001 --period 90d --sign --markdown pack.md --json
+limnium compliance verify-pack <vault>/compliance-pack-iso27001.json --json
+limnium residency apply residency.json --json
+limnium residency report --markdown residency.md --json
+limnium dsr search 'alice' --json
+limnium dsr export 'alice' --dest /tmp/dsr-out --dry-run --json
+limnium dsr delete 'alice' --json                 # read-only plan
+limnium dsr delete 'alice' --confirm <plan_id> --json
+```
+
+Details, honest limits (no certifications; erasure needs per-drop-key
+vaults), and control mappings: [`docs/compliance.md`](docs/compliance.md).
+
 ### Air-gap export to detachable media (#209)
 
 A marked offsite disk (`limnium-export-id`, never identified by mount
