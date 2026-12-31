@@ -98,21 +98,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloc-no-stdlib"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
-
-[[package]]
-name = "alloc-stdlib"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
-dependencies = [
- "alloc-no-stdlib",
-]
-
-[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -851,16 +836,6 @@ checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
 dependencies = [
  "byteorder",
  "cipher 0.4.4",
-]
-
-[[package]]
-name = "brotli-decompressor"
-version = "5.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
 ]
 
 [[package]]
@@ -3713,14 +3688,13 @@ dependencies = [
 
 [[package]]
 name = "limnifs-core"
-version = "0.4.11"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413b64b1a06d6a61f727549d60fea6099e499bd610cc6bed67de45b51c84ec6e"
+checksum = "10c932264419a155b42ad5d283981541795aa1f970cd00bee252864b4322b9f2"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
  "blake3",
- "brotli-decompressor",
  "chacha20poly1305",
  "ed25519-dalek",
  "fips203",
@@ -3748,15 +3722,15 @@ dependencies = [
 
 [[package]]
 name = "limnifs-format"
-version = "0.4.11"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb3f7333bed520b20ea896d9e197abe3555e054d72d65b7e6191657561c501fe"
+checksum = "32bd8f3d973bd8064c79086324c9d2fd7bcb7386b20968d99c432756633f0476"
 
 [[package]]
 name = "limnifs-ocb3"
-version = "0.4.11"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b28d445138d253c2f703490bc0d6ff9c0ba608776449a4517291fc70e2f1629"
+checksum = "c69a3ef50c53cb0fb4593c8ad7f89e639198344053043cbe6e19e24baf0a42d9"
 dependencies = [
  "aes 0.9.2",
  "cipher 0.5.2",
@@ -3764,9 +3738,9 @@ dependencies = [
 
 [[package]]
 name = "limnifs-write"
-version = "0.4.11"
+version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "946a790d13367ef19b175e89d0057047d18dd645fda90cc5702730d90c735908"
+checksum = "30611461e77aa3946a9611abc25e8598d37992022681797b7b6afdaa25581e05"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -3876,7 +3850,6 @@ dependencies = [
  "pbkdf2 0.12.2",
  "png 0.18.1",
  "poly1305 0.8.0",
- "rayon",
  "rsa",
  "rustfft",
  "rustls",
@@ -4636,9 +4609,9 @@ dependencies = [
 
 [[package]]
 name = "omnizip"
-version = "0.21.154"
+version = "0.21.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5296788dcaebc82508dfb4b6ed40d4f27ee516a45ec9b298172ec7e6668e400b"
+checksum = "6d5bacd3dce14291113f3f1ed757c08b3aea37618f7d2a35f5c882782c6602ca"
 dependencies = [
  "digest 0.11.3",
  "sha2 0.11.3",
@@ -7035,7 +7008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
