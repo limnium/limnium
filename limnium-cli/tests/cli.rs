@@ -2951,7 +2951,7 @@ fn providers_estimator_matches_hand_computed_2026_prices() {
         .iter()
         .map(|e| e["id"].as_str().unwrap_or(""))
         .collect();
-    assert_eq!(ids, ["b2", "wasabi", "r2"]);
+    assert_eq!(ids, ["b2", "wasabi", "r2", "gcs-standard", "azure-hot"]);
     let b2_storage = estimates[0]["storage_usd"].as_f64().unwrap_or(0.0);
     let b2 = estimates[0]["monthly_usd"].as_f64().unwrap_or(0.0);
     let wasabi_storage = estimates[1]["storage_usd"].as_f64().unwrap_or(0.0);

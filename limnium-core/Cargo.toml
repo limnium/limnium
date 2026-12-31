@@ -92,6 +92,8 @@ symphonia-opus = "=0.1.3"
 rustfft = { version = "6.4.1", default-features = false }
 # SHA-256 for recovery-kit SHA256SUMS (#93). Pure Rust, MIT/Apache-2.0
 # (RustCrypto), already present in Cargo.lock through the app tree.
+# GCS service-account RS256 JWT signing (#206) uses `rsa`'s own
+# re-exported `rsa::sha2` (0.11) so the digest types match its signer.
 sha2 = "0.10"
 # HKDF-SHA256 domain-separates the hardware custody recipient scalar
 # from the raw P-256 ECDH shared secret (#204). Pure Rust (RustCrypto),

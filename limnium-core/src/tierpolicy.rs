@@ -303,6 +303,207 @@ pub fn provider_storage_class(
         .or_else(|| book.provider(&endpoint.id).map(|pricing| pricing.tier))
 }
 
+/// Per-tier provider-native storage-class overrides (`hot`/`warm`/`cold`)
+/// (#206). When a field is set, the tier transition uses that native
+/// storage class for the target provider; when unset, the default
+/// mapping for the provider family is used ([`native_storage_class`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierStorageClasses {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold: Option<String>,
+}
+
+impl TierStorageClasses {
+    /// True when no tier override is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.hot.is_none() && self.warm.is_none() && self.cold.is_none()
+    }
+
+    /// The configured native storage class for `class`, when set.
+    #[must_use]
+    pub fn for_class(&self, class: TierClass) -> Option<&str> {
+        match class {
+            TierClass::Hot => self.hot.as_deref(),
+            TierClass::Warm => self.warm.as_deref(),
+            TierClass::Cold => self.cold.as_deref(),
+        }
+    }
+
+    /// Validate configured storage-class names (non-empty, no control
+    /// characters or whitespace).
+    pub fn validate(&self) -> Result<()> {
+        for (tier, value) in [
+            ("hot", self.hot.as_deref()),
+            ("warm", self.warm.as_deref()),
+            ("cold", self.cold.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if value.trim().is_empty()
+                    || value.trim() != value
+                    || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(VaultError::Corrupt(format!(
+                        "tiers.storage_class.{tier}: invalid storage class `{value}`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Provider family for native storage-class mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageClassFamily {
+    S3,
+    Gcs,
+    Azure,
+}
+
+/// Default provider-native storage class for a logical tier and provider
+/// endpoint (#206):
+///
+/// * S3-compatible — `STANDARD` / `STANDARD_IA` / `GLACIER`
+///   (`GLACIER_IR` for instant-retrieval ids, `DEEP_ARCHIVE` for
+///   deep-archive ids or an explicit `object_class`);
+/// * GCS — `STANDARD` / `NEARLINE` / `COLDLINE` (`ARCHIVE` for archive
+///   providers or an explicit `ARCHIVE` storage class);
+/// * Azure Blob — `Hot` / `Cool` / `Archive`.
+///
+/// Local-dir, HTTP, `WebDAV`, and consumer transports have no provider-
+/// native storage class (`None`).
+#[must_use]
+pub fn native_storage_class(endpoint: &ProviderEndpoint, class: TierClass) -> Option<&'static str> {
+    let id = endpoint.id.to_ascii_lowercase();
+    match &endpoint.transport {
+        crate::provider_route::ProviderTransport::S3(s3) => Some(match class {
+            TierClass::Hot => "STANDARD",
+            TierClass::Warm => "STANDARD_IA",
+            TierClass::Cold => {
+                let configured = s3
+                    .object_class
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_uppercase());
+                if let Some(configured) = configured.as_deref() {
+                    match configured {
+                        "DEEP_ARCHIVE" => "DEEP_ARCHIVE",
+                        "GLACIER_IR" => "GLACIER_IR",
+                        "STANDARD_IA" => "STANDARD_IA",
+                        _ => "GLACIER",
+                    }
+                } else if id.contains("deep") {
+                    "DEEP_ARCHIVE"
+                } else if id.contains("instant") {
+                    "GLACIER_IR"
+                } else {
+                    "GLACIER"
+                }
+            }
+        }),
+        crate::provider_route::ProviderTransport::Gcs(gcs) => Some(match class {
+            TierClass::Hot => "STANDARD",
+            TierClass::Warm => "NEARLINE",
+            TierClass::Cold => {
+                let configured = gcs
+                    .storage_class
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_uppercase());
+                match configured.as_deref() {
+                    Some("ARCHIVE") => "ARCHIVE",
+                    _ if id.contains("archive") => "ARCHIVE",
+                    _ => "COLDLINE",
+                }
+            }
+        }),
+        crate::provider_route::ProviderTransport::Azure(azure) => Some(match class {
+            TierClass::Hot => "Hot",
+            TierClass::Warm => "Cool",
+            TierClass::Cold => match azure.normalized_storage_class().as_deref() {
+                Some("Cold") => "Cold",
+                Some("Cool") => "Cool",
+                Some("Hot") => "Hot",
+                _ => "Archive",
+            },
+        }),
+        _ => None,
+    }
+}
+
+/// Provider family of an endpoint, for storage-class validation.
+#[must_use]
+pub fn storage_class_family(endpoint: &ProviderEndpoint) -> Option<StorageClassFamily> {
+    match &endpoint.transport {
+        crate::provider_route::ProviderTransport::S3(_) => Some(StorageClassFamily::S3),
+        crate::provider_route::ProviderTransport::Gcs(_) => Some(StorageClassFamily::Gcs),
+        crate::provider_route::ProviderTransport::Azure(_) => Some(StorageClassFamily::Azure),
+        _ => None,
+    }
+}
+
+fn valid_native_storage_class(family: StorageClassFamily, class: &str) -> bool {
+    match family {
+        StorageClassFamily::S3 => matches!(
+            class.to_ascii_uppercase().as_str(),
+            "STANDARD" | "STANDARD_IA" | "GLACIER_IR" | "GLACIER" | "DEEP_ARCHIVE"
+        ),
+        StorageClassFamily::Gcs => matches!(
+            class.to_ascii_uppercase().as_str(),
+            "STANDARD" | "NEARLINE" | "COLDLINE" | "ARCHIVE"
+        ),
+        StorageClassFamily::Azure => matches!(
+            class.to_ascii_lowercase().as_str(),
+            "hot" | "cool" | "cold" | "archive"
+        ),
+    }
+}
+
+/// Resolve the native storage class a tier transition targets for
+/// `endpoint`: the configured override when present (validated against
+/// the provider family), else [`native_storage_class`].
+///
+/// # Errors
+///
+/// Returns a message describing the expected class set when an override
+/// does not match the provider family.
+pub fn resolve_tier_storage_class(
+    endpoint: &ProviderEndpoint,
+    class: TierClass,
+    overrides: &TierStorageClasses,
+) -> std::result::Result<Option<String>, String> {
+    if let Some(configured) = overrides.for_class(class) {
+        let Some(family) = storage_class_family(endpoint) else {
+            return Err(format!(
+                "provider `{}` transport has no native storage class; cannot apply \
+                 tiers.storage_class.{} = `{configured}`",
+                endpoint.id,
+                class.as_str()
+            ));
+        };
+        if !valid_native_storage_class(family, configured) {
+            let expected = match family {
+                StorageClassFamily::S3 => {
+                    "STANDARD, STANDARD_IA, GLACIER_IR, GLACIER, DEEP_ARCHIVE"
+                }
+                StorageClassFamily::Gcs => "STANDARD, NEARLINE, COLDLINE, ARCHIVE",
+                StorageClassFamily::Azure => "Hot, Cool, Cold, Archive",
+            };
+            return Err(format!(
+                "tiers.storage_class.{} = `{configured}` is not valid for provider `{}` \
+                 (expected one of: {expected})",
+                class.as_str(),
+                endpoint.id
+            ));
+        }
+        return Ok(Some(configured.to_string()));
+    }
+    Ok(native_storage_class(endpoint, class).map(str::to_string))
+}
+
 /// Deterministically resolve the configured provider for a target tier
 /// class from `providers.json` and the price book (`cost.json`).
 ///
@@ -664,6 +865,12 @@ pub struct TierTransferPlan {
     pub provider: Option<String>,
     /// Provider object name for the slab replica.
     pub object: String,
+    /// Provider-native storage class the target replica is written with
+    /// (`STANDARD_IA`, `GLACIER`, `NEARLINE`, `Archive`, ...); `None`
+    /// for transports without native storage classes or when planning
+    /// failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
     /// Projected first-month storage at the target provider, USD.
     pub storage_usd: f64,
     /// Projected transfer/request cost (PUT-class requests), USD.
@@ -1023,5 +1230,129 @@ mod tests {
         let back = TierState::load(&dir).expect("load");
         assert_eq!(back, state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn endpoint(transport: crate::provider_route::ProviderTransport, id: &str) -> ProviderEndpoint {
+        ProviderEndpoint {
+            id: id.to_string(),
+            transport,
+            latency_ms: 0,
+            storage_class: None,
+        }
+    }
+
+    #[test]
+    fn native_storage_class_mapping_per_provider_family() {
+        let gcs = endpoint(
+            crate::provider_route::ProviderTransport::Gcs(crate::gcs::GcsTransport::new("b")),
+            "gcs-coldline",
+        );
+        assert_eq!(native_storage_class(&gcs, TierClass::Hot), Some("STANDARD"));
+        assert_eq!(
+            native_storage_class(&gcs, TierClass::Warm),
+            Some("NEARLINE")
+        );
+        assert_eq!(
+            native_storage_class(&gcs, TierClass::Cold),
+            Some("COLDLINE")
+        );
+        let gcs_archive = endpoint(
+            crate::provider_route::ProviderTransport::Gcs(crate::gcs::GcsTransport::new("b")),
+            "gcs-archive",
+        );
+        assert_eq!(
+            native_storage_class(&gcs_archive, TierClass::Cold),
+            Some("ARCHIVE")
+        );
+
+        let azure = endpoint(
+            crate::provider_route::ProviderTransport::Azure(crate::azure::AzureTransport::new(
+                "acct",
+                "container",
+            )),
+            "azure-archive",
+        );
+        assert_eq!(native_storage_class(&azure, TierClass::Hot), Some("Hot"));
+        assert_eq!(native_storage_class(&azure, TierClass::Warm), Some("Cool"));
+        assert_eq!(
+            native_storage_class(&azure, TierClass::Cold),
+            Some("Archive")
+        );
+
+        let s3 = endpoint(
+            crate::provider_route::ProviderTransport::S3(crate::s3::S3Transport {
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                bucket: "b".to_string(),
+                region: crate::s3::DEFAULT_REGION.to_string(),
+                prefix: String::new(),
+                path_style: true,
+                object_class: None,
+                credentials: crate::s3::S3CredentialRef::default(),
+                max_attempts: 3,
+                retry_delay_ms: 0,
+                multipart_threshold: crate::s3::DEFAULT_MULTIPART_THRESHOLD,
+                part_size: crate::s3::DEFAULT_PART_SIZE,
+                restore: None,
+            }),
+            "glacier-deep",
+        );
+        assert_eq!(native_storage_class(&s3, TierClass::Hot), Some("STANDARD"));
+        assert_eq!(
+            native_storage_class(&s3, TierClass::Warm),
+            Some("STANDARD_IA")
+        );
+        assert_eq!(
+            native_storage_class(&s3, TierClass::Cold),
+            Some("DEEP_ARCHIVE")
+        );
+
+        let local = endpoint(
+            crate::provider_route::ProviderTransport::LocalDir {
+                root: PathBuf::from("/tmp/local"),
+            },
+            "local",
+        );
+        assert_eq!(native_storage_class(&local, TierClass::Cold), None);
+    }
+
+    #[test]
+    fn tier_storage_class_overrides_are_validated_against_the_provider() {
+        let gcs = endpoint(
+            crate::provider_route::ProviderTransport::Gcs(crate::gcs::GcsTransport::new("b")),
+            "gcs-coldline",
+        );
+        let overrides = TierStorageClasses {
+            hot: Some("STANDARD".to_string()),
+            warm: Some("NEARLINE".to_string()),
+            cold: Some("ARCHIVE".to_string()),
+        };
+        overrides.validate().expect("valid overrides");
+        assert_eq!(
+            resolve_tier_storage_class(&gcs, TierClass::Cold, &overrides).expect("resolve"),
+            Some("ARCHIVE".to_string())
+        );
+        let invalid = TierStorageClasses {
+            cold: Some("DEEP_ARCHIVE".to_string()),
+            ..TierStorageClasses::default()
+        };
+        let error = resolve_tier_storage_class(&gcs, TierClass::Cold, &invalid)
+            .expect_err("S3 class rejected for GCS");
+        assert!(error.contains("tiers.storage_class.cold"), "{error}");
+        assert!(error.contains("gcs-coldline"), "{error}");
+
+        let local = endpoint(
+            crate::provider_route::ProviderTransport::LocalDir {
+                root: PathBuf::from("/tmp/local"),
+            },
+            "local",
+        );
+        let error = resolve_tier_storage_class(&local, TierClass::Cold, &overrides)
+            .expect_err("local transport has no native class");
+        assert!(error.contains("no native storage class"), "{error}");
+        let blank = TierStorageClasses {
+            hot: Some(" ".to_string()),
+            ..TierStorageClasses::default()
+        };
+        assert!(blank.validate().is_err());
     }
 }

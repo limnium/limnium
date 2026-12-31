@@ -713,6 +713,7 @@ mod tests {
                 warm_days: 30,
                 cold_days: 90,
             },
+            storage_class: limnium_core::TierStorageClasses::default(),
         };
         policy.placement = PlacementPolicy {
             providers: vec![

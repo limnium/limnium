@@ -313,6 +313,13 @@ impl PriceBook {
                 glacier_instant_provider(),
                 glacier_flexible_provider(),
                 glacier_deep_provider(),
+                gcs_standard_provider(),
+                gcs_nearline_provider(),
+                gcs_coldline_provider(),
+                gcs_archive_provider(),
+                azure_hot_provider(),
+                azure_cool_provider(),
+                azure_archive_provider(),
             ],
         }
     }
@@ -462,6 +469,136 @@ fn glacier_deep_provider() -> ProviderPricing {
         free_put_per_month: 0,
         restore_time: "12-48 h".to_string(),
         note: "180-day minimum; $20/TB retrieval + $92/TB egress; 12-48 h restores.".to_string(),
+    }
+}
+
+fn gcs_standard_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "gcs-standard".to_string(),
+        name: "Google Cloud Storage Standard".to_string(),
+        tier: StorageClass::Hot,
+        storage_per_tb_month: 20.0,
+        egress_per_tb: 120.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 0,
+        retrieval_per_tb: 0.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "No minimums; $120/TB egress (JSON API native transport).".to_string(),
+    }
+}
+
+fn gcs_nearline_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "gcs-nearline".to_string(),
+        name: "Google Cloud Storage Nearline".to_string(),
+        tier: StorageClass::Warm,
+        storage_per_tb_month: 10.0,
+        egress_per_tb: 120.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 90,
+        retrieval_per_tb: 10.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "90-day minimum; $10/TB retrieval + $120/TB egress.".to_string(),
+    }
+}
+
+fn gcs_coldline_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "gcs-coldline".to_string(),
+        name: "Google Cloud Storage Coldline".to_string(),
+        tier: StorageClass::Cold,
+        storage_per_tb_month: 4.0,
+        egress_per_tb: 120.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 90,
+        retrieval_per_tb: 10.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "90-day minimum; $10/TB retrieval + $120/TB egress.".to_string(),
+    }
+}
+
+fn gcs_archive_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "gcs-archive".to_string(),
+        name: "Google Cloud Storage Archive".to_string(),
+        tier: StorageClass::Cold,
+        storage_per_tb_month: 1.21,
+        egress_per_tb: 120.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 365,
+        retrieval_per_tb: 50.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "365-day minimum; $50/TB retrieval + $120/TB egress; no restore job, but \
+               a full restore costs $170/TB."
+            .to_string(),
+    }
+}
+
+fn azure_hot_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "azure-hot".to_string(),
+        name: "Azure Blob Storage Hot".to_string(),
+        tier: StorageClass::Hot,
+        storage_per_tb_month: 18.4,
+        egress_per_tb: 87.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 0,
+        retrieval_per_tb: 0.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "No minimums; $87/TB egress (REST API native transport).".to_string(),
+    }
+}
+
+fn azure_cool_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "azure-cool".to_string(),
+        name: "Azure Blob Storage Cool".to_string(),
+        tier: StorageClass::Warm,
+        storage_per_tb_month: 10.0,
+        egress_per_tb: 87.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 30,
+        retrieval_per_tb: 10.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "instant".to_string(),
+        note: "30-day minimum; $10/TB retrieval + $87/TB egress.".to_string(),
+    }
+}
+
+fn azure_archive_provider() -> ProviderPricing {
+    ProviderPricing {
+        id: "azure-archive".to_string(),
+        name: "Azure Blob Storage Archive".to_string(),
+        tier: StorageClass::Cold,
+        storage_per_tb_month: 0.99,
+        egress_per_tb: 87.0,
+        free_egress_multiplier: 0.0,
+        minimum_billable_bytes: 0,
+        minimum_storage_days: 180,
+        retrieval_per_tb: 10.0,
+        put_per_1k_usd: 0.005,
+        free_put_per_month: 0,
+        restore_time: "hours (rehydrate)".to_string(),
+        note: "180-day minimum; $10/TB retrieval + $87/TB egress; rehydration (Set Blob Tier) \
+               is required before reads and takes hours."
+            .to_string(),
     }
 }
 
@@ -891,6 +1028,22 @@ fn part_warnings(pricing: &ProviderPricing, part: &EstimatePart, slab_bytes: u64
             "{}: {}-day minimum storage; early deletes are billed for the remainder.",
             pricing.name, pricing.minimum_storage_days
         ));
+    }
+    if pricing.tier == StorageClass::Warm && pricing.retrieval_per_tb > 0.0 {
+        out.push(format!(
+            "{}: ${:.2}/TB retrieval + ${:.2}/TB egress for warm-tier restores{}.",
+            pricing.name,
+            pricing.retrieval_per_tb,
+            pricing.egress_per_tb,
+            if pricing.minimum_storage_days > 0 {
+                format!("; {}-day minimum storage", pricing.minimum_storage_days)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if pricing.id.starts_with("gcs-") || pricing.id.starts_with("azure-") {
+        out.push(format!("{}: {}", pricing.name, pricing.note));
     }
     if pricing.tier == StorageClass::Cold && part.bytes > 0 {
         out.push(format!(
@@ -1877,7 +2030,7 @@ mod tests {
         req.profile = Profile::Active;
         let report = estimate_providers(&book, &req);
         let ids: Vec<&str> = report.estimates.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["b2", "wasabi", "r2"]);
+        assert_eq!(ids, ["b2", "wasabi", "r2", "gcs-standard", "azure-hot"]);
         // 2 TB × $6 = $12 on B2 (request fees are cents).
         let b2 = &report.estimates[0];
         close(b2.storage_usd, 12.0);
@@ -1885,8 +2038,38 @@ mod tests {
         req.profile = Profile::Archive;
         let report = estimate_providers(&book, &req);
         let ids: Vec<&str> = report.estimates.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["glacier-instant", "glacier-flexible", "glacier-deep"]);
+        assert_eq!(
+            ids,
+            [
+                "glacier-instant",
+                "glacier-flexible",
+                "glacier-deep",
+                "gcs-coldline",
+                "gcs-archive",
+                "azure-archive"
+            ]
+        );
         close(report.estimates[2].storage_usd, 2.02);
+        let gcs_archive = report
+            .estimates
+            .iter()
+            .find(|e| e.id == "gcs-archive")
+            .unwrap();
+        close(gcs_archive.full_restore_usd, 340.0);
+        let azure_archive = report
+            .estimates
+            .iter()
+            .find(|e| e.id == "azure-archive")
+            .unwrap();
+        close(azure_archive.full_restore_usd, 194.0);
+        assert!(
+            azure_archive
+                .warnings
+                .iter()
+                .any(|w| w.contains("rehydrat")),
+            "{:?}",
+            azure_archive.warnings
+        );
 
         req.profile = Profile::Mixed;
         req.redundancy = Redundancy::Mirror { replicas: 2 };

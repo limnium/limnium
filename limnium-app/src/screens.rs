@@ -13436,6 +13436,152 @@ impl LimniumApp {
                 );
                 form_rows.push(agent_row);
             }
+            ProviderKind::Gcs => {
+                let endpoint = self.provider_text_field(
+                    cx,
+                    ProviderField::Endpoint,
+                    "GCS JSON API endpoint",
+                    "https://storage.googleapis.com",
+                );
+                let bucket = self.provider_text_field(
+                    cx,
+                    ProviderField::Bucket,
+                    "GCS bucket",
+                    "limnium-backups",
+                );
+                let prefix =
+                    self.provider_text_field(cx, ProviderField::Prefix, "Key prefix", "slabs/");
+                let credentials_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::CredentialsRef,
+                    "Credential reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
+                    "env:GOOGLE_APPLICATION_CREDENTIALS",
+                );
+                let subject_token_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::SubjectTokenRef,
+                    "Workload identity subject-token reference (optional)",
+                    "file:/var/run/secrets/tokens/gcp",
+                );
+                let storage_class = self.provider_text_field(
+                    cx,
+                    ProviderField::NativeStorageClass,
+                    "Storage class (STANDARD, NEARLINE, COLDLINE, ARCHIVE; optional)",
+                    "COLDLINE",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(endpoint)
+                        .child(bucket),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(prefix)
+                        .child(storage_class),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(credentials_ref)
+                        .child(subject_token_ref),
+                );
+            }
+            ProviderKind::Azure => {
+                let account = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureAccount,
+                    "Azure storage account",
+                    "devstoreaccount1",
+                );
+                let container = self.provider_text_field(
+                    cx,
+                    ProviderField::Bucket,
+                    "Azure container",
+                    "limnium-backups",
+                );
+                let endpoint = self.provider_text_field(
+                    cx,
+                    ProviderField::Endpoint,
+                    "Blob endpoint (optional override)",
+                    "https://account.blob.core.windows.net",
+                );
+                let prefix =
+                    self.provider_text_field(cx, ProviderField::Prefix, "Blob prefix", "slabs/");
+                let auth_mode = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureAuthMode,
+                    "Auth mode (oauth2 or sas)",
+                    "oauth2",
+                );
+                let tenant = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureTenantId,
+                    "Entra ID tenant id",
+                    "tenant-id",
+                );
+                let client_id = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureClientId,
+                    "Entra ID client id",
+                    "client-id",
+                );
+                let client_secret_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureClientSecretRef,
+                    "Client secret reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
+                    "env:LIMNIUM_AZURE_CLIENT_SECRET",
+                );
+                let sas_ref = self.provider_text_field(
+                    cx,
+                    ProviderField::AzureSasRef,
+                    "SAS reference (env:VAR, file:PATH, or keychain:SERVICE/ACCOUNT)",
+                    "keychain:limnium/azure-sas",
+                );
+                let storage_class = self.provider_text_field(
+                    cx,
+                    ProviderField::NativeStorageClass,
+                    "Access tier (Hot, Cool, Cold, Archive; optional)",
+                    "Cool",
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(id_field)
+                        .child(account)
+                        .child(container)
+                        .child(endpoint),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(prefix)
+                        .child(auth_mode)
+                        .child(storage_class),
+                );
+                form_rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(tenant)
+                        .child(client_id)
+                        .child(client_secret_ref)
+                        .child(sas_ref),
+                );
+            }
             ProviderKind::Smb => {
                 let host =
                     self.provider_text_field(cx, ProviderField::SmbHost, "SMB host", "nas.lan");
@@ -15713,6 +15859,15 @@ fn provider_field_key(field: ProviderField) -> &'static str {
         ProviderField::TlsCaFile => "tls-ca-file",
         ProviderField::TlsClientCert => "tls-client-cert",
         ProviderField::TlsClientKey => "tls-client-key",
+        ProviderField::CredentialsRef => "credentials-ref",
+        ProviderField::SubjectTokenRef => "subject-token-ref",
+        ProviderField::NativeStorageClass => "native-storage-class",
+        ProviderField::AzureAccount => "azure-account",
+        ProviderField::AzureAuthMode => "azure-auth-mode",
+        ProviderField::AzureTenantId => "azure-tenant-id",
+        ProviderField::AzureClientId => "azure-client-id",
+        ProviderField::AzureClientSecretRef => "azure-client-secret-ref",
+        ProviderField::AzureSasRef => "azure-sas-ref",
         ProviderField::LatencyMs => "latency-ms",
     }
 }

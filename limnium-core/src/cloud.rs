@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::azure::{AzureClient, AzureError};
 use crate::cost::{CostConfig, PriceBook, StorageClass};
 use crate::dropbox::{DropboxClient, DropboxError};
 use crate::error::{Result, VaultError};
+use crate::gcs::{GcsClient, GcsError};
 use crate::gdrive::{GoogleDriveClient, GoogleDriveError};
 use crate::onedrive::{OneDriveClient, OneDriveError};
 use crate::provider_route::{
@@ -83,6 +85,14 @@ fn map_sftp_error(provider: &str, error: &SftpError) -> VaultError {
 }
 
 fn map_smb_error(provider: &str, error: &SmbError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_gcs_error(provider: &str, error: &GcsError) -> VaultError {
+    VaultError::Corrupt(format!("provider `{provider}`: {error}"))
+}
+
+fn map_azure_error(provider: &str, error: &AzureError) -> VaultError {
     VaultError::Corrupt(format!("provider `{provider}`: {error}"))
 }
 
@@ -517,6 +527,96 @@ pub fn test_provider_endpoint(
                     transport.port,
                     transport.share,
                     transport.root_path()
+                ),
+                warnings,
+            })
+        }
+        ProviderTransport::Gcs(transport) => {
+            let started = Instant::now();
+            let client = GcsClient::from_transport(transport)
+                .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+            let listed = client
+                .list_objects("")
+                .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+            let mut warnings = Vec::new();
+            if write_probe {
+                let probe = format!(
+                    ".limnium-probe-{}-{}",
+                    std::process::id(),
+                    crate::vault::now_ms()
+                );
+                let probe_bytes = b"limnium connection probe";
+                client
+                    .put_object(&probe, probe_bytes)
+                    .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+                let len = client
+                    .head_object(&probe)
+                    .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+                let expected = Some(probe_bytes.len() as u64);
+                if len != expected {
+                    warnings.push(format!(
+                        "write probe length mismatch: expected {expected:?}, got {len:?}"
+                    ));
+                }
+                if let Err(error) = client.delete_object(&probe) {
+                    warnings.push(format!("write probe cleanup failed: {error}"));
+                }
+            }
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(ConnectionTestReport {
+                provider: endpoint.id.clone(),
+                transport: "gcs".to_string(),
+                ok: true,
+                objects_seen: listed.len(),
+                latency_ms,
+                message: format!(
+                    "connected to {} (bucket {}, prefix {})",
+                    transport.endpoint, transport.bucket, transport.prefix
+                ),
+                warnings,
+            })
+        }
+        ProviderTransport::Azure(transport) => {
+            let started = Instant::now();
+            let client = AzureClient::from_transport(transport)
+                .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+            let listed = client
+                .list_blobs("")
+                .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+            let mut warnings = Vec::new();
+            if write_probe {
+                let probe = format!(
+                    ".limnium-probe-{}-{}",
+                    std::process::id(),
+                    crate::vault::now_ms()
+                );
+                let probe_bytes = b"limnium connection probe";
+                client
+                    .put_object(&probe, probe_bytes)
+                    .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+                let len = client
+                    .head_object(&probe)
+                    .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+                let expected = Some(probe_bytes.len() as u64);
+                if len != expected {
+                    warnings.push(format!(
+                        "write probe length mismatch: expected {expected:?}, got {len:?}"
+                    ));
+                }
+                if let Err(error) = client.delete_object(&probe) {
+                    warnings.push(format!("write probe cleanup failed: {error}"));
+                }
+            }
+            let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Ok(ConnectionTestReport {
+                provider: endpoint.id.clone(),
+                transport: "azure".to_string(),
+                ok: true,
+                objects_seen: listed.len(),
+                latency_ms,
+                message: format!(
+                    "connected to {} (account {}, container {}, prefix {})",
+                    transport.endpoint, transport.account, transport.container, transport.prefix
                 ),
                 warnings,
             })
@@ -1012,8 +1112,116 @@ pub fn bootstrap_provider(
                 warnings,
             })
         }
+        ProviderTransport::Gcs(transport) => {
+            let client = GcsClient::from_transport(transport)
+                .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_objects("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` GCS bucket `{}` does not exist; pass --create-bucket to create it",
+                            endpoint.id, transport.bucket
+                        )));
+                    }
+                    client
+                        .create_bucket()
+                        .map_err(|error| map_gcs_error(&endpoint.id, &error))?;
+                    bucket_created = true;
+                    client
+                        .list_objects("")
+                        .map_err(|error| map_gcs_error(&endpoint.id, &error))?
+                }
+                Err(error) => return Err(map_gcs_error(&endpoint.id, &error)),
+            };
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold)
+                || transport.storage_class.as_deref().is_some_and(|class| {
+                    matches!(
+                        class.trim().to_ascii_uppercase().as_str(),
+                        "COLDLINE" | "ARCHIVE"
+                    )
+                });
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            if bucket_created {
+                warnings.push(format!("created GCS bucket `{}`", transport.bucket));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "gcs".to_string(),
+                bucket: transport.bucket.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
+        ProviderTransport::Azure(transport) => {
+            let client = AzureClient::from_transport(transport)
+                .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+            let mut bucket_existed = true;
+            let mut bucket_created = false;
+            let listed = match client.list_blobs("") {
+                Ok(listed) => listed,
+                Err(error) if error.is_not_found() => {
+                    bucket_existed = false;
+                    if !create_bucket {
+                        return Err(VaultError::Corrupt(format!(
+                            "provider `{}` Azure container `{}` does not exist; pass --create-bucket to create it",
+                            endpoint.id, transport.container
+                        )));
+                    }
+                    client
+                        .create_container()
+                        .map_err(|error| map_azure_error(&endpoint.id, &error))?;
+                    bucket_created = true;
+                    client
+                        .list_blobs("")
+                        .map_err(|error| map_azure_error(&endpoint.id, &error))?
+                }
+                Err(error) => return Err(map_azure_error(&endpoint.id, &error)),
+            };
+            let objects: Vec<(String, u64)> = listed
+                .iter()
+                .map(|object| (object.name.clone(), object.size))
+                .collect();
+            let existing_bytes: u64 = listed.iter().map(|object| object.size).sum();
+            let retrieval_class = endpoint.storage_class == Some(StorageClass::Cold)
+                || transport.needs_restore();
+            let mut warnings = Vec::new();
+            let layout_ok = audit_listed_layout(&objects, retrieval_class, &mut warnings);
+            if bucket_created {
+                warnings.push(format!(
+                    "created Azure container `{}`",
+                    transport.container
+                ));
+            }
+            Ok(BootstrapReport {
+                provider: endpoint.id.clone(),
+                transport: "azure".to_string(),
+                bucket: transport.container.clone(),
+                prefix: transport.prefix.clone(),
+                bucket_existed,
+                bucket_created,
+                existing_objects: listed.len(),
+                existing_bytes,
+                layout_ok,
+                warnings,
+            })
+        }
         ProviderTransport::Http { .. } => Err(VaultError::Unavailable(format!(
-            "provider `{}` uses the read-only http transport; bootstrap supports s3, webdav, and local-dir",
+            "provider `{}` uses the read-only http transport; bootstrap supports s3, webdav, gcs, azure, and local-dir",
             endpoint.id
         ))),
     }

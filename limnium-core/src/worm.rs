@@ -1681,6 +1681,7 @@ impl WormUploadContext {
     /// record is keyed by `ledger_name` (the prune/GC slab key or
     /// manifest file name) so local refusal paths match.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     pub fn lock_uploaded_as(
         &mut self,
         provider_id: &str,
@@ -1771,6 +1772,18 @@ impl WormUploadContext {
                 return Err(VaultError::PolicyRefused(format!(
                     "provider `{provider_id}` uses the SMB transport and cannot \
                      enforce Object Lock"
+                )));
+            }
+            ProviderTransport::Gcs(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the GCS transport and cannot \
+                     enforce S3 Object Lock (GCS object holds are tracked separately)"
+                )));
+            }
+            ProviderTransport::Azure(_) => {
+                return Err(VaultError::PolicyRefused(format!(
+                    "provider `{provider_id}` uses the Azure Blob transport and cannot \
+                     enforce S3 Object Lock (Azure immutability policies are tracked separately)"
                 )));
             }
         }
@@ -1883,10 +1896,11 @@ fn object_lock_target(
     operation: &str,
 ) -> Result<ObjectLockTarget> {
     let class = crate::cloud::storage_class_of(endpoint, book)?;
-    let needs_restore = matches!(
-        &endpoint.transport,
-        ProviderTransport::S3(transport) if transport.needs_restore()
-    );
+    let needs_restore = match &endpoint.transport {
+        ProviderTransport::S3(transport) => transport.needs_restore(),
+        ProviderTransport::Azure(transport) => transport.needs_restore(),
+        _ => false,
+    };
     if class == StorageClass::Cold || needs_restore {
         return Err(VaultError::PolicyRefused(format!(
             "provider `{}` is a retrieval-class ({class}) tier: {operation} refuses \

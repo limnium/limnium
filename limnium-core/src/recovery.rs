@@ -305,6 +305,20 @@ fn provider_credential_ref(transport: &ProviderTransport) -> Option<String> {
         ProviderTransport::Smb(smb) => {
             refs.push(redact_credential_ref(&smb.password_ref));
         }
+        ProviderTransport::Gcs(gcs) => {
+            refs.push(redact_credential_ref(&gcs.credentials.credentials_ref));
+            if let Some(subject) = &gcs.credentials.subject_token_ref {
+                refs.push(redact_credential_ref(subject));
+            }
+        }
+        ProviderTransport::Azure(azure) => {
+            if let Some(secret) = &azure.credentials.client_secret_ref {
+                refs.push(redact_credential_ref(secret));
+            }
+            if let Some(sas) = &azure.credentials.sas_ref {
+                refs.push(redact_credential_ref(sas));
+            }
+        }
     }
     if refs.is_empty() {
         None
@@ -328,6 +342,7 @@ fn redact_credential_ref(reference: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn provider_targets(
     vault_dir: &Path,
     scheduled: &BTreeSet<String>,
@@ -368,6 +383,22 @@ fn provider_targets(
                         Some(format!(
                             "{}@{}:{}/{}",
                             smb.username, smb.host, smb.port, smb.share
+                        )),
+                    ),
+                    ProviderTransport::Gcs(gcs) => (
+                        "gcs".to_string(),
+                        Some(format!(
+                            "{} (bucket {})",
+                            redact_url(&gcs.endpoint),
+                            gcs.bucket
+                        )),
+                    ),
+                    ProviderTransport::Azure(azure) => (
+                        "azure".to_string(),
+                        Some(format!(
+                            "{} (container {})",
+                            redact_url(&azure.endpoint),
+                            azure.container
                         )),
                     ),
                 };

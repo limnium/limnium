@@ -2484,6 +2484,9 @@ impl Vault {
         provider_config.validate()?;
         let cost_config = CostConfig::load(&self.dir)?;
         let book = cost_config.price_book();
+        let storage_overrides = crate::policy::Policy::load(&self.dir)?
+            .map(|policy| policy.tiers.storage_class)
+            .unwrap_or_default();
         let slabs_by_key: std::collections::BTreeMap<String, SlabId> = self
             .store
             .index
@@ -2499,6 +2502,8 @@ impl Vault {
         };
         let mut warnings = Vec::new();
         let mut saw_cold = false;
+        let mut cold_restore_bytes = 0u64;
+        let mut cold_restore_usd = 0.0f64;
         for transition in &plan.transitions {
             projected.bytes += transition.bytes;
             let (object, provider, mut error) = match slabs_by_key.get(&transition.slab) {
@@ -2535,7 +2540,18 @@ impl Vault {
             let mut storage_usd = 0.0;
             let mut transfer_usd = 0.0;
             let mut total_usd = 0.0;
+            let mut native_storage_class = None;
             if let Some(provider_id) = &provider {
+                if let Some(endpoint) = provider_config.endpoint(provider_id) {
+                    match tierpolicy::resolve_tier_storage_class(
+                        endpoint,
+                        transition.to,
+                        &storage_overrides,
+                    ) {
+                        Ok(class) => native_storage_class = class,
+                        Err(message) => error = error.or(Some(message)),
+                    }
+                }
                 match book.provider(provider_id) {
                     Some(pricing) => {
                         let line = pricing.line(transition.bytes, 0, 0, 1);
@@ -2544,6 +2560,10 @@ impl Vault {
                         total_usd = line.total_usd;
                         if transition.to == TierClass::Cold {
                             saw_cold = true;
+                            cold_restore_bytes =
+                                cold_restore_bytes.saturating_add(transition.bytes);
+                            cold_restore_usd +=
+                                pricing.restore_charge(transition.bytes, transition.bytes);
                         }
                     }
                     None => {
@@ -2567,6 +2587,7 @@ impl Vault {
                 to: transition.to,
                 provider,
                 object,
+                storage_class: native_storage_class,
                 storage_usd,
                 transfer_usd,
                 total_usd,
@@ -2579,6 +2600,13 @@ impl Vault {
                  charge retrieval/egress fees for the verification read"
                     .to_string(),
             );
+            warnings.push(format!(
+                "cold-tier restore of {} costs ≈ ${:.2} (retrieval + egress at the price-book \
+                 rates); a full restore is not free — check the target provider's restore time \
+                 and minimum-storage horizon before relying on the cold copy",
+                crate::cost::format_size(cold_restore_bytes),
+                cold_restore_usd
+            ));
         }
         let complete = transfers.iter().all(|transfer| transfer.error.is_none());
         Ok(TierApplyReport {

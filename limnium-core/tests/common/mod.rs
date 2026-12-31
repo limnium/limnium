@@ -22,8 +22,11 @@ use std::time::Duration;
 pub mod saas;
 #[allow(unused_imports)]
 pub use saas::{MockGoogleWorkspace, MockMicrosoft365, MockNextcloud};
+pub mod gcs_azure;
 pub mod sftp;
 pub mod smb;
+#[allow(unused_imports)]
+pub use gcs_azure::{CloudRequest, MockAzure, MockGcs};
 #[allow(unused_imports)]
 pub use sftp::{
     mock_host_certificate_ca_blob, mock_user_certificate_blob, MockHostKey, MockSftp,
