@@ -254,7 +254,7 @@ pub(crate) fn read_vmdk(bytes: &[u8]) -> WorkloadResult<Vec<u8>> {
     let grain = grain_sectors * VMDK_SECTOR;
     let grains = virtual_sectors.div_ceil(grain_sectors).max(1);
     let gts = grains.div_ceil(gte_per_gt).max(1);
-    let gd_base = usize::try_from(gd_offset * VMDK_SECTOR)
+    let directory_offset = usize::try_from(gd_offset * VMDK_SECTOR)
         .map_err(|_| WorkloadError::Protocol("VMDK GD offset too large".to_string()))?;
     let mut out = vec![
         0u8;
@@ -264,7 +264,7 @@ pub(crate) fn read_vmdk(bytes: &[u8]) -> WorkloadResult<Vec<u8>> {
     ];
     for gt in 0..gts {
         let gt_sector = bytes
-            .get(gd_base + (gt as usize) * 4..gd_base + (gt as usize) * 4 + 4)
+            .get(directory_offset + (gt as usize) * 4..directory_offset + (gt as usize) * 4 + 4)
             .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
             .map(u32::from_le_bytes)
             .map(u64::from)
@@ -272,14 +272,14 @@ pub(crate) fn read_vmdk(bytes: &[u8]) -> WorkloadResult<Vec<u8>> {
         if gt_sector == 0 {
             continue;
         }
-        let gt_base = usize::try_from(gt_sector * VMDK_SECTOR)
+        let table_offset = usize::try_from(gt_sector * VMDK_SECTOR)
             .map_err(|_| WorkloadError::Protocol("VMDK GT offset too large".to_string()))?;
         for slot in 0..gte_per_gt {
             let grain_index = gt * gte_per_gt + slot;
             if grain_index >= grains {
                 break;
             }
-            let entry_at = gt_base + (slot as usize) * 4;
+            let entry_at = table_offset + (slot as usize) * 4;
             let entry = bytes
                 .get(entry_at..entry_at + 4)
                 .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
