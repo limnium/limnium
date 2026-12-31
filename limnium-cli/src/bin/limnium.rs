@@ -508,6 +508,24 @@ struct RemoteReadArgs {
     /// Lifetime byte budget for remote slab reads (e.g. `1GiB`).
     #[arg(long = "max-total-bytes")]
     max_total_bytes: Option<String>,
+    /// Signing region for `s3://` remote locators (overrides
+    /// `AWS_REGION` / `AWS_DEFAULT_REGION`).
+    #[arg(long = "s3-region")]
+    s3_region: Option<String>,
+    /// Endpoint URL for `s3://` remote locators (overrides
+    /// `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`).
+    #[arg(long = "s3-endpoint")]
+    s3_endpoint: Option<String>,
+    /// AWS-style INI credentials file for `s3://` remote locators
+    /// (path only — never pass secret values; credentials come from the
+    /// standard `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` /
+    /// `AWS_SESSION_TOKEN` environment variables or this file).
+    #[arg(long = "s3-credentials-file")]
+    s3_credentials_file: Option<String>,
+    /// Profile inside `--s3-credentials-file` (default `default`, or
+    /// `AWS_PROFILE`).
+    #[arg(long = "s3-credentials-profile")]
+    s3_profile: Option<String>,
 }
 
 impl RemoteReadArgs {
@@ -519,6 +537,10 @@ impl RemoteReadArgs {
             || self.max_attempts_per_locator.is_some()
             || self.max_fetch_bytes.is_some()
             || self.max_total_bytes.is_some()
+            || self.s3_region.is_some()
+            || self.s3_endpoint.is_some()
+            || self.s3_credentials_file.is_some()
+            || self.s3_profile.is_some()
     }
 
     fn apply(
@@ -554,6 +576,23 @@ impl RemoteReadArgs {
         }
         if let Some(text) = &self.max_total_bytes {
             config.max_total_bytes = parse("--max-total-bytes", text)?;
+        }
+        let option = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        if let Some(region) = &self.s3_region {
+            config.s3_region = option(region);
+        }
+        if let Some(endpoint) = &self.s3_endpoint {
+            config.s3_endpoint = option(endpoint);
+        }
+        if let Some(file) = &self.s3_credentials_file {
+            let trimmed = file.trim();
+            config.s3_credentials_file = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+        }
+        if let Some(profile) = &self.s3_profile {
+            config.s3_profile = option(profile);
         }
         config.validate()
     }
@@ -7599,7 +7638,7 @@ fn pit_daemon_request(cmd: &Cmd) -> Result<Request, String> {
         } => {
             if remote.is_set() {
                 return Err(
-                    "--cache-dir/--no-cache/--cache-max-bytes/--remote-prefetch-frames/--max-attempts-per-locator/--max-fetch-bytes/--max-total-bytes are not supported through the daemon; run without --daemon"
+                    "--cache-dir/--no-cache/--cache-max-bytes/--remote-prefetch-frames/--max-attempts-per-locator/--max-fetch-bytes/--max-total-bytes/--s3-region/--s3-endpoint/--s3-credentials-file/--s3-credentials-profile are not supported through the daemon; run without --daemon"
                         .to_string(),
                 );
             }

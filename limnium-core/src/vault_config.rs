@@ -18,6 +18,10 @@
 //! max_attempts_per_locator = 2
 //! max_fetch_bytes = 67108864
 //! max_total_bytes = 1073741824
+//! s3_region = "us-east-1"
+//! s3_endpoint = "https://s3.us-east-1.amazonaws.com"
+//! s3_credentials_file = ""
+//! s3_profile = ""
 //! ```
 //!
 //! The file is a strict TOML subset (sections, `key = value`, ints and
@@ -165,6 +169,14 @@ impl VaultConfig {
             .cache_dir
             .as_ref()
             .map_or_else(String::new, |path| path.to_string_lossy().to_string());
+        let s3_region = self.remote.s3_region.as_deref().unwrap_or("");
+        let s3_endpoint = self.remote.s3_endpoint.as_deref().unwrap_or("");
+        let s3_credentials_file = self
+            .remote
+            .s3_credentials_file
+            .as_ref()
+            .map_or_else(String::new, |path| path.to_string_lossy().to_string());
+        let s3_profile = self.remote.s3_profile.as_deref().unwrap_or("");
         format!(
             "# Limnium vault configuration (sparse container, #4).\n\
              # Written by `limnium init`; edit and re-run any command to validate.\n\
@@ -193,7 +205,15 @@ impl VaultConfig {
              # Per-request byte ceiling for remote slab reads.\n\
              max_fetch_bytes = {}\n\
              # Lifetime byte budget for remote slab reads.\n\
-             max_total_bytes = {}\n",
+             max_total_bytes = {}\n\
+             # Signing region for s3:// remote locators (empty: AWS_REGION / AWS_DEFAULT_REGION).\n\
+             s3_region = \"{}\"\n\
+             # Endpoint for s3:// remote locators (empty: AWS_ENDPOINT_URL_S3 / AWS_ENDPOINT_URL / AWS us-east-1).\n\
+             s3_endpoint = \"{}\"\n\
+             # AWS-style INI credentials file path for s3:// locators (empty: AWS env vars only; never secret values).\n\
+             s3_credentials_file = \"{}\"\n\
+             # Profile inside the S3 credentials file (empty: AWS_PROFILE / default).\n\
+             s3_profile = \"{}\"\n",
             self.band_target_bytes,
             self.locator_class.as_str(),
             self.encryption_profile.as_str(),
@@ -204,7 +224,11 @@ impl VaultConfig {
             self.remote.remote_prefetch_frames,
             self.remote.max_attempts_per_locator,
             self.remote.max_fetch_bytes,
-            self.remote.max_total_bytes
+            self.remote.max_total_bytes,
+            s3_region,
+            s3_endpoint,
+            s3_credentials_file,
+            s3_profile
         )
     }
 
@@ -302,6 +326,22 @@ fn apply_entry(
         }
         ("remote", "max_total_bytes") => {
             config.remote.max_total_bytes = parse_u64(value, lineno, key)?;
+        }
+        ("remote", "s3_region") => {
+            let text = parse_string(value, lineno, key)?;
+            config.remote.s3_region = (!text.is_empty()).then_some(text);
+        }
+        ("remote", "s3_endpoint") => {
+            let text = parse_string(value, lineno, key)?;
+            config.remote.s3_endpoint = (!text.is_empty()).then_some(text);
+        }
+        ("remote", "s3_credentials_file") => {
+            let text = parse_string(value, lineno, key)?;
+            config.remote.s3_credentials_file = (!text.is_empty()).then(|| PathBuf::from(text));
+        }
+        ("remote", "s3_profile") => {
+            let text = parse_string(value, lineno, key)?;
+            config.remote.s3_profile = (!text.is_empty()).then_some(text);
         }
         ("", _) => {
             return Err(VaultError::Corrupt(format!(
@@ -425,6 +465,19 @@ mod tests {
             ("[vault]\nlocator_class = local\n", "double-quoted"),
             ("[vault\n", "malformed section"),
             ("[vault]\nnot a pair\n", "expected `key = value`"),
+            (
+                "[remote]\ns3_endpoint = \"ftp://example\"\n",
+                "http:// or https://",
+            ),
+            (
+                "[remote]\ns3_endpoint = \"https://user:pass@example\"\n",
+                "must not embed credentials",
+            ),
+            (
+                "[remote]\ns3_endpoint = \"https:///nohost\"\n",
+                "missing a host",
+            ),
+            ("[remote]\ns3_region = 1\n", "double-quoted"),
         ];
         for (text, needle) in cases {
             let err = VaultConfig::parse(text).expect_err(&format!("must reject: {text:?}"));
@@ -441,7 +494,11 @@ mod tests {
         let config = VaultConfig::parse(
             "[remote]\ncache_dir = \"remote-cache\"\ncache_max_bytes = 1024\n\
              remote_prefetch_frames = 2\nmax_attempts_per_locator = 1\n\
-             max_fetch_bytes = 4096\nmax_total_bytes = 8192\n",
+             max_fetch_bytes = 4096\nmax_total_bytes = 8192\n\
+             s3_region = \"eu-west-1\"\n\
+             s3_endpoint = \"http://127.0.0.1:9000\"\n\
+             s3_credentials_file = \"/tmp/aws-credentials\"\n\
+             s3_profile = \"backup\"\n",
         )
         .expect("parse remote section");
         assert_eq!(config.remote.cache_dir, Some(PathBuf::from("remote-cache")));
@@ -450,6 +507,16 @@ mod tests {
         assert_eq!(config.remote.max_attempts_per_locator, 1);
         assert_eq!(config.remote.max_fetch_bytes, 4096);
         assert_eq!(config.remote.max_total_bytes, 8192);
+        assert_eq!(config.remote.s3_region.as_deref(), Some("eu-west-1"));
+        assert_eq!(
+            config.remote.s3_endpoint.as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+        assert_eq!(
+            config.remote.s3_credentials_file,
+            Some(PathBuf::from("/tmp/aws-credentials"))
+        );
+        assert_eq!(config.remote.s3_profile.as_deref(), Some("backup"));
         assert_eq!(
             VaultConfig::parse(&config.render()).expect("render round-trip"),
             config
@@ -460,6 +527,20 @@ mod tests {
         assert_eq!(
             VaultConfig::parse(&disabled.render()).expect("render disabled cache"),
             disabled
+        );
+
+        let cleared_s3 = VaultConfig::parse(
+            "[remote]\ns3_region = \"\"\ns3_endpoint = \"\"\n\
+             s3_credentials_file = \"\"\ns3_profile = \"\"\n",
+        )
+        .expect("empty s3 values clear to unset");
+        assert_eq!(cleared_s3.remote.s3_region, None);
+        assert_eq!(cleared_s3.remote.s3_endpoint, None);
+        assert_eq!(cleared_s3.remote.s3_credentials_file, None);
+        assert_eq!(cleared_s3.remote.s3_profile, None);
+        assert_eq!(
+            VaultConfig::parse(&cleared_s3.render()).expect("render cleared s3"),
+            cleared_s3
         );
 
         for text in [

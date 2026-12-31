@@ -130,6 +130,8 @@ fn serve_dav_tls(
 #[derive(Clone, Debug)]
 pub struct RecordedRequest {
     pub method: String,
+    /// Request target path exactly as sent (still percent-encoded).
+    pub raw_path: String,
     pub path: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
@@ -184,6 +186,17 @@ struct MockBucketLock {
     default_days: Option<u32>,
 }
 
+/// `SigV4` expectation for [`MockS3::require_sigv4`]: every request must
+/// carry a valid `AWS4-HMAC-SHA256` signature for these credentials
+/// and region; missing/tampered signatures get HTTP 403.
+#[derive(Clone, Debug)]
+pub struct MockSigV4 {
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+    pub session_token: Option<String>,
+}
+
 struct MockState {
     buckets: BTreeSet<String>,
     objects: BTreeMap<(String, String), Vec<u8>>,
@@ -200,6 +213,7 @@ struct MockState {
     retentions: BTreeMap<(String, String), MockRetention>,
     legal_holds: BTreeMap<(String, String), bool>,
     clock_ms: Option<u64>,
+    sigv4: Option<MockSigV4>,
 }
 
 /// Handle to a running mock S3 server.
@@ -240,6 +254,7 @@ impl MockS3 {
             retentions: BTreeMap::new(),
             legal_holds: BTreeMap::new(),
             clock_ms: None,
+            sigv4: None,
         }));
         let thread_state = Arc::clone(&state);
         let server_config = if tls {
@@ -271,6 +286,13 @@ impl MockS3 {
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// Require every request to carry a valid `SigV4` signature for
+    /// `expectation` (a private bucket); unsigned or tampered requests
+    /// get HTTP 403 `SignatureDoesNotMatch`.
+    pub fn require_sigv4(&self, expectation: MockSigV4) {
+        self.state.lock().expect("mock state").sigv4 = Some(expectation);
     }
 
     pub fn create_bucket(&self, bucket: &str) {
@@ -444,6 +466,144 @@ impl MockS3 {
     }
 }
 
+/// Validate an `AWS4-HMAC-SHA256` header signature against the request
+/// as received (path, signed headers, payload hash). Independent of
+/// the engine signer: recomputes the canonical request and signing key
+/// from scratch using Limnium's own SHA-256/HMAC primitives.
+fn verify_sigv4(request: &RecordedRequest, expectation: &MockSigV4) -> Result<(), String> {
+    let authorization = request
+        .authorization
+        .as_deref()
+        .ok_or_else(|| "missing Authorization header".to_string())?;
+    let fields = authorization
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or_else(|| "unsupported authorization algorithm".to_string())?;
+    let mut credential = None;
+    let mut signed_headers = None;
+    let mut signature = None;
+    for field in fields.split(',') {
+        let field = field.trim();
+        if let Some(value) = field.strip_prefix("Credential=") {
+            credential = Some(value);
+        } else if let Some(value) = field.strip_prefix("SignedHeaders=") {
+            signed_headers = Some(value);
+        } else if let Some(value) = field.strip_prefix("Signature=") {
+            signature = Some(value);
+        }
+    }
+    let credential = credential.ok_or_else(|| "missing Credential".to_string())?;
+    let signed_headers = signed_headers.ok_or_else(|| "missing SignedHeaders".to_string())?;
+    let signature = signature.ok_or_else(|| "missing Signature".to_string())?;
+    let scope_parts: Vec<&str> = credential.split('/').collect();
+    if scope_parts.len() != 5 {
+        return Err("malformed Credential scope".to_string());
+    }
+    let (access_key, date, region, service, terminator) = (
+        scope_parts[0],
+        scope_parts[1],
+        scope_parts[2],
+        scope_parts[3],
+        scope_parts[4],
+    );
+    if access_key != expectation.access_key {
+        return Err("unknown access key id".to_string());
+    }
+    if region != expectation.region {
+        return Err(format!(
+            "credential scope region {region} does not match {}",
+            expectation.region
+        ));
+    }
+    if service != "s3" || terminator != "aws4_request" {
+        return Err("credential scope must end with /s3/aws4_request".to_string());
+    }
+    let amz_date = request
+        .header("x-amz-date")
+        .ok_or_else(|| "missing x-amz-date header".to_string())?;
+    if amz_date.len() != 16
+        || !amz_date.is_ascii()
+        || !amz_date.ends_with('Z')
+        || amz_date.get(..8) != Some(date)
+    {
+        return Err("x-amz-date does not match the credential date".to_string());
+    }
+    let payload_hash = request
+        .content_sha256
+        .clone()
+        .ok_or_else(|| "missing x-amz-content-sha256 header".to_string())?;
+    let names: Vec<&str> = signed_headers.split(';').collect();
+    for required in ["host", "x-amz-content-sha256", "x-amz-date"] {
+        if !names.contains(&required) {
+            return Err(format!("signed headers must include {required}"));
+        }
+    }
+    if let Some(token) = &expectation.session_token {
+        if !names.contains(&"x-amz-security-token") {
+            return Err("signed headers must include x-amz-security-token".to_string());
+        }
+        let actual = request
+            .header("x-amz-security-token")
+            .ok_or_else(|| "missing x-amz-security-token header".to_string())?;
+        if actual != token {
+            return Err("x-amz-security-token does not match".to_string());
+        }
+    }
+    let mut canonical_headers = String::new();
+    for name in &names {
+        let value = request
+            .header(name)
+            .ok_or_else(|| format!("signed header `{name}` missing from request"))?;
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&normalize_header_value(value));
+        canonical_headers.push('\n');
+    }
+    let canonical_request = format!(
+        "{}\n{}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}",
+        request.method.to_ascii_uppercase(),
+        request.raw_path
+    );
+    let scope = format!("{date}/{region}/{service}/{terminator}");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        limnium_core::sigv4::sha256_hex(canonical_request.as_bytes())
+    );
+    let key = sigv4_signing_key(&expectation.secret_key, date, region);
+    let expected = limnium_core::sigv4::hex_lower(&limnium_core::sigv4::hmac_sha256(
+        &key,
+        string_to_sign.as_bytes(),
+    ));
+    if expected != signature {
+        return Err("signature does not match".to_string());
+    }
+    Ok(())
+}
+
+fn sigv4_signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+    let hmac = limnium_core::sigv4::hmac_sha256;
+    let k_date = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = hmac(&k_date, region.as_bytes());
+    let k_service = hmac(&k_region, b"s3");
+    hmac(&k_service, b"aws4_request")
+}
+
+fn normalize_header_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for ch in value.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            pending_space = true;
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn handle_connection<S: Read + Write>(
     mut stream: S,
     state: &Arc<Mutex<MockState>>,
@@ -454,6 +614,12 @@ fn handle_connection<S: Read + Write>(
     };
     let mut state = state.lock().expect("mock state");
     state.requests.push(request.clone());
+    if let Some(expectation) = state.sigv4.clone() {
+        if let Err(reason) = verify_sigv4(&request, &expectation) {
+            let body = error_xml("SignatureDoesNotMatch", &reason);
+            return respond(&mut stream, 403, vec![], &body);
+        }
+    }
     if let Some(status) = state.fail_next.pop_front() {
         let body = error_xml(
             if status == 503 {
@@ -520,6 +686,7 @@ fn read_request(stream: &mut dyn Read) -> std::io::Result<Option<RecordedRequest
     };
     Ok(Some(RecordedRequest {
         method,
+        raw_path: path_raw.to_string(),
         path: percent_decode(path_raw),
         query,
         authorization: header("authorization"),
