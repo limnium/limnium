@@ -246,6 +246,7 @@
     "cli.cmd.man.about": "将 `limnium` 及其所有子命令与 `limniumd` 的 roff man 手册页生成到目录中（`limnium.1`、`limnium-<cmd>.1`、`limniumd.1`）",
     "cli.cmd.alerts.about": "告警：直通式心跳与测试告警 (#211)；Webhook 通过 `limnium notify` 配置",
     "cli.cmd.import.about": "附加并导入现有备份仓库（#205）",
+    "cli.cmd.db.about": "数据库时间点恢复与 CDC 备份（#302）：PostgreSQL、MySQL/MariaDB、SQL Server（TDS）、MongoDB 和 Redis — 纯 Rust 线路协议，无客户端二进制文件",
     "cli.cmd.ai.about": "可选 AI 助手：兼容 OpenAI 的模型端点，用于只读问答、重复项审阅和文件夹整理方案（仅作建议）",
     "web.title": "Limnium 保险库",
     "web.access_token": "访问令牌",

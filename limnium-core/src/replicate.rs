@@ -43,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, VaultError};
 use crate::multihost;
 use crate::restore::drop_universe;
-use crate::vault::{parse_manifest, write_staged, SnapshotEntry, Vault};
+use crate::vault::{parse_manifest_at, write_staged, SnapshotEntry, Vault};
 use crate::vaultkeys::{self, SigningIdentity};
 
 /// Staging directory inside the target vault for interrupted copies.
@@ -467,7 +467,7 @@ fn build_plan(source_dir: &Path, target_dir: &Path, options: &CopyOptions) -> Re
                 entry.seq, entry.root
             )));
         }
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, source_dir)?;
         let drops = drop_universe(&blob, root_inode)?;
         let mut referenced: BTreeSet<SlabId> = BTreeSet::new();
         for drop in &drops {

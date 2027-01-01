@@ -1230,6 +1230,203 @@ enum WorkloadAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum DbAction {
+    /// Add or replace a database backup source in `<vault>/db.json` (#302):
+    /// PostgreSQL, MySQL/MariaDB, SQL Server (TDS), MongoDB, or Redis.
+    Add {
+        /// Source id (`[A-Za-z0-9._-]`; state lives in `<vault>/db/<id>/`).
+        #[arg(long)]
+        id: String,
+        /// `postgres`, `mysql`, `mariadb`, `sqlserver`, `mongodb`, or `redis`.
+        #[arg(long)]
+        engine: String,
+        /// Host name or IP address.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port (default: the engine's standard port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Database name.
+        #[arg(long)]
+        database: Option<String>,
+        /// User name.
+        #[arg(long)]
+        username: Option<String>,
+        /// Password reference (`env:VAR`, `file:PATH`, or
+        /// `keychain:SERVICE/ACCOUNT`); raw passwords are refused.
+        #[arg(long = "password-ref")]
+        password_ref: Option<String>,
+        /// TLS mode: `disable`, `prefer`, `require`, `verify-ca`, `verify-full`.
+        #[arg(long = "tls-mode", default_value = "disable")]
+        tls_mode: String,
+        /// PEM CA certificate(s) for TLS verification.
+        #[arg(long = "tls-ca", value_name = "PEM")]
+        tls_ca: Option<PathBuf>,
+        /// PEM client certificate chain for mTLS.
+        #[arg(long = "tls-client-cert", value_name = "PEM")]
+        tls_client_cert: Option<PathBuf>,
+        /// PEM private key matching `--tls-client-cert`.
+        #[arg(long = "tls-client-key", value_name = "PEM")]
+        tls_client_key: Option<PathBuf>,
+        /// Certificate host name override (when connecting by IP).
+        #[arg(long = "tls-server-name")]
+        tls_server_name: Option<String>,
+        /// Backup cadence in seconds (used by `db backup --due` and the daemon).
+        #[arg(long = "schedule-secs")]
+        schedule_secs: Option<u64>,
+        /// Base backups kept in the mirror (default 8).
+        #[arg(long = "keep-base")]
+        keep_base: Option<usize>,
+        /// Log segments kept in the mirror (default 256).
+        #[arg(long = "keep-logs")]
+        keep_logs: Option<usize>,
+        /// Maximum log-segment age in days, 0 = no age limit (default 30).
+        #[arg(long = "keep-log-days")]
+        keep_log_days: Option<u64>,
+        /// Per-operation timeout in seconds (default 30).
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// PostgreSQL logical replication slot name (informational).
+        #[arg(long = "replication-slot")]
+        replication_slot: Option<String>,
+        /// PostgreSQL WAL segment size in bytes for archive naming.
+        #[arg(long = "wal-segment-bytes")]
+        wal_segment_bytes: Option<u64>,
+        /// MySQL/MariaDB: skip `FLUSH TABLES WITH READ LOCK` (`InnoDB`
+        /// consistent snapshot only).
+        #[arg(long = "no-lock-tables")]
+        no_lock_tables: bool,
+        /// MySQL/MariaDB schema to dump (default: the database).
+        #[arg(long)]
+        schema: Option<String>,
+        /// MySQL/MariaDB replication client server id (default 1001).
+        #[arg(long = "server-id")]
+        server_id: Option<u32>,
+        /// MongoDB `find`/`getMore` batch size (default 1000).
+        #[arg(long = "oplog-batch")]
+        oplog_batch: Option<usize>,
+        /// MongoDB authentication database (default `admin`).
+        #[arg(long = "auth-source")]
+        auth_source: Option<String>,
+        /// Redis database index to `SELECT` (default 0).
+        #[arg(long = "redis-db")]
+        redis_db: Option<u32>,
+        /// SQL Server server-side directory for `BACKUP ... TO DISK`.
+        #[arg(long = "backup-dir")]
+        backup_dir: Option<String>,
+    },
+    /// List configured database sources, backups, and archived log segments.
+    List {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Show a database source's state, checkpoint, schedule, and audit tail.
+    Status {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Remove a database source from `<vault>/db.json` (state files are kept).
+    Remove {
+        /// Source id from db.json.
+        #[arg(long)]
+        id: String,
+    },
+    /// Back up a database source: full/logical base, differential, or
+    /// incremental log archive (WAL/binlog/oplog/replication stream).
+    Backup {
+        /// Source id (required unless `--due`).
+        #[arg(long)]
+        id: Option<String>,
+        /// `auto` (full if no base exists, else log), `full`, `snapshot`
+        /// (logical SQL/JSON dump), `differential`, or `log`.
+        #[arg(long, default_value = "auto")]
+        kind: String,
+        /// Snapshot tag override (default `db:<id>`).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Estimate projected bytes and cost only; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Bound the number of log records/events archived in this run
+        /// (resumable streams; checkpoint persisted).
+        #[arg(long = "max-log-records")]
+        max_log_records: Option<usize>,
+        /// Back up every scheduled source that is due now.
+        #[arg(long)]
+        due: bool,
+    },
+    /// Restore a database base backup into `--to` (add `--target-time` /
+    /// `--target-lsn` for point-in-time recovery).
+    Restore {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Base backup id (default: latest base backup).
+        #[arg(long)]
+        backup: Option<String>,
+        /// Destination directory for the restored artifacts.
+        #[arg(long)]
+        to: PathBuf,
+        /// PITR target time (unix ms or RFC 3339 UTC).
+        #[arg(long = "target-time")]
+        target_time: Option<String>,
+        /// PITR target PostgreSQL LSN (`X/Y`).
+        #[arg(long = "target-lsn")]
+        target_lsn: Option<String>,
+        /// Overwrite existing files in `--to`.
+        #[arg(long)]
+        overwrite: bool,
+        /// Plan and verify only; do not write to `--to`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Point-in-time recovery: restore the base backup plus archived log
+    /// segments up to `--target-time` (or `--target-lsn`).
+    Pitr {
+        /// Source id.
+        #[arg(long)]
+        id: String,
+        /// Target time (unix ms or RFC 3339 UTC, e.g. 2026-12-31T12:00:00Z).
+        #[arg(long = "target-time")]
+        target_time: Option<String>,
+        /// Target PostgreSQL LSN (`X/Y`).
+        #[arg(long = "target-lsn")]
+        target_lsn: Option<String>,
+        /// Base backup id (default: latest base backup).
+        #[arg(long)]
+        backup: Option<String>,
+        /// Destination directory for the recovery bundle.
+        #[arg(long)]
+        to: PathBuf,
+        /// Overwrite existing files in `--to`.
+        #[arg(long)]
+        overwrite: bool,
+        /// Plan and verify only; do not write to `--to`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify archived base files and log segment checksums, optionally
+    /// followed by a vault restore drill on the latest database snapshot.
+    Verify {
+        /// Source id (default: all configured sources).
+        #[arg(long)]
+        id: Option<String>,
+        /// Run a vault restore drill on the latest database snapshot.
+        #[arg(long)]
+        drill: bool,
+        /// Drill sample count (default 8).
+        #[arg(long, default_value_t = 8)]
+        sample: usize,
+        /// Drill deterministic selection seed (default 42).
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum FidelityArg {
     Report,
@@ -4144,6 +4341,12 @@ enum Cmd {
         #[command(subcommand)]
         action: WorkloadAction,
     },
+    /// Database point-in-time and CDC backups (#302): PostgreSQL, MySQL/MariaDB,
+    /// SQL Server (TDS), MongoDB, and Redis — pure-Rust wire protocols, no client binaries
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
     /// Project a vault's monthly cost from stored bytes × price config (#20, #59).
     #[command(alias = "cost")]
     Costs,
@@ -5401,6 +5604,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Workload { .. }
                 | Cmd::Admin { .. }
                 | Cmd::Authz { .. }
+                | Cmd::Db { .. }
                 | Cmd::Serve { .. }
                 | Cmd::Agent { .. }
                 | Cmd::Gc { .. }
@@ -7451,6 +7655,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Provider { action } => provider_cmd(vault_dir, action, json),
         Cmd::Source { action } => source_cmd(vault_dir, action),
         Cmd::Workload { action } => workload_cmd(vault_dir, action),
+        Cmd::Db { action } => db_cmd(vault_dir, action, identity),
         Cmd::Costs => costs_cmd(vault_dir, identity),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action, identity),
         Cmd::Copy {
@@ -12640,6 +12845,362 @@ fn source_cmd(vault_dir: &Path, action: SourceAction) -> CmdResult {
 }
 
 #[allow(clippy::too_many_lines)]
+fn db_cmd(vault_dir: &Path, action: DbAction, identity: Option<&Path>) -> CmdResult {
+    use limnium_core::db;
+    match action {
+        DbAction::Add {
+            id,
+            engine,
+            host,
+            port,
+            database,
+            username,
+            password_ref,
+            tls_mode,
+            tls_ca,
+            tls_client_cert,
+            tls_client_key,
+            tls_server_name,
+            schedule_secs,
+            keep_base,
+            keep_logs,
+            keep_log_days,
+            timeout_secs,
+            replication_slot,
+            wal_segment_bytes,
+            no_lock_tables,
+            schema,
+            server_id,
+            oplog_batch,
+            auth_source,
+            redis_db,
+            backup_dir,
+        } => {
+            let engine = db::DbEngine::parse(&engine).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown db engine `{engine}` (use postgres, mysql, mariadb, sqlserver, mongodb, or redis)"
+                ))
+            })?;
+            let tls_mode = db::DbTlsMode::parse(&tls_mode).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown tls mode `{tls_mode}` (use disable, prefer, require, verify-ca, or verify-full)"
+                ))
+            })?;
+            let mut source = db::DbSource::new(id, engine);
+            source.host = host;
+            source.port = port;
+            source.database = database;
+            source.username = username;
+            source.password_ref = password_ref;
+            source.tls = db::DbTlsConfig {
+                mode: tls_mode,
+                ca_file: tls_ca,
+                client_cert: tls_client_cert,
+                client_key: tls_client_key,
+                server_name: tls_server_name,
+            };
+            source.schedule_secs = schedule_secs;
+            if let Some(value) = keep_base {
+                source.retention.keep_base = value;
+            }
+            if let Some(value) = keep_logs {
+                source.retention.keep_logs = value;
+            }
+            if let Some(value) = keep_log_days {
+                source.retention.keep_log_days = value;
+            }
+            if let Some(value) = timeout_secs {
+                source.timeout_secs = value;
+            }
+            source.options.replication_slot = replication_slot;
+            source.options.wal_segment_bytes = wal_segment_bytes;
+            if no_lock_tables {
+                source.options.lock_tables = Some(false);
+            }
+            source.options.schema = schema;
+            source.options.server_id = server_id;
+            source.options.oplog_batch = oplog_batch;
+            source.options.auth_source = auth_source;
+            source.options.redis_db = redis_db;
+            source.options.backup_dir = backup_dir;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                let config = db::add_source(vault.dir(), source)?;
+                to_json(config)
+            })
+        }
+        DbAction::List { id } | DbAction::Status { id } => {
+            with_vault(vault_dir, |vault| -> CmdResult {
+                to_json(db::list(vault.dir(), id.as_deref())?)
+            })
+        }
+        DbAction::Remove { id } => with_vault(vault_dir, |vault| -> CmdResult {
+            let config = db::remove_source(vault.dir(), &id)?;
+            to_json(config)
+        }),
+        DbAction::Backup {
+            id,
+            kind,
+            tag,
+            dry_run,
+            max_log_records,
+            due,
+        } => {
+            let kind = db::DbBackupKind::parse(&kind).ok_or_else(|| {
+                limnium_core::VaultError::InvalidInput(format!(
+                    "unknown backup kind `{kind}` (use auto, full, snapshot, differential, or log)"
+                ))
+            })?;
+            let options = db::DbBackupOptions {
+                kind,
+                tag,
+                dry_run,
+                max_log_records,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                if due {
+                    let backend: std::sync::Arc<dyn limnium_core::credentials::KeychainBackend> =
+                        std::sync::Arc::new(limnium_core::credentials::SystemKeychain);
+                    return to_json(db::backup_due(vault, limnium_core::now_ms(), backend)?);
+                }
+                let id = id.ok_or_else(|| {
+                    limnium_core::VaultError::InvalidInput(
+                        "db backup needs --id <source> (or --due for scheduled sources)"
+                            .to_string(),
+                    )
+                })?;
+                to_json(db::backup(vault, &id, &options)?)
+            })
+        }
+        DbAction::Restore {
+            id,
+            backup,
+            to,
+            target_time,
+            target_lsn,
+            overwrite,
+            dry_run,
+        } => {
+            let target_time_ms = target_time
+                .as_deref()
+                .map(db::parse_target_time)
+                .transpose()?;
+            let target_lsn = target_lsn.as_deref().map(db::parse_lsn).transpose()?;
+            let options = db::DbRestoreOptions {
+                backup,
+                to,
+                target_time_ms,
+                target_lsn,
+                overwrite,
+                dry_run,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                to_json(db::restore(vault, &id, &options)?)
+            })
+        }
+        DbAction::Pitr {
+            id,
+            target_time,
+            target_lsn,
+            backup,
+            to,
+            overwrite,
+            dry_run,
+        } => {
+            let target_time_ms = target_time
+                .as_deref()
+                .map(db::parse_target_time)
+                .transpose()?;
+            let target_lsn = target_lsn.as_deref().map(db::parse_lsn).transpose()?;
+            let options = db::DbRestoreOptions {
+                backup,
+                to,
+                target_time_ms,
+                target_lsn,
+                overwrite,
+                dry_run,
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                to_json(db::pitr(vault, &id, &options)?)
+            })
+        }
+        DbAction::Verify {
+            id,
+            drill,
+            sample,
+            seed,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let options = db::DbVerifyOptions {
+                drill,
+                sample,
+                seed,
+            };
+            let config = db::load_config(vault.dir())?;
+            if let Some(id) = id {
+                to_json(db::verify(vault, &id, &options)?)
+            } else {
+                let mut reports = Vec::new();
+                for source in &config.sources {
+                    reports.push(db::verify(vault, &source.id, &options)?);
+                }
+                to_json(reports)
+            }
+        }),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn print_db(value: &serde_json::Value) {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            print_db(item);
+        }
+        return;
+    }
+    if let Some(sources) = value.get("sources").and_then(serde_json::Value::as_array) {
+        if sources.is_empty() {
+            println!("no database sources configured");
+        }
+        for source in sources {
+            let src = &source["source"];
+            let state = &source["state"];
+            println!(
+                "db {} · {} · {}:{} · {} backup(s) · {} segment(s) · checkpoint {}",
+                src["id"].as_str().unwrap_or("?"),
+                src["engine"].as_str().unwrap_or("?"),
+                src["host"].as_str().unwrap_or("?"),
+                if src["port"].is_null() {
+                    "default".to_string()
+                } else {
+                    src["port"].to_string()
+                },
+                state["backups"].as_array().map_or(0, Vec::len),
+                state["segments"].as_array().map_or(0, Vec::len),
+                if state["checkpoint"].is_null() {
+                    "none".to_string()
+                } else {
+                    state["checkpoint"].to_string()
+                },
+            );
+        }
+        if let Some(backups) = value.get("backups").and_then(serde_json::Value::as_array) {
+            for backup in backups {
+                println!(
+                    "  {} · {} · {} · snapshot #{} · {} B · {} file(s) · {} segment(s) · {}",
+                    backup["id"].as_str().unwrap_or("?"),
+                    backup["kind"].as_str().unwrap_or("?"),
+                    backup["created_ms"],
+                    backup["snapshot_seq"],
+                    backup["bytes"],
+                    backup["files"],
+                    backup["segments"],
+                    backup["position"],
+                );
+            }
+        }
+        return;
+    }
+    if let Some(mode) = value.get("mode").and_then(serde_json::Value::as_str) {
+        println!(
+            "db {} · source {} · base {} · {} segment(s) · {} file(s) · {} ms{}",
+            mode,
+            value["source"].as_str().unwrap_or("?"),
+            value["base_backup"].as_str().unwrap_or("?"),
+            value["segments"].as_array().map_or(0, Vec::len),
+            value["files"].as_array().map_or(0, Vec::len),
+            value["duration_ms"],
+            if value["dry_run"].as_bool().unwrap_or(false) {
+                " · dry-run"
+            } else {
+                ""
+            }
+        );
+        for note in value["notes"].as_array().into_iter().flatten() {
+            println!("  {}", note.as_str().unwrap_or(""));
+        }
+        return;
+    }
+    if value.get("backup_id").is_some() && value.get("kind").is_some() {
+        let estimate = value.get("cost_estimate");
+        println!(
+            "db backup {}{} · {} · {} · +{} B{}",
+            value["backup_id"].as_str().unwrap_or("?"),
+            if value["dry_run"].as_bool().unwrap_or(false) {
+                " (dry-run)"
+            } else {
+                ""
+            },
+            value["kind"].as_str().unwrap_or("?"),
+            value["source"].as_str().unwrap_or("?"),
+            value["bytes_written"],
+            estimate.map_or_else(String::new, |cost| format!(
+                " · projected {} B{}",
+                cost["projected_total_bytes"],
+                cost["monthly_cost_usd"]
+                    .as_f64()
+                    .map_or_else(String::new, |usd| format!(" · ~${usd:.4}/mo"))
+            )),
+        );
+        if let Some(seq) = value["snapshot"]["seq"].as_u64() {
+            println!(
+                "  snapshot #{seq} · tag {}",
+                value["snapshot"]["tag"].as_str().unwrap_or("?")
+            );
+        }
+        for note in value["notes"].as_array().into_iter().flatten() {
+            println!("  {}", note.as_str().unwrap_or(""));
+        }
+        return;
+    }
+    if (value.get("ok").is_some() && value.get("corrupted").is_some())
+        || value.get("backups_verified").is_some()
+    {
+        println!(
+            "db verify · source {} · {} · {} backup(s) · {} segment(s) · {} file(s) · {} B{}",
+            value["source"].as_str().unwrap_or("?"),
+            if value["ok"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "FAILED"
+            },
+            value["backups_verified"],
+            value["segments_verified"],
+            value["files_verified"],
+            value["bytes_verified"],
+            value["drill"]
+                .as_object()
+                .map_or_else(String::new, |_| " · drill run".to_string()),
+        );
+        for item in value["corrupted"].as_array().into_iter().flatten() {
+            println!(
+                "  corrupt {} {}: {}",
+                item["kind"].as_str().unwrap_or("?"),
+                item["name"].as_str().unwrap_or("?"),
+                item["error"].as_str().unwrap_or("?")
+            );
+        }
+        return;
+    }
+    if value.get("reports").is_some() || value.get("failures").is_some() {
+        let reports = value["reports"].as_array().map_or(0, Vec::len);
+        let failures = value["failures"].as_array().map_or(0, Vec::len);
+        println!("db backup --due · {reports} backup(s) · {failures} failure(s)");
+        for item in value["failures"].as_array().into_iter().flatten() {
+            println!(
+                "  failed {}: {}",
+                item["source"].as_str().unwrap_or("?"),
+                item["error"].as_str().unwrap_or("?")
+            );
+        }
+        return;
+    }
+    println!("{value}");
+}
+
+#[allow(clippy::too_many_lines)]
 fn provider_cmd(vault_dir: &Path, action: ProviderAction, json: bool) -> CmdResult {
     match action {
         ProviderAction::Add {
@@ -17421,6 +17982,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         | "config-plan"
         | "config-restore"
         | "config-verify-audit" => print_config(cmd, value),
+        "db" => print_db(value),
         other => print_report(other, value),
     }
     let _ = std::io::stdout().flush();
@@ -23721,6 +24283,7 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             WorkloadAction::Verify { .. } => "workload-verify",
             _ => "workload",
         },
+        Cmd::Db { .. } => "db",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
         Cmd::Copy { .. } => "copy",

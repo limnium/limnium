@@ -47,6 +47,21 @@ MUTATE_MODIFY_BYTES = int(os.environ.get("BENCH_MUTATE_MODIFY_BYTES", "4096"))
 MUTATE_APPEND_BYTES = int(os.environ.get("BENCH_MUTATE_APPEND_BYTES", str(64 * 1024)))
 MUTATE_NEW_BYTES = int(os.environ.get("BENCH_MUTATE_NEW_BYTES", str(64 * 1024)))
 REPORT_NAME = os.environ.get("BENCH_REPORT_NAME", "bench_limnium.md")
+# Multi-round / variance controls (#304). Nightly runs use BENCH_ROUNDS>=3;
+# the gate needs phase_samples to apply the noise band.
+ROUNDS = max(1, int(os.environ.get("BENCH_ROUNDS", "1")))
+WARMUP_ROUNDS = max(0, int(os.environ.get("BENCH_WARMUP", "0")))
+# Optional default-profile overrides used for chunking/perf tuning runs
+# (recorded in config so the gate never compares different workloads).
+CHUNK_KB = os.environ.get("BENCH_CHUNK_KB") or None
+PROFILE = os.environ.get("BENCH_PROFILE") or None
+# RSS reporting: getrusage(RUSAGE_CHILDREN).ru_maxrss is bytes on macOS
+# and KiB on Linux.
+RSS_SCALE = 1 if platform.system() == "Darwin" else 1024
+# Fast tuning sweeps (chunk/profile comparisons) can skip the cold-restore
+# budget example and the squashfs amplification harness; the skip is
+# recorded in `skipped` and `cold_restore_budget.notes` (never silent).
+SKIP_EXTRAS = os.environ.get("BENCH_SKIP_EXTRAS", "") not in ("", "0", "false")
 # Profile comparison corpus (#273): <profile> comparison rows measure the
 # same deterministic corpus under the active-tier default (`balanced`) and
 # the archive-tier default (`archive`), recording image size, incremental
@@ -81,6 +96,15 @@ def child_cpu():
         return ru.ru_utime + ru.ru_stime
     except (AttributeError, ValueError):  # pragma: no cover - platform fallback
         return 0.0
+
+
+def child_peak_rss_bytes():
+    """Peak RSS (bytes) observed for any terminated child process so far."""
+    try:
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return int(ru.ru_maxrss) * RSS_SCALE
+    except (AttributeError, ValueError):  # pragma: no cover - platform fallback
+        return 0
 
 
 class OpResult:
@@ -324,6 +348,9 @@ class Bench:
         self.skipped = []
         self.notes = []
         self.logical_bytes = 0
+        self.phase_samples = {}
+        self.phase_stats = {}
+        self.peak_rss_bytes = 0
 
     def add(
         self,
@@ -377,30 +404,29 @@ def maybe_pin(tool, version_text):
 # ---------------------------------------------------------------------------
 
 
-def bench_limnium(work, base_src, bench):
-    if not os.path.exists(limnium):
-        bench.skip_tool("limnium", "limnium binary not found")
-        return
-    version = first_line(run_cmd([limnium, "--version"]).stdout)
-    bench.versions["limnium"] = version or "present"
-    ev = engine_version()
-    if ev:
-        bench.versions["limnifs-engine"] = ev
-    pin_note = maybe_pin("limnium", bench.versions["limnium"])
-    if pin_note:
-        bench.skip_tool("limnium", pin_note)
-        return
+def limnium_backup_args(src, tag):
+    """Arguments for one `limnium backup` (default profile plus optional
+    chunk/profile overrides recorded in the results config)."""
+    args = [limnium, "backup", src, "--tag", tag, "--json"]
+    if PROFILE:
+        args.extend(["--profile", PROFILE])
+    if CHUNK_KB:
+        args.extend(["--chunk-kb", str(CHUNK_KB)])
+    return args
 
-    src = os.path.join(work, "limnium-src")
+
+def bench_limnium_round(work, base_src, round_idx, bench):
+    """One timed round of the default-profile Limnium workload."""
+    src = os.path.join(work, f"limnium-src-{round_idx}")
     shutil.copytree(base_src, src)
-    vault = os.path.join(work, "limnium-vault")
+    vault = os.path.join(work, f"limnium-vault-{round_idx}")
     env = {**os.environ, "LIMNIUM_VAULT": vault}
     base_files = base_file_list(src)
     run_checked([limnium, "init"], env=env)
 
     def backup(tag):
         before = dir_bytes(vault)
-        out = run_checked([limnium, "backup", src, "--tag", tag, "--json"], env=env)
+        out = run_checked(limnium_backup_args(src, tag), env=env)
         after = dir_bytes(vault)
         entry = json.loads(out.stdout)
         bench.add(
@@ -486,7 +512,7 @@ def bench_limnium(work, base_src, bench):
 
     # Random single-file restore from the oldest snapshot (flat lookup),
     # measured before prune removes snapshot 1.
-    dest1 = os.path.join(work, "limnium-random")
+    dest1 = os.path.join(work, f"limnium-random-{round_idx}")
     rand = run_checked(
         [limnium, "restore", "1", "--path", "text000.bin", "--to", dest1, "--json"],
         env=env,
@@ -525,7 +551,7 @@ def bench_limnium(work, base_src, bench):
     )
 
     # Full restore of the latest snapshot.
-    dest = os.path.join(work, "limnium-restored")
+    dest = os.path.join(work, f"limnium-restored-{round_idx}")
     rest = run_checked(
         [limnium, "restore", str(INCR_ROUNDS + 1), "--to", dest, "--json"], env=env
     )
@@ -548,6 +574,106 @@ def bench_limnium(work, base_src, bench):
         f"limnium status after prune: {status.get('snapshots')} snapshots, "
         f"{status.get('slabs')} slabs, {status.get('slab_bytes')} slab bytes"
     )
+
+
+def _round_phase_samples(round_bench):
+    """Derive the gate's phase metrics from one round's rows."""
+    import compare_results as gate  # same directory; pure stdlib
+
+    totals = gate.phase_totals({"rows": round_bench.rows})
+    return {metric: value for metric, (value, count) in totals.items() if count > 0}
+
+
+def _merge_round_rows(rounds):
+    """Merge per-round rows by (tool, op) using the median of each
+    numeric field. Row order follows the first round."""
+    merged = []
+    index = {}
+    for round_rows in rounds:
+        for row in round_rows:
+            key = (row["tool"], row["op"])
+            if key not in index:
+                clone = dict(row)
+                clone["_samples"] = {
+                    "wall_s": [row["wall_s"]],
+                    "cpu_s": [row["cpu_s"]],
+                    "uploaded_bytes": [row["uploaded_bytes"]],
+                    "total_bytes": [row["total_bytes"]],
+                }
+                index[key] = clone
+                merged.append(clone)
+            else:
+                slot = index[key]
+                slot["_samples"]["wall_s"].append(row["wall_s"])
+                slot["_samples"]["cpu_s"].append(row["cpu_s"])
+                slot["_samples"]["uploaded_bytes"].append(row["uploaded_bytes"])
+                slot["_samples"]["total_bytes"].append(row["total_bytes"])
+    for row in merged:
+        samples = row.pop("_samples")
+        for field, values in samples.items():
+            ordered = sorted(values)
+            middle = ordered[len(ordered) // 2]
+            row[field] = round(middle, 6)
+        row["rounds"] = len(samples["wall_s"])
+        if len(samples["wall_s"]) > 1:
+            row["wall_samples_s"] = [round(v, 6) for v in samples["wall_s"]]
+            row["wall_min_s"] = round(min(samples["wall_s"]), 6)
+            row["wall_max_s"] = round(max(samples["wall_s"]), 6)
+    return merged
+
+
+def bench_limnium(work, base_src, bench):
+    """Run the Limnium workload `ROUNDS` timed times (after
+    `WARMUP_ROUNDS` discarded warm-up rounds) and aggregate medians with
+    per-phase samples for the variance-aware gate (#304)."""
+    if not os.path.exists(limnium):
+        bench.skip_tool("limnium", "limnium binary not found")
+        return
+    version = first_line(run_cmd([limnium, "--version"]).stdout)
+    bench.versions["limnium"] = version or "present"
+    ev = engine_version()
+    if ev:
+        bench.versions["limnifs-engine"] = ev
+    pin_note = maybe_pin("limnium", bench.versions["limnium"])
+    if pin_note:
+        bench.skip_tool("limnium", pin_note)
+        return
+    try:
+        for idx in range(WARMUP_ROUNDS):
+            warm = Bench()
+            warm.logical_bytes = bench.logical_bytes
+            bench_limnium_round(work, base_src, f"warm{idx}", warm)
+        round_benches = []
+        samples = {}
+        for idx in range(ROUNDS):
+            round_bench = Bench()
+            round_bench.logical_bytes = bench.logical_bytes
+            bench_limnium_round(work, base_src, idx, round_bench)
+            phase = _round_phase_samples(round_bench)
+            for metric, value in phase.items():
+                samples.setdefault(metric, []).append(round(value, 6))
+            round_benches.append(round_bench)
+    except Exception as exc:  # noqa: BLE001 - record failure honestly
+        bench.add("limnium", "failed", notes=str(exc)[:240], measured=False, skipped=True)
+        bench.skipped.append(f"limnium: {exc}")
+        return
+    bench.rows.extend(_merge_round_rows([rb.rows for rb in round_benches]))
+    import compare_results as gate  # same directory; pure stdlib
+
+    for metric, values in samples.items():
+        bench.phase_samples[metric] = values
+        bench.phase_stats[metric] = gate.stats_from_samples(values)
+    for rb in round_benches:
+        for note in rb.notes:
+            if note not in bench.notes:
+                bench.notes.append(note)
+    bench.peak_rss_bytes = max(bench.peak_rss_bytes, child_peak_rss_bytes())
+    if ROUNDS > 1:
+        bench.notes.append(
+            f"limnium phases aggregated as medians over {ROUNDS} timed round(s) "
+            f"(+{WARMUP_ROUNDS} warm-up round(s)); per-phase samples in "
+            "`phase_samples`, IQR used as the gate's noise band"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -580,19 +706,19 @@ def bench_limnium_profiles(work, bench):
             base_files = base_file_list(src)
             run_checked([limnium, "init"], env=env)
             before = dir_bytes(vault)
-            cold = run_checked(
-                [
-                    limnium,
-                    "backup",
-                    src,
-                    "--tag",
-                    "cold",
-                    "--profile",
-                    name,
-                    "--json",
-                ],
-                env=env,
-            )
+            cold_args = [
+                limnium,
+                "backup",
+                src,
+                "--tag",
+                "cold",
+                "--profile",
+                name,
+                "--json",
+            ]
+            if CHUNK_KB:
+                cold_args.extend(["--chunk-kb", str(CHUNK_KB)])
+            cold = run_checked(cold_args, env=env)
             after = dir_bytes(vault)
             bench.add(
                 tool,
@@ -609,19 +735,19 @@ def bench_limnium_profiles(work, bench):
             for i in range(1, PROFILE_COMPARE_ROUNDS + 1):
                 apply_mutation(src, i, base_files)
                 before = dir_bytes(vault)
-                out = run_checked(
-                    [
-                        limnium,
-                        "backup",
-                        src,
-                        "--tag",
-                        f"incr{i}",
-                        "--profile",
-                        name,
-                        "--json",
-                    ],
-                    env=env,
-                )
+                incr_args = [
+                    limnium,
+                    "backup",
+                    src,
+                    "--tag",
+                    f"incr{i}",
+                    "--profile",
+                    name,
+                    "--json",
+                ]
+                if CHUNK_KB:
+                    incr_args.extend(["--chunk-kb", str(CHUNK_KB)])
+                out = run_checked(incr_args, env=env)
                 after = dir_bytes(vault)
                 bench.add(
                     tool,
@@ -1430,9 +1556,23 @@ def render_report(bench, amp, budget=None):
         f"add {MUTATE_NEW} file(s) × {MUTATE_NEW_BYTES} B, delete {MUTATE_DELETE} "
         "previous-round file(s)"
     )
+    lines.append(
+        f"- Rounds: {ROUNDS} timed (+{WARMUP_ROUNDS} warm-up); engine "
+        f"{bench.versions.get('limnifs-engine', 'unknown')}; default-profile overrides: "
+        f"profile={PROFILE or 'default'}, chunk_kb={CHUNK_KB or 'default'}; "
+        f"peak child RSS {_fmt_bytes(bench.peak_rss_bytes)}"
+    )
     lines.append("")
     lines.append("## Methodology")
     lines.append("")
+    lines.append(
+        "- Multi-round variance (#304): each timed round runs on a fresh copy of "
+        "the base corpus and a fresh vault; rows in Operation detail report the "
+        "median of per-round values, and the table below reports per-phase samples, "
+        "median, min–max and IQR. The regression gate flags a phase only when the "
+        "median change exceeds the threshold AND the delta exceeds the larger IQR "
+        "(noise band)."
+    )
     lines.append(
         "- Every operation records wall time (monotonic), CPU-s (children rusage "
         "user+sys), **uploaded bytes** = change in on-disk repository/vault size for "
@@ -1582,6 +1722,26 @@ def render_report(bench, amp, budget=None):
         )
     lines.append("")
 
+    if bench.phase_stats:
+        lines.append("## Variance (per phase, Limnium)")
+        lines.append("")
+        lines.append(
+            "| phase | rounds | median s | min s | max s | IQR s | noise ±% | samples s |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|")
+        for metric in sorted(bench.phase_stats):
+            stats = bench.phase_stats[metric]
+            noise_pct = (
+                stats["iqr_s"] / stats["median_s"] * 100.0 if stats["median_s"] else 0.0
+            )
+            samples_text = ", ".join(f"{value:.3f}" for value in stats["samples_s"])
+            lines.append(
+                f"| {metric} | {stats['rounds']} | {stats['median_s']:.3f} | "
+                f"{stats['min_s']:.3f} | {stats['max_s']:.3f} | {stats['iqr_s']:.3f} | "
+                f"±{noise_pct:.1f}% | {samples_text} |"
+            )
+        lines.append("")
+
     lines.append("## Operation detail")
     lines.append("")
     lines.append(
@@ -1700,6 +1860,10 @@ def hardware_info():
         "cpu_count": os.cpu_count(),
     }
     try:
+        info["load_average"] = [round(value, 2) for value in os.getloadavg()]
+    except (AttributeError, OSError):
+        pass
+    try:
         if (
             hasattr(os, "sysconf")
             and "SC_PAGE_SIZE" in os.sysconf_names
@@ -1730,7 +1894,7 @@ def results_json(bench, amp, budget):
     the website can consume it without parsing markdown."""
     now = time.gmtime()
     return {
-        "version": 1,
+        "version": 2,
         "kind": "limnium-vault-bench",
         "date": time.strftime("%Y-%m-%d", now),
         "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", now),
@@ -1740,6 +1904,11 @@ def results_json(bench, amp, budget):
             "prune_keep": PRUNE_KEEP,
             "verify_sample": VERIFY_SAMPLE,
             "logical_bytes": bench.logical_bytes,
+            "rounds": ROUNDS,
+            "warmup_rounds": WARMUP_ROUNDS,
+            "chunk_kb": CHUNK_KB,
+            "profile": PROFILE,
+            "engine_version": bench.versions.get("limnifs-engine"),
             "mutation": {
                 "modify": MUTATE_MODIFY,
                 "modify_bytes": MUTATE_MODIFY_BYTES,
@@ -1761,6 +1930,9 @@ def results_json(bench, amp, budget):
             "squashfs_amp": amp.get("versions", {}),
         },
         "rows": bench.rows,
+        "phase_samples": bench.phase_samples,
+        "phase_stats": bench.phase_stats,
+        "peak_child_rss_bytes": bench.peak_rss_bytes,
         "notes": bench.notes,
         "skipped": bench.skipped + amp.get("skipped", []),
         "cold_restore_budget": budget,
@@ -1795,19 +1967,29 @@ def main():
         bench_restic(work, base_src, bench)
         bench_borg(work, base_src, bench)
         bench_kopia(work, base_src, bench)
-        print("vault workloads done; running cold restore budget harness", flush=True)
-        budget = cold_restore_budget()
-        print("running squashfs amplification harness", flush=True)
-        try:
-            amp = squashfs_amp.run(limnium_bin=limnium)
-        except Exception as exc:  # noqa: BLE001 - record harness failure honestly
+        if SKIP_EXTRAS:
+            budget = {"skipped": True, "notes": "skipped via BENCH_SKIP_EXTRAS=1"}
             amp = {
                 "rows": [],
                 "versions": {},
                 "notes": [],
-                "skipped": [f"squashfs amplification harness failed: {exc}"],
+                "skipped": ["skipped via BENCH_SKIP_EXTRAS=1"],
                 "corpus_bytes": 0,
             }
+        else:
+            print("vault workloads done; running cold restore budget harness", flush=True)
+            budget = cold_restore_budget()
+            print("running squashfs amplification harness", flush=True)
+            try:
+                amp = squashfs_amp.run(limnium_bin=limnium)
+            except Exception as exc:  # noqa: BLE001 - record harness failure honestly
+                amp = {
+                    "rows": [],
+                    "versions": {},
+                    "notes": [],
+                    "skipped": [f"squashfs amplification harness failed: {exc}"],
+                    "corpus_bytes": 0,
+                }
         report = render_report(bench, amp, budget)
         out_dir = (
             os.environ.get("BENCH_OUT_DIR")

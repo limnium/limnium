@@ -773,7 +773,7 @@ impl SnapshotDiskImage {
         let choice = resolve_snapshot(vault_dir, SnapshotSelector::Seq(options.snapshot))?;
         let manifest_path = vault_dir.join("snapshots").join(&choice.name);
         let manifest = std::fs::read(&manifest_path)?;
-        let (blob, root_inode) = crate::vault::parse_manifest(&manifest)?;
+        let (blob, root_inode) = crate::vault::parse_manifest_at(&manifest, vault_dir)?;
         let manifest_digest = Sha256::digest(&manifest);
         let key = load_master_key(vault_dir, options.identity.as_deref())?;
         let ring = load_drop_keyring(vault_dir, options.identity.as_deref())?;
@@ -1940,7 +1940,7 @@ mod tests {
     fn expected_disk(vault: &mut crate::Vault, seq: u64) -> Vec<u8> {
         let manifest = vault.manifest_bytes(seq).expect("manifest");
         let digest = Sha256::digest(&manifest);
-        let (blob, root) = crate::vault::parse_manifest(&manifest).expect("parse");
+        let (blob, root) = crate::vault::parse_manifest_at(&manifest, vault.dir()).expect("parse");
         let mut erofs = Vec::new();
         vault
             .with_slab_source(|source| {

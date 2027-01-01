@@ -454,7 +454,12 @@ fn check_manifest_root(
     }
 }
 
-fn check_metadata_hash(meta_ref: &MetadataReference, seq: u64, failed: &mut Vec<String>) {
+fn check_metadata_hash(
+    meta_ref: &MetadataReference,
+    seq: u64,
+    vault_dir: &std::path::Path,
+    failed: &mut Vec<String>,
+) {
     match &meta_ref.inline_metadata {
         Some(inline) => {
             if hash_section(inline) != meta_ref.metadata_hash {
@@ -463,9 +468,17 @@ fn check_metadata_hash(meta_ref: &MetadataReference, seq: u64, failed: &mut Vec<
                 ));
             }
         }
-        None => failed.push(format!(
-            "manifest #{seq}: metadata is not inlined (vault manifests must inline it)"
-        )),
+        None => {
+            // Externalized metadata (metadata-heavy snapshots above the
+            // inline ceiling): verify the on-wire sidecar hash.
+            match limnifs_core::metadata_reference::read_external_metadata(
+                meta_ref,
+                &vault_dir.join("vault-manifest"),
+            ) {
+                Ok(_) => {}
+                Err(e) => failed.push(format!("manifest #{seq}: external metadata: {e}")),
+            }
+        }
     }
 }
 
@@ -526,6 +539,7 @@ pub fn check_manifest_chain(
     expected_root: &str,
     seq: u64,
     index: &VaultIndex,
+    vault_dir: &std::path::Path,
 ) -> ManifestChainCheck {
     let (meta_ref, slab_index) = match parse_chain_sections(manifest) {
         Ok(parsed) => parsed,
@@ -538,9 +552,9 @@ pub fn check_manifest_chain(
     };
     let mut failed = Vec::new();
     let manifest_root = check_manifest_root(manifest, expected_root, seq, &mut failed);
-    check_metadata_hash(&meta_ref, seq, &mut failed);
+    check_metadata_hash(&meta_ref, seq, vault_dir, &mut failed);
     check_slab_index(&slab_index, seq, index, &mut failed);
-    let universe = match crate::vault::parse_manifest(manifest) {
+    let universe = match crate::vault::parse_manifest_at(manifest, vault_dir) {
         Ok((blob, root_inode)) => {
             crate::restore::drop_universe(&blob, root_inode).unwrap_or_default()
         }

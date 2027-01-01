@@ -38,7 +38,7 @@ use crate::error::{Result, VaultError};
 use crate::pit::{DiffChange, DiffEntry};
 use crate::retention::RetentionPolicy;
 use crate::tierpolicy::TierPolicy;
-use crate::vault::{parse_manifest, NodeKind, SnapshotEntry, Vault};
+use crate::vault::{parse_manifest_at, NodeKind, SnapshotEntry, Vault};
 
 /// Default number of entries in rollups (`largest_files`, `top_folders`).
 pub const DEFAULT_TOP: usize = 20;
@@ -673,7 +673,7 @@ pub fn scan_snapshot(vault: &Vault, seq: u64, opts: &ScanOptions) -> Result<Spac
         .find(|entry| entry.seq == seq)
         .ok_or(VaultError::SnapshotNotFound(seq))?;
     let manifest = vault.manifest_bytes(seq)?;
-    let (blob, root_inode) = parse_manifest(&manifest)?;
+    let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
     let paths = query::path_map(&blob, root_inode)?;
 
     let mut arena: Vec<SnapNode> = vec![SnapNode {
@@ -996,7 +996,7 @@ pub struct TimeTravelReport {
 /// Largest regular files in one snapshot (manifest-only).
 pub fn snapshot_largest_files(vault: &Vault, seq: u64, top: usize) -> Result<Vec<FileSizeRow>> {
     let manifest = vault.manifest_bytes(seq)?;
-    let (blob, root_inode) = parse_manifest(&manifest)?;
+    let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
     let paths = query::path_map(&blob, root_inode)?;
     let mut rows: Vec<FileSizeRow> = paths
         .into_iter()

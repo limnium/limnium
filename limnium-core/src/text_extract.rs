@@ -48,7 +48,7 @@ use crate::ocr::{self, OcrEngine};
 use crate::retention::path_matches;
 use crate::search::secret_excluded;
 use crate::search_index::{content_identity_for, index_dir, ContentIdentity};
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 
 /// File name of the extracted-text store inside the search-index dir.
 pub const EXTRACTED_INDEX_FILE: &str = "extracted.json";
@@ -521,7 +521,7 @@ pub fn build_extracted_index(vault: &mut Vault, options: &ExtractOptions) -> Res
     snapshots.sort_by_key(|entry| entry.seq);
     for snapshot in snapshots {
         let manifest = vault.manifest_bytes(snapshot.seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
         let paths = query::path_map(&blob, root_inode)?;
         for (path_buf, entry) in &paths {
             if path_buf.as_os_str().is_empty() || query::is_directory(entry.mode) {

@@ -28,6 +28,7 @@ pub mod continuous;
 pub mod cost;
 pub mod credentials;
 pub mod crypto_agility;
+pub mod db;
 pub mod device;
 pub mod diagnostics;
 pub mod disclosure;

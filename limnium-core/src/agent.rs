@@ -26,7 +26,7 @@ use crate::serve::{
     hex_lower, CatalogReply, LocateReply, LocateRequest, UploadCreateRequest, UploadKind,
     UploadProgressReply, UploadSessionInfo,
 };
-use crate::vault::{parse_manifest, SnapshotEntry, SnapshotOptions, Vault};
+use crate::vault::{parse_manifest_at, SnapshotEntry, SnapshotOptions, Vault};
 
 /// Chunk size used by the agent when streaming slab uploads through
 /// resumable `serve` upload sessions (#249).
@@ -350,7 +350,7 @@ fn candidate_slabs(
     manifest_bytes: &[u8],
     handled_slabs: &BTreeSet<String>,
 ) -> Result<Vec<CandidateSlab>> {
-    let (blob, root_inode) = parse_manifest(manifest_bytes)?;
+    let (blob, root_inode) = parse_manifest_at(manifest_bytes, staging)?;
     let drops = drop_universe(&blob, root_inode)?;
     let mut slab_ids = BTreeSet::new();
     for drop in &drops {

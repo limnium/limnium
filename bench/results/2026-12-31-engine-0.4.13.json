@@ -1,0 +1,920 @@
+{
+  "cold_restore_budget": {
+    "files_passed": 100,
+    "files_requested": 100,
+    "files_selected": 100,
+    "fixture_bytes": 1048576,
+    "fixture_files": 128,
+    "fixture_slabs": 32,
+    "manifest_fetches": 0,
+    "notes": "simulated 10 TiB cold vault (physically 1048576 B across 32 slabs; never allocated); manifests/index read from hot tier (0 cold fetch); 32 distinct slab fetch(es) for 100 sampled files (budget 110) via 32 range read(s), 0 full fetch(es); rto 747 ms",
+    "passed": true,
+    "rto_ms": 747,
+    "seed": 42,
+    "simulated_vault_bytes": 10995116277760,
+    "skipped": false,
+    "slab_budget": 110,
+    "slab_fetches": 32,
+    "wall_ms": 21304,
+    "within_budget": true
+  },
+  "config": {
+    "chunk_kb": null,
+    "corpus_mb": 256,
+    "engine_version": "0.4.13",
+    "incr_rounds": 5,
+    "logical_bytes": 268435456,
+    "mutation": {
+      "append": 1,
+      "append_bytes": 65536,
+      "delete": 1,
+      "modify": 1,
+      "modify_bytes": 4096,
+      "new": 1,
+      "new_bytes": 65536
+    },
+    "profile": null,
+    "profile_compare": {
+      "corpus_mb": 16,
+      "incr_rounds": 2,
+      "profiles": [
+        "balanced",
+        "archive"
+      ]
+    },
+    "prune_keep": 3,
+    "rounds": 3,
+    "verify_sample": null,
+    "warmup_rounds": 1
+  },
+  "date": "2026-12-31",
+  "generated_utc": "2026-12-31T19:07:23Z",
+  "hardware": {
+    "cpu_count": 10,
+    "cpu_model": "Apple M1 Max",
+    "load_average": [
+      95.9,
+      109.48,
+      133.09
+    ],
+    "machine": "arm64",
+    "memory_bytes": 68719476736,
+    "platform": "macOS-14.1.1-arm64-arm-64bit",
+    "processor": "arm",
+    "release": "23.1.0",
+    "system": "Darwin"
+  },
+  "kind": "limnium-vault-bench",
+  "notes": [
+    "limnium status after prune: 3 snapshots, 8 slabs, 135774415 slab bytes",
+    "limnium phases aggregated as medians over 3 timed round(s) (+1 warm-up round(s)); per-phase samples in `phase_samples`, IQR used as the gate's noise band",
+    "Baseline measured on current main (engine 0.4.13) with BENCH_ROUNDS=3 BENCH_WARMUP=1 on the host recorded in hardware (load_average recorded at run time); in-process mocks/libraries: restic/borg/kopia not installed and recorded as skipped. See docs/performance.md for #243 triage and methodology."
+  ],
+  "peak_child_rss_bytes": 901103616,
+  "phase_samples": {
+    "backup_cold_s": [
+      2.629806,
+      2.716051,
+      2.23594
+    ],
+    "backup_incremental_total_s": [
+      4.587301,
+      3.595283,
+      3.861964
+    ],
+    "prune_s": [
+      0.126404,
+      0.090112,
+      0.100845
+    ],
+    "restore_latest_s": [
+      1.235507,
+      0.372352,
+      0.500387
+    ],
+    "restore_path_s": [
+      0.067158,
+      0.063486,
+      0.040602
+    ],
+    "verify_full_s": [
+      2.5131,
+      1.939229,
+      1.803103
+    ]
+  },
+  "phase_stats": {
+    "backup_cold_s": {
+      "iqr_s": 0.240056,
+      "max_s": 2.716051,
+      "mean_s": 2.527266,
+      "median_s": 2.629806,
+      "min_s": 2.23594,
+      "q1_s": 2.432873,
+      "q3_s": 2.672929,
+      "rounds": 3,
+      "samples_s": [
+        2.23594,
+        2.629806,
+        2.716051
+      ],
+      "stdev_s": 0.255954,
+      "trimmed_mean_s": 2.527266
+    },
+    "backup_incremental_total_s": {
+      "iqr_s": 0.496009,
+      "max_s": 4.587301,
+      "mean_s": 4.014849,
+      "median_s": 3.861964,
+      "min_s": 3.595283,
+      "q1_s": 3.728623,
+      "q3_s": 4.224633,
+      "rounds": 3,
+      "samples_s": [
+        3.595283,
+        3.861964,
+        4.587301
+      ],
+      "stdev_s": 0.513376,
+      "trimmed_mean_s": 4.014849
+    },
+    "prune_s": {
+      "iqr_s": 0.018146,
+      "max_s": 0.126404,
+      "mean_s": 0.105787,
+      "median_s": 0.100845,
+      "min_s": 0.090112,
+      "q1_s": 0.095478,
+      "q3_s": 0.113624,
+      "rounds": 3,
+      "samples_s": [
+        0.090112,
+        0.100845,
+        0.126404
+      ],
+      "stdev_s": 0.018644,
+      "trimmed_mean_s": 0.105787
+    },
+    "restore_latest_s": {
+      "iqr_s": 0.431578,
+      "max_s": 1.235507,
+      "mean_s": 0.702749,
+      "median_s": 0.500387,
+      "min_s": 0.372352,
+      "q1_s": 0.43637,
+      "q3_s": 0.867947,
+      "rounds": 3,
+      "samples_s": [
+        0.372352,
+        0.500387,
+        1.235507
+      ],
+      "stdev_s": 0.465802,
+      "trimmed_mean_s": 0.702749
+    },
+    "restore_path_s": {
+      "iqr_s": 0.013278,
+      "max_s": 0.067158,
+      "mean_s": 0.057082,
+      "median_s": 0.063486,
+      "min_s": 0.040602,
+      "q1_s": 0.052044,
+      "q3_s": 0.065322,
+      "rounds": 3,
+      "samples_s": [
+        0.040602,
+        0.063486,
+        0.067158
+      ],
+      "stdev_s": 0.01439,
+      "trimmed_mean_s": 0.057082
+    },
+    "verify_full_s": {
+      "iqr_s": 0.354999,
+      "max_s": 2.5131,
+      "mean_s": 2.085144,
+      "median_s": 1.939229,
+      "min_s": 1.803103,
+      "q1_s": 1.871166,
+      "q3_s": 2.226165,
+      "rounds": 3,
+      "samples_s": [
+        1.803103,
+        1.939229,
+        2.5131
+      ],
+      "stdev_s": 0.376819,
+      "trimmed_mean_s": 2.085144
+    }
+  },
+  "provenance": {
+    "report": "bench_limnium.md",
+    "run": "local",
+    "source": "local run of bench/vault-bench.py with BENCH_ROUNDS=3 BENCH_WARMUP=1 (256 MiB corpus, 5 incremental rounds); engine 0.4.13; host load disclosed in hardware.load_average"
+  },
+  "rows": [
+    {
+      "cpu_s": 1.189716,
+      "measured": true,
+      "notes": "3 new slab(s), 2746 new drop(s), seq 1",
+      "op": "backup (cold)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 134671975,
+      "uploaded_bytes": 134670135,
+      "wall_max_s": 2.716051,
+      "wall_min_s": 2.23594,
+      "wall_s": 2.629806,
+      "wall_samples_s": [
+        2.629806,
+        2.716051,
+        2.23594
+      ]
+    },
+    {
+      "cpu_s": 0.477834,
+      "measured": true,
+      "notes": "1 new slab(s), 4 new drop(s), seq 2",
+      "op": "backup (incr1)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 135182774,
+      "uploaded_bytes": 510799,
+      "wall_max_s": 1.134033,
+      "wall_min_s": 0.654636,
+      "wall_s": 0.768698,
+      "wall_samples_s": [
+        1.134033,
+        0.654636,
+        0.768698
+      ]
+    },
+    {
+      "cpu_s": 0.48268,
+      "measured": true,
+      "notes": "1 new slab(s), 8 new drop(s), seq 3",
+      "op": "backup (incr2)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 135505569,
+      "uploaded_bytes": 322795,
+      "wall_max_s": 0.99857,
+      "wall_min_s": 0.691447,
+      "wall_s": 0.77264,
+      "wall_samples_s": [
+        0.99857,
+        0.691447,
+        0.77264
+      ]
+    },
+    {
+      "cpu_s": 0.476644,
+      "measured": true,
+      "notes": "1 new slab(s), 4 new drop(s), seq 4",
+      "op": "backup (incr3)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 135912091,
+      "uploaded_bytes": 406521,
+      "wall_max_s": 0.863033,
+      "wall_min_s": 0.668312,
+      "wall_s": 0.689967,
+      "wall_samples_s": [
+        0.863033,
+        0.668312,
+        0.689967
+      ]
+    },
+    {
+      "cpu_s": 0.482476,
+      "measured": true,
+      "notes": "1 new slab(s), 4 new drop(s), seq 5",
+      "op": "backup (incr4)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136274635,
+      "uploaded_bytes": 362544,
+      "wall_max_s": 0.865482,
+      "wall_min_s": 0.720497,
+      "wall_s": 0.735791,
+      "wall_samples_s": [
+        0.735791,
+        0.720497,
+        0.865482
+      ]
+    },
+    {
+      "cpu_s": 0.481139,
+      "measured": true,
+      "notes": "1 new slab(s), 5 new drop(s), seq 6",
+      "op": "backup (incr5)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136678577,
+      "uploaded_bytes": 403942,
+      "wall_max_s": 0.860391,
+      "wall_min_s": 0.765177,
+      "wall_s": 0.855874,
+      "wall_samples_s": [
+        0.855874,
+        0.860391,
+        0.765177
+      ]
+    },
+    {
+      "cpu_s": 0.323205,
+      "measured": true,
+      "notes": "2753 drops verified, 0 failed, 135659520 plaintext bytes",
+      "op": "verify (full)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136866341,
+      "uploaded_bytes": 0,
+      "wall_max_s": 2.5131,
+      "wall_min_s": 1.803103,
+      "wall_s": 1.939229,
+      "wall_samples_s": [
+        2.5131,
+        1.939229,
+        1.803103
+      ]
+    },
+    {
+      "cpu_s": 0.018717,
+      "measured": true,
+      "notes": "27 drops verified, 1.00 coverage",
+      "op": "verify (sample 27, ~1%)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136866338,
+      "uploaded_bytes": 0,
+      "wall_max_s": 0.063696,
+      "wall_min_s": 0.050212,
+      "wall_s": 0.058171,
+      "wall_samples_s": [
+        0.063696,
+        0.058171,
+        0.050212
+      ]
+    },
+    {
+      "cpu_s": 0.014507,
+      "measured": true,
+      "notes": "0 drop(s), 0 frame(s) verified, 0 failed, 16 not auditable",
+      "op": "verify --frames (sample 16)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136866499,
+      "uploaded_bytes": 0,
+      "wall_max_s": 0.078563,
+      "wall_min_s": 0.054143,
+      "wall_s": 0.064299,
+      "wall_samples_s": [
+        0.078563,
+        0.064299,
+        0.054143
+      ]
+    },
+    {
+      "cpu_s": 0.011702,
+      "measured": true,
+      "notes": "1 file(s), 1048576 B (single-file lookup)",
+      "op": "restore (path, snapshot 1)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136866499,
+      "uploaded_bytes": 0,
+      "wall_max_s": 0.067158,
+      "wall_min_s": 0.040602,
+      "wall_s": 0.063486,
+      "wall_samples_s": [
+        0.067158,
+        0.063486,
+        0.040602
+      ]
+    },
+    {
+      "cpu_s": 0.021617,
+      "measured": true,
+      "notes": "pruned 3 snapshot(s), 3 manifest(s), 0 slab(s), reclaimed 0 B",
+      "op": "prune (keep 3)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136514974,
+      "uploaded_bytes": -351524,
+      "wall_max_s": 0.126404,
+      "wall_min_s": 0.090112,
+      "wall_s": 0.100845,
+      "wall_samples_s": [
+        0.126404,
+        0.090112,
+        0.100845
+      ]
+    },
+    {
+      "cpu_s": 0.190535,
+      "measured": true,
+      "notes": "258 file(s), 268828672 B",
+      "op": "restore (latest)",
+      "rounds": 3,
+      "skipped": false,
+      "tool": "limnium",
+      "total_bytes": 136514974,
+      "uploaded_bytes": 0,
+      "wall_max_s": 1.235507,
+      "wall_min_s": 0.372352,
+      "wall_s": 0.500387,
+      "wall_samples_s": [
+        1.235507,
+        0.372352,
+        0.500387
+      ]
+    },
+    {
+      "cpu_s": 0.08859800000000106,
+      "measured": true,
+      "notes": "profile balanced: cold image on the 16 MiB profile-compare corpus",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "limnium[balanced]",
+      "total_bytes": 8423140,
+      "uploaded_bytes": 8421300,
+      "wall_s": 0.1950831249996554
+    },
+    {
+      "cpu_s": 0.04364399999999691,
+      "measured": true,
+      "notes": "profile balanced: incremental update transfer",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "limnium[balanced]",
+      "total_bytes": 8826166,
+      "uploaded_bytes": 403026,
+      "wall_s": 0.15768658299930394
+    },
+    {
+      "cpu_s": 0.04036800000000085,
+      "measured": true,
+      "notes": "profile balanced: incremental update transfer",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "limnium[balanced]",
+      "total_bytes": 9008153,
+      "uploaded_bytes": 181987,
+      "wall_s": 0.1527421249775216
+    },
+    {
+      "cpu_s": 0.02114299999999858,
+      "measured": true,
+      "notes": "profile balanced: 18 file(s), 16973824 B",
+      "op": "restore (latest)",
+      "skipped": false,
+      "tool": "limnium[balanced]",
+      "total_bytes": 9008153,
+      "uploaded_bytes": 0,
+      "wall_s": 0.0603078750136774
+    },
+    {
+      "cpu_s": 0.9197279999999992,
+      "measured": true,
+      "notes": "profile archive: cold image on the 16 MiB profile-compare corpus",
+      "op": "backup (cold)",
+      "skipped": false,
+      "tool": "limnium[archive]",
+      "total_bytes": 8394454,
+      "uploaded_bytes": 8392614,
+      "wall_s": 0.7678761669958476
+    },
+    {
+      "cpu_s": 0.08402699999999896,
+      "measured": true,
+      "notes": "profile archive: incremental update transfer",
+      "op": "backup (incr1)",
+      "skipped": false,
+      "tool": "limnium[archive]",
+      "total_bytes": 9576348,
+      "uploaded_bytes": 1181894,
+      "wall_s": 0.22540037499857135
+    },
+    {
+      "cpu_s": 0.11863000000000312,
+      "measured": true,
+      "notes": "profile archive: incremental update transfer",
+      "op": "backup (incr2)",
+      "skipped": false,
+      "tool": "limnium[archive]",
+      "total_bytes": 9779591,
+      "uploaded_bytes": 203243,
+      "wall_s": 0.4184310419950634
+    },
+    {
+      "cpu_s": 0.03409999999999869,
+      "measured": true,
+      "notes": "profile archive: 18 file(s), 16973824 B",
+      "op": "restore (latest)",
+      "skipped": false,
+      "tool": "limnium[archive]",
+      "total_bytes": 9779591,
+      "uploaded_bytes": 0,
+      "wall_s": 0.07728270799270831
+    },
+    {
+      "cpu_s": 0.0,
+      "measured": false,
+      "notes": "not installed \u2014 skipped",
+      "op": "all",
+      "skipped": true,
+      "tool": "restic",
+      "total_bytes": 0,
+      "uploaded_bytes": 0,
+      "wall_s": 0.0
+    },
+    {
+      "cpu_s": 0.0,
+      "measured": false,
+      "notes": "not installed \u2014 skipped",
+      "op": "all",
+      "skipped": true,
+      "tool": "borg",
+      "total_bytes": 0,
+      "uploaded_bytes": 0,
+      "wall_s": 0.0
+    },
+    {
+      "cpu_s": 0.0,
+      "measured": false,
+      "notes": "not installed \u2014 skipped",
+      "op": "all",
+      "skipped": true,
+      "tool": "kopia",
+      "total_bytes": 0,
+      "uploaded_bytes": 0,
+      "wall_s": 0.0
+    }
+  ],
+  "skipped": [
+    "restic: not installed \u2014 skipped",
+    "borg: not installed \u2014 skipped",
+    "kopia: not installed \u2014 skipped",
+    "limni-engine-lmsk: no LMSK seekable container found in the vault slab (writer may have chosen a non-seekable drop) \u2014 skipped"
+  ],
+  "squashfs_amp": {
+    "corpus_bytes": 16777216,
+    "notes": [
+      "corpus: one deterministic 16.0 MiB file (structured text + seeded pseudo-random bytes, seed 20261216)",
+      "read pattern: up to 64 distinct frames, one aligned 4096 B window inside each full frame; cold = fresh decoded-frame cache; warm = repeat against the populated cache (0 bytes decompressed on a hit)",
+      "squashfs zstd-15 images built with mksquashfs -comp zstd -Xcompression-level 15 -no-fragments; metadata decompression is excluded from the data-block number",
+      "limni frame rows are a seekable-frame model (independent zstd-15 frames + LMSK-style footer); the 0.3.67 engine writer's frame target is 256 KiB (SEEKABLE_FRAME_SIZE) and it emits LMSK containers for drops over 256 KiB, so the 128K/512K/1M axis is a frame-size sweep of the same contract",
+      "zstd decompression backend: libzstd(/opt/homebrew/Cellar/zstd/1.6.0/lib/libzstd.dylib)",
+      "limni-engine-lmsk: no LMSK seekable container found in the vault slab (writer may have chosen a non-seekable drop) \u2014 skipped"
+    ],
+    "rows": [
+      {
+        "amplification": 32.0,
+        "block": "128K",
+        "cache_state": "cold",
+        "decompressed_bytes": 8388608,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7503872 B, 128 blocks",
+        "reads": 64,
+        "threads": 1,
+        "useful_bytes": 262144,
+        "wall_s": 0.002392333000898361
+      },
+      {
+        "amplification": 0.0,
+        "block": "128K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7503872 B, 128 blocks",
+        "reads": 64,
+        "threads": 1,
+        "useful_bytes": 262144,
+        "wall_s": 2.258300082758069e-05
+      },
+      {
+        "amplification": 32.0,
+        "block": "128K",
+        "cache_state": "cold",
+        "decompressed_bytes": 8388608,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7503872 B, 128 blocks",
+        "reads": 64,
+        "threads": 4,
+        "useful_bytes": 262144,
+        "wall_s": 0.008971333998488262
+      },
+      {
+        "amplification": 0.0,
+        "block": "128K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7503872 B, 128 blocks",
+        "reads": 64,
+        "threads": 4,
+        "useful_bytes": 262144,
+        "wall_s": 0.0011542499996721745
+      },
+      {
+        "amplification": 32.0,
+        "block": "128K",
+        "cache_state": "cold",
+        "decompressed_bytes": 8388608,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7470875 B / 16777216 B plaintext (44.53%)",
+        "reads": 64,
+        "threads": 1,
+        "useful_bytes": 262144,
+        "wall_s": 0.004990874993382022
+      },
+      {
+        "amplification": 0.0,
+        "block": "128K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7470875 B / 16777216 B plaintext (44.53%)",
+        "reads": 64,
+        "threads": 1,
+        "useful_bytes": 262144,
+        "wall_s": 3.62499849870801e-05
+      },
+      {
+        "amplification": 32.0,
+        "block": "128K",
+        "cache_state": "cold",
+        "decompressed_bytes": 8388608,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7470875 B / 16777216 B plaintext (44.53%)",
+        "reads": 64,
+        "threads": 4,
+        "useful_bytes": 262144,
+        "wall_s": 0.006176458002300933
+      },
+      {
+        "amplification": 0.0,
+        "block": "128K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7470875 B / 16777216 B plaintext (44.53%)",
+        "reads": 64,
+        "threads": 4,
+        "useful_bytes": 262144,
+        "wall_s": 0.001120667002396658
+      },
+      {
+        "amplification": 128.0,
+        "block": "512K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7442432 B, 32 blocks",
+        "reads": 32,
+        "threads": 1,
+        "useful_bytes": 131072,
+        "wall_s": 0.004250958998454735
+      },
+      {
+        "amplification": 0.0,
+        "block": "512K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7442432 B, 32 blocks",
+        "reads": 32,
+        "threads": 1,
+        "useful_bytes": 131072,
+        "wall_s": 1.3334007235243917e-05
+      },
+      {
+        "amplification": 128.0,
+        "block": "512K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7442432 B, 32 blocks",
+        "reads": 32,
+        "threads": 4,
+        "useful_bytes": 131072,
+        "wall_s": 0.006125957996118814
+      },
+      {
+        "amplification": 0.0,
+        "block": "512K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7442432 B, 32 blocks",
+        "reads": 32,
+        "threads": 4,
+        "useful_bytes": 131072,
+        "wall_s": 0.002016582991927862
+      },
+      {
+        "amplification": 128.0,
+        "block": "512K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7440143 B / 16777216 B plaintext (44.35%)",
+        "reads": 32,
+        "threads": 1,
+        "useful_bytes": 131072,
+        "wall_s": 0.006621208973228931
+      },
+      {
+        "amplification": 0.0,
+        "block": "512K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7440143 B / 16777216 B plaintext (44.35%)",
+        "reads": 32,
+        "threads": 1,
+        "useful_bytes": 131072,
+        "wall_s": 1.5833007637411356e-05
+      },
+      {
+        "amplification": 128.0,
+        "block": "512K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7440143 B / 16777216 B plaintext (44.35%)",
+        "reads": 32,
+        "threads": 4,
+        "useful_bytes": 131072,
+        "wall_s": 0.01800208300119266
+      },
+      {
+        "amplification": 0.0,
+        "block": "512K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7440143 B / 16777216 B plaintext (44.35%)",
+        "reads": 32,
+        "threads": 4,
+        "useful_bytes": 131072,
+        "wall_s": 0.0015410000050906092
+      },
+      {
+        "amplification": 256.0,
+        "block": "1024K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7409664 B, 16 blocks",
+        "reads": 16,
+        "threads": 1,
+        "useful_bytes": 65536,
+        "wall_s": 0.008181624987628311
+      },
+      {
+        "amplification": 0.0,
+        "block": "1024K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7409664 B, 16 blocks",
+        "reads": 16,
+        "threads": 1,
+        "useful_bytes": 65536,
+        "wall_s": 1.533300383016467e-05
+      },
+      {
+        "amplification": 256.0,
+        "block": "1024K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7409664 B, 16 blocks",
+        "reads": 16,
+        "threads": 4,
+        "useful_bytes": 65536,
+        "wall_s": 0.14829995797481388
+      },
+      {
+        "amplification": 0.0,
+        "block": "1024K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "squashfs-zstd15",
+        "measured": true,
+        "notes": "image 7409664 B, 16 blocks",
+        "reads": 16,
+        "threads": 4,
+        "useful_bytes": 65536,
+        "wall_s": 0.021081458020489663
+      },
+      {
+        "amplification": 256.0,
+        "block": "1024K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7409232 B / 16777216 B plaintext (44.16%)",
+        "reads": 16,
+        "threads": 1,
+        "useful_bytes": 65536,
+        "wall_s": 0.012815583002520725
+      },
+      {
+        "amplification": 0.0,
+        "block": "1024K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7409232 B / 16777216 B plaintext (44.16%)",
+        "reads": 16,
+        "threads": 1,
+        "useful_bytes": 65536,
+        "wall_s": 1.4999997802078724e-05
+      },
+      {
+        "amplification": 256.0,
+        "block": "1024K",
+        "cache_state": "cold",
+        "decompressed_bytes": 16777216,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7409232 B / 16777216 B plaintext (44.16%)",
+        "reads": 16,
+        "threads": 4,
+        "useful_bytes": 65536,
+        "wall_s": 0.1593986249936279
+      },
+      {
+        "amplification": 0.0,
+        "block": "1024K",
+        "cache_state": "warm",
+        "decompressed_bytes": 0,
+        "format": "limni-frames-model",
+        "measured": true,
+        "notes": "container 7409232 B / 16777216 B plaintext (44.16%)",
+        "reads": 16,
+        "threads": 4,
+        "useful_bytes": 65536,
+        "wall_s": 0.010210541018750519
+      }
+    ],
+    "skipped": [
+      "limni-engine-lmsk: no LMSK seekable container found in the vault slab (writer may have chosen a non-seekable drop) \u2014 skipped"
+    ],
+    "versions": {
+      "mksquashfs": "mksquashfs version 4.7.5 (2026/03/01)",
+      "unsquashfs": "unsquashfs version 4.7.5 (2026/03/01)",
+      "zstd": "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***"
+    }
+  },
+  "tools": {
+    "bench": {
+      "borg": "not installed \u2014 skipped",
+      "kopia": "not installed \u2014 skipped",
+      "limnifs-engine": "0.4.13",
+      "limnium": "limnium 0.1.0",
+      "restic": "not installed \u2014 skipped"
+    },
+    "squashfs_amp": {
+      "mksquashfs": "mksquashfs version 4.7.5 (2026/03/01)",
+      "unsquashfs": "unsquashfs version 4.7.5 (2026/03/01)",
+      "zstd": "*** Zstandard CLI (64-bit) v1.6.0, by Yann Collet ***"
+    }
+  },
+  "version": 2
+}

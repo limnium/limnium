@@ -32,7 +32,7 @@ use crate::drill::{run_drill, DrillOptions};
 use crate::error::{Result, VaultError};
 use crate::locator::{MockDeepArchiveLocator, TieredLocator};
 use crate::tier::{RetrievalTier, TierConfig};
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 
 /// Files restored by the acceptance workload.
 pub const COLD_RESTORE_FILES: usize = 100;
@@ -363,7 +363,7 @@ fn move_slabs_to_cold(vault: &mut Vault, counter: &Arc<CountingLocator>) -> Resu
 
 fn verify_hot_metadata(vault: &Vault, counter: &CountingLocator, latest: u64) -> Result<usize> {
     let manifest = vault.manifest_bytes(latest)?;
-    let (blob, root_inode) = parse_manifest(&manifest)?;
+    let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
     let manifest_files = limnifs_core::query::path_map(&blob, root_inode)?
         .values()
         .filter(|entry| limnifs_core::query::is_regular_file(entry.mode))

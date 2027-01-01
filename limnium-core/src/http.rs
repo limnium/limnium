@@ -484,6 +484,31 @@ pub fn install_test_root_certificate(cert_der: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Build a rustls client configuration for a non-HTTP transport (the
+/// database backup clients, #302) with the same trust store, optional CA
+/// file, and optional mTLS client certificate as the HTTP client —
+/// including any test-only anchors installed with
+/// [`install_test_root_certificate`]. Server verification is always on;
+/// there is no insecure-skip-verify mode.
+pub(crate) fn client_tls_config(options: &ClientTlsOptions) -> Result<Arc<ClientConfig>> {
+    let extra = EXTRA_TLS_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    build_tls_config_with(&extra, options)
+}
+
+/// Derive a TLS server name (SNI + certificate name verification) from a
+/// host string; IPv6 literals keep their brackets in URLs but not here.
+pub(crate) fn tls_server_name(host: &str) -> Result<ServerName<'static>> {
+    let sni = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    ServerName::try_from(sni.to_string())
+        .map_err(|error| VaultError::Corrupt(format!("invalid TLS server name `{sni}`: {error}")))
+}
+
 /// One connected transport: plain TCP or a rustls TLS session.
 enum HttpStream {
     Plain(TcpStream),

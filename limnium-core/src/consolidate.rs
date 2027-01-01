@@ -13,7 +13,7 @@ use limnifs_format::DropId;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 
 /// One file occurrence inside a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ pub fn analyze(vault: &Vault, seqs: &[u64], min_jaccard: f64) -> Result<AnalyzeR
     let mut scanned = Vec::new();
     for entry in &selected {
         let bytes = vault.manifest_bytes(entry.seq)?;
-        let (meta, root_inode) = parse_manifest(&bytes)?;
+        let (meta, root_inode) = parse_manifest_at(&bytes, vault.dir())?;
         let pmap = path_map(&meta, root_inode)?;
         for (path, info) in pmap {
             if info.size == 0 {
@@ -321,7 +321,7 @@ fn scan_snapshot(vault: &Vault, seq: u64) -> Result<Vec<ScannedFile>> {
         .find(|e| e.seq == seq)
         .ok_or(crate::error::VaultError::SnapshotNotFound(seq))?;
     let bytes = vault.manifest_bytes(seq)?;
-    let (meta, root_inode) = parse_manifest(&bytes)?;
+    let (meta, root_inode) = parse_manifest_at(&bytes, vault.dir())?;
     let pmap = path_map(&meta, root_inode)?;
     let mut out = Vec::new();
     for (path, info) in pmap {

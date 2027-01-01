@@ -1870,7 +1870,7 @@ fn wait_for_daemon_ipc(vault: &Path, deadline: Instant) {
 /// Poll `Status` until a snapshot reports non-zero total files;
 /// returns the observed `progress` object.
 #[cfg(unix)]
-fn wait_for_progress(vault: &Path, deadline: Instant) -> serde_json::Value {
+fn wait_for_progress(vault: &Path, deadline: Instant, min_files: u64) -> serde_json::Value {
     while Instant::now() < deadline {
         let status =
             limnium_cli::ipc::call(vault, &limnium_cli::ipc::Request::Status).expect("status");
@@ -1883,7 +1883,7 @@ fn wait_for_progress(vault: &Path, deadline: Instant) -> serde_json::Value {
                 progress.is_object(),
                 "in_progress must carry progress: {in_progress}"
             );
-            if progress["files_total"].as_u64().unwrap_or(0) > 0 {
+            if progress["files_total"].as_u64().unwrap_or(0) >= min_files {
                 assert!(progress["files_done"].is_u64(), "{progress}");
                 assert!(progress["bytes_done"].is_u64(), "{progress}");
                 assert!(progress["bytes_total"].is_u64(), "{progress}");
@@ -1964,7 +1964,7 @@ fn daemon_reports_progress_and_cancels_snapshot() {
     .expect("backup request");
     assert!(backup.ok);
 
-    let observed = wait_for_progress(&vault, deadline);
+    let observed = wait_for_progress(&vault, deadline, 128);
     assert!(
         observed["files_total"].as_u64().unwrap_or(0) >= 128,
         "{observed}"

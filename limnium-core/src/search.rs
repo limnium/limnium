@@ -90,7 +90,7 @@ use crate::search_index::{
 };
 use crate::semantic::{SemanticQueryEngine, DEFAULT_SEMANTIC_THRESHOLD};
 use crate::text_extract::{ExtractedKind, ExtractedTextIndex};
-use crate::vault::{parse_manifest, NodeKind, SnapshotEntry, Vault};
+use crate::vault::{parse_manifest_at, NodeKind, SnapshotEntry, Vault};
 
 /// Default maximum number of hits returned when [`SearchQuery::limit`] is
 /// `None`.
@@ -693,7 +693,7 @@ fn search_vault_inner(
             continue;
         }
         let manifest = vault.manifest_bytes(snapshot.seq)?;
-        let (blob, root_inode) = parse_manifest(&manifest)?;
+        let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
         let paths = query::path_map(&blob, root_inode)?;
         let mut tasks: Vec<ContentTask<'_>> = Vec::new();
         for (path_buf, entry) in &paths {
@@ -875,7 +875,7 @@ fn path_history_inner(
             (entry.kind, entry.size, entry.content.clone())
         } else {
             let manifest = vault.manifest_bytes(snapshot.seq)?;
-            let (blob, root_inode) = parse_manifest(&manifest)?;
+            let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
             let paths = query::path_map(&blob, root_inode)?;
             let Some(entry) = paths.get(target) else {
                 continue;

@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, VaultError};
-use crate::vault::{parse_manifest, NodeKind, Vault};
+use crate::vault::{parse_manifest_at, NodeKind, Vault};
 
 /// Directory under the vault that holds the persistent search index.
 pub const SEARCH_INDEX_DIR: &str = "search-index";
@@ -339,8 +339,8 @@ fn slice_digest(slices: &[SliceRef]) -> String {
     crate::vault::hex(&hasher.finalize())
 }
 
-fn entries_for_manifest(bytes: &[u8]) -> Result<Vec<IndexEntry>> {
-    let (blob, root_inode) = parse_manifest(bytes)?;
+fn entries_for_manifest(bytes: &[u8], vault_dir: &std::path::Path) -> Result<Vec<IndexEntry>> {
+    let (blob, root_inode) = parse_manifest_at(bytes, vault_dir)?;
     let paths = query::path_map(&blob, root_inode)?;
     let mut entries = Vec::with_capacity(paths.len());
     for (path, item) in &paths {
@@ -617,7 +617,7 @@ pub fn build_index(vault: &Vault) -> Result<SearchIndexStatus> {
     for entry in vault.snapshots() {
         if !roots.contains_key(&entry.root) {
             let manifest = vault.manifest_bytes(entry.seq)?;
-            let entries = entries_for_manifest(&manifest)?;
+            let entries = entries_for_manifest(&manifest, vault.dir())?;
             roots.insert(entry.root.clone(), IndexRoot { entries });
         }
         snapshots.push(IndexSnapshotRef {
@@ -698,7 +698,7 @@ pub fn update_index_after_change(vault: &Vault) -> Result<()> {
     for entry in &catalog {
         if !file.roots.contains_key(&entry.root) {
             let manifest = vault.manifest_bytes(entry.seq)?;
-            let entries = entries_for_manifest(&manifest)?;
+            let entries = entries_for_manifest(&manifest, vault.dir())?;
             file.roots.insert(entry.root.clone(), IndexRoot { entries });
         }
     }

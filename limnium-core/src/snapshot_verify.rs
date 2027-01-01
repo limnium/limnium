@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::drill::{create_scratch, select_files, ScratchGuard};
 use crate::error::{Result, VaultError};
 use crate::restore::{self, FidelityMode, RestoreOptions};
-use crate::vault::{parse_manifest, Vault};
+use crate::vault::{parse_manifest_at, Vault};
 
 /// Default number of snapshot files restored and compared for an
 /// import validation sample.
@@ -83,7 +83,7 @@ fn snapshot_manifest(
     seq: u64,
 ) -> Result<(MetadataBlob, BTreeMap<PathBuf, PathEntry>)> {
     let manifest = vault.manifest_bytes(seq)?;
-    let (blob, root_inode) = parse_manifest(&manifest)?;
+    let (blob, root_inode) = parse_manifest_at(&manifest, vault.dir())?;
     let paths = query::path_map(&blob, root_inode)?;
     Ok((blob, paths))
 }

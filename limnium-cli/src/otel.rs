@@ -483,6 +483,10 @@ mod tests {
             snapshot_in_progress: false,
             alerts_by_kind: BTreeMap::from([("snapshot_failure".to_string(), 1)]),
             rpo_target_secs: 3_600,
+            db_sources: None,
+            db_backups: None,
+            db_segments: None,
+            db_last_backup_ms: None,
         }
     }
 
