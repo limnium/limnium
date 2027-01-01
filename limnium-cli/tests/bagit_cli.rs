@@ -50,6 +50,7 @@ fn json(output: &Output) -> serde_json::Value {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn export_bagit_and_verify_roundtrip_with_tamper_failure() {
     let work = workdir("roundtrip");
     let _guard = Guard(work.clone());
