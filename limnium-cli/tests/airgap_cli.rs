@@ -433,6 +433,28 @@ fn daemon_runs_exports_over_ipc_and_schedules_them() {
         assert!(Instant::now() < deadline, "daemon never answered Ping");
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Let the daemon's initial cycle finish (its startup snapshot) before
+    // scheduling exports. Otherwise the startup cycle can run a scheduled
+    // export concurrently with the manual ExportRun below and overwrite
+    // `last_export` under the race, making `status.export.last.set` flaky.
+    // The test took one snapshot before spawning the daemon (seq 1); the
+    // daemon's startup snapshot is seq 2.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let snapshots = limnium_cli::ipc::call(&vault, &limnium_cli::ipc::Request::Snapshots)
+            .ok()
+            .and_then(|reply| reply.result)
+            .and_then(|value| value.as_array().map(Vec::len))
+            .unwrap_or(0);
+        if snapshots >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon startup snapshot never landed"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // No schedule and no --to: the request explains what is missing.
     let reply = limnium_cli::ipc::call(
