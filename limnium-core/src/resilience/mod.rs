@@ -1,4 +1,4 @@
-//! SOTA resilience orchestration (#297): isolated clean-room recovery,
+//! Resilience orchestration (#297): isolated clean-room recovery,
 //! ransomware canaries and quarantine, immutable 3-2-1-1-0 copies, and
 //! attested RTO/RPO drill evidence.
 //!
