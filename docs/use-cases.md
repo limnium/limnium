@@ -24,6 +24,8 @@ that drive it; commands marked **planned** are not in the CLI yet.
 
 | U13 | Evidence case files — signed chain-of-custody reports and selective proofs | [custody workflow #328](https://github.com/limnium/limnium/issues/328) | **Available.** `limnium custody seal 1 --hold --out case.json --sign --signing-key key.pem`; `limnium custody verify case.json`; `limnium custody proof 1 docs/file --case-report case.json --out proof.json`. See [custody.md](custody.md). |
 
+| U14 | Digital legacy / emergency access — threshold recovery kit | [legacy kit #329](https://github.com/limnium/limnium/issues/329) | **Available.** `limnium legacy create --out ~/legacy-kit --threshold 2 --shares 3 --identity alice.id`; `limnium legacy verify --dir ~/legacy-kit`. See [legacy.md](legacy.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):

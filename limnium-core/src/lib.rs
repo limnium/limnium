@@ -57,6 +57,7 @@ mod journal;
 pub mod junk;
 pub mod k8s_pvc;
 pub mod keycustody;
+pub mod legacy;
 pub mod libraries;
 pub mod locator;
 mod lock;

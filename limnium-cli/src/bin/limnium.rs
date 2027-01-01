@@ -2169,6 +2169,46 @@ enum AnchorAction {
 }
 
 #[derive(Clone, Subcommand)]
+enum LegacyAction {
+    /// Create a threshold legacy kit containing the recovery bundle,
+    /// M-of-N key shares, plain-language instructions, a manifest and
+    /// checksums. Requires the vault recipient identity (global
+    /// `--identity`) on encrypted vaults; hardware-custody vaults use their
+    /// bound custody key.
+    Create {
+        /// Destination kit directory (new, empty, a previous legacy kit, or
+        /// any directory with --force; unrelated files are never deleted).
+        #[arg(long)]
+        out: PathBuf,
+        /// Threshold M: shares required to recover.
+        #[arg(long)]
+        threshold: u8,
+        /// Total shares N to generate.
+        #[arg(long)]
+        shares: u8,
+        /// Directory containing the `limnium` and `limniumd` binaries for
+        /// the recovery bundle (default: the current executable's directory).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Allow writing into a non-empty directory that is not a previous
+        /// legacy kit.
+        #[arg(long)]
+        force: bool,
+        /// Optional human label (e.g. `family-2027`).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Verify a legacy kit: recovery bundle, manifest and file hashes,
+    /// share count/shape/permissions, and checksums. Exits non-zero on
+    /// failure. Never prints share contents.
+    Verify {
+        /// Legacy kit directory to verify.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Subcommand)]
 enum CustodyAction {
     /// Build a chain-of-custody report for a snapshot: snapshot identity
     /// and manifest root, complete listing digest, legal-hold, WORM,
@@ -4991,6 +5031,13 @@ enum Cmd {
         #[command(subcommand)]
         action: CustodyAction,
     },
+    /// Threshold legacy and emergency-access kits (#329): compose a
+    /// recovery bundle with M-of-N key shares and guardrails, and verify
+    /// a kit. Shares are never printed in reports.
+    Legacy {
+        #[command(subcommand)]
+        action: LegacyAction,
+    },
     /// Data residency and sovereignty policy: apply, show, check,
     /// report, verify (#295).
     Residency {
@@ -5632,6 +5679,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
         && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "custody-verify"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "legacy-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
@@ -6046,6 +6095,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::VerifyErasure
                 | Cmd::Compliance { .. }
                 | Cmd::Custody { .. }
+                | Cmd::Legacy { .. }
                 | Cmd::Residency { .. }
                 | Cmd::Dsr { .. }
                 | Cmd::Export {
@@ -8864,6 +8914,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::VerifyErasure => verify_erasure_cmd(vault_dir),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Custody { action } => custody_cmd(vault_dir, identity, &action),
+        Cmd::Legacy { action } => legacy_cmd(vault_dir, identity, &action),
         Cmd::Residency { action } => residency_cmd(vault_dir, &action),
         Cmd::Dsr { action } => dsr_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
@@ -18918,6 +18969,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "custody-report" | "custody-seal" | "custody-verify" | "custody-proof" => {
             print_custody(cmd, value);
         }
+        "legacy-create" | "legacy-verify" => print_legacy(cmd, value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -19638,6 +19690,53 @@ fn print_setup(value: &serde_json::Value) {
         "  health notifications: {} webhook(s)",
         value["notifications"]["webhooks"]
     );
+}
+
+fn print_legacy(cmd: &str, value: &serde_json::Value) {
+    if cmd == "legacy-verify" {
+        let ok = value["ok"].as_bool().unwrap_or(false);
+        println!(
+            "legacy verify: {} · {}-of-{} · {} file(s) checked · bundle {} · manifest {} · shares {}",
+            if ok { "PASS" } else { "FAIL" },
+            value["threshold"],
+            value["shares_total"],
+            value["files_checked"],
+            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["manifest_valid"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["shares_valid"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+        );
+        if let Some(warnings) = value["warnings"].as_array() {
+            for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                println!("  warning: {warning}");
+            }
+        }
+        if let Some(errors) = value["errors"].as_array() {
+            for error in errors.iter().filter_map(serde_json::Value::as_str) {
+                println!("  error: {error}");
+            }
+        }
+    } else {
+        println!(
+            "legacy kit: {} · {}-of-{} · {} file(s) + {} share(s) · bundle {}",
+            value["label"].as_str().unwrap_or("legacy-kit"),
+            value["threshold"],
+            value["shares_total"],
+            value["files"].as_array().map_or(0, std::vec::Vec::len),
+            value["shares"].as_array().map_or(0, std::vec::Vec::len),
+            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+        );
+        if let Some(kit) = value["kit"].as_str() {
+            println!("  kit: {kit}");
+        }
+        for warning in value["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            println!("  warning: {warning}");
+        }
+    }
 }
 
 fn print_custody(cmd: &str, value: &serde_json::Value) {
@@ -23367,6 +23466,44 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
+fn legacy_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    action: &LegacyAction,
+) -> CmdResult {
+    use limnium_core::legacy;
+    match action {
+        LegacyAction::Create {
+            out,
+            threshold,
+            shares,
+            bin_dir,
+            force,
+            label,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = legacy::create_legacy_kit(
+                vault_dir,
+                out,
+                &legacy::LegacyOptions {
+                    threshold: *threshold,
+                    shares: *shares,
+                    bin_dir: bin_dir.clone(),
+                    force: *force,
+                    label: label.clone(),
+                    identity: identity.map(Path::to_path_buf),
+                },
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        LegacyAction::Verify { dir } => {
+            let verification = legacy::verify_legacy_kit(dir)?;
+            to_json(verification)
+        }
+    }
+}
+
 fn resolve_signing_identity(
     vault_dir: &Path,
     signing_key: Option<&PathBuf>,
@@ -25722,6 +25859,10 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             CustodyAction::Verify { .. } => "custody-verify",
             CustodyAction::Proof { .. } => "custody-proof",
             CustodyAction::Seal { .. } => "custody-seal",
+        },
+        Cmd::Legacy { action } => match action {
+            LegacyAction::Create { .. } => "legacy-create",
+            LegacyAction::Verify { .. } => "legacy-verify",
         },
         Cmd::Residency { action } => match action {
             ResidencyAction::Apply { .. } => "residency-apply",
