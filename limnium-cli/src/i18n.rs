@@ -918,6 +918,8 @@ pub mod keys {
         "erase",
         "verify-erasure",
         "compliance",
+        "custody",
+        "legacy",
         "residency",
         "dsr",
         "device",

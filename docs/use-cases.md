@@ -18,6 +18,14 @@ that drive it; commands marked **planned** are not in the CLI yet.
 | U9 | Cross-platform (macOS ⇄ Windows ⇄ Linux) | [universal metadata fidelity #23](https://github.com/limnium/limnium/issues/23), [Windows IPC/service #55](https://github.com/limnium/limnium/issues/55) | **Available.** The CLI/daemon build and test on macOS, Linux and Windows (`limnium restore` restores mtimes on all three); the GPUI desktop app is macOS-first ([#26](https://github.com/limnium/limnium/issues/26)). |
 | U10 | Servers / VMs / databases — the case Time Machine tells users to exclude | [incremental engine #16](https://github.com/limnium/limnium/issues/16), [CDC sub-file dedup #10](https://github.com/limnium/limnium/issues/10), [extract/restore throughput #9](https://github.com/limnium/limnium/issues/9) | **Available.** `limnium backup /var/lib/vm --chunk-kb 64` (content-defined chunking: a 20 GB VM with 1 MB changed costs megabytes); unchanged trees read zero content bytes. |
 
+| U11 | Own your cloud photos — repair a Google Takeout export | [takeout repair #326](https://github.com/limnium/limnium/issues/326) | **Available.** `limnium import takeout --source ~/takeout --to ~/Pictures/GoogleTakeoutClean`; then `limnium backup ~/Pictures/GoogleTakeoutClean --tag takeout`. See [takeout.md](takeout.md). |
+
+| U12 | Verified archival handoff — BagIt 1.0 / RO-Crate packages | [preservation packages #327](https://github.com/limnium/limnium/issues/327) | **Available.** `limnium export bagit --snapshot 1 --to ./bag --rocrate`; `limnium export bagit-verify --dir ./bag`. See [preservation.md](preservation.md). |
+
+| U13 | Evidence case files — signed chain-of-custody reports and selective proofs | [custody workflow #328](https://github.com/limnium/limnium/issues/328) | **Available.** `limnium custody seal 1 --hold --out case.json --sign --signing-key key.pem`; `limnium custody verify case.json`; `limnium custody proof 1 docs/file --case-report case.json --out proof.json`. See [custody.md](custody.md). |
+
+| U14 | Digital legacy / emergency access — threshold recovery kit | [legacy kit #329](https://github.com/limnium/limnium/issues/329) | **Available.** `limnium legacy create --out ~/legacy-kit --threshold 2 --shares 3 --identity alice.id`; `limnium legacy verify --dir ~/legacy-kit`. See [legacy.md](legacy.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):

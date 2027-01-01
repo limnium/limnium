@@ -1893,6 +1893,36 @@ enum ExportAction {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Export a snapshot as a verified `BagIt` 1.0 preservation bag
+    /// (RFC 8493), optionally with RO-Crate 1.1 metadata (#327).
+    Bagit {
+        /// Snapshot sequence number to export.
+        #[arg(long, value_name = "SEQ")]
+        snapshot: u64,
+        /// Destination directory (new or empty).
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+        /// Also write a RO-Crate 1.1 `ro-crate-metadata.json` tag file.
+        #[arg(long)]
+        rocrate: bool,
+        /// `Source-Organization` bag-info value (default `Limnium`).
+        #[arg(long = "source-org")]
+        source_org: Option<String>,
+        /// Contact tag value: `Name <email>` or a plain name.
+        #[arg(long)]
+        contact: Option<String>,
+        /// `External-Description` bag-info value.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Verify a `BagIt` 1.0 bag: manifest and tag-manifest hashes,
+    /// Payload-Oxum, missing/extra payload files, symlinks, and
+    /// RO-Crate metadata when present. Exits non-zero on failure.
+    BagitVerify {
+        /// Bag directory to verify.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -2135,6 +2165,148 @@ enum AnchorAction {
         /// witness; sync it to a second host).
         #[arg(long, conflicts_with = "url")]
         dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum LegacyAction {
+    /// Create a threshold legacy kit containing the recovery bundle,
+    /// M-of-N key shares, plain-language instructions, a manifest and
+    /// checksums. Requires the vault recipient identity (global
+    /// `--identity`) on encrypted vaults; hardware-custody vaults use their
+    /// bound custody key.
+    Create {
+        /// Destination kit directory (new, empty, a previous legacy kit, or
+        /// any directory with --force; unrelated files are never deleted).
+        #[arg(long)]
+        out: PathBuf,
+        /// Threshold M: shares required to recover.
+        #[arg(long)]
+        threshold: u8,
+        /// Total shares N to generate.
+        #[arg(long)]
+        shares: u8,
+        /// Directory containing the `limnium` and `limniumd` binaries for
+        /// the recovery bundle (default: the current executable's directory).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Allow writing into a non-empty directory that is not a previous
+        /// legacy kit.
+        #[arg(long)]
+        force: bool,
+        /// Optional human label (e.g. `family-2027`).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Verify a legacy kit: recovery bundle, manifest and file hashes,
+    /// share count/shape/permissions, and checksums. Exits non-zero on
+    /// failure. Never prints share contents.
+    Verify {
+        /// Legacy kit directory to verify.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Clone, Subcommand)]
+enum CustodyAction {
+    /// Build a chain-of-custody report for a snapshot: snapshot identity
+    /// and manifest root, complete listing digest, legal-hold, WORM,
+    /// catalog-anchor and witness context, and an optional verified
+    /// storage-anchor proof bound to the snapshot root. Sign with `--sign`.
+    Report {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// Write the JSON report here (default: print to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Operator case identifier (e.g. `case-2027-001`).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Redacted free-form note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Existing storage-anchor proof file (JSON or `.ots`) to verify
+        /// against the snapshot root and bind into the report.
+        #[arg(long = "storage-anchor")]
+        storage_anchor: Option<PathBuf>,
+        /// Sign the report with the vault signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key.
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+    },
+    /// Verify a custody report's digest and signature, and confirm the
+    /// snapshot seq/root still match the live vault. Exits non-zero on
+    /// failure.
+    Verify {
+        /// Report file written by `limnium custody report` / `seal`.
+        report: PathBuf,
+    },
+    /// Emit a selective-disclosure proof for a snapshot file, optionally
+    /// bound to a custody report. The written file is a standard proof
+    /// document (`limnium prove-verify` verifies it directly).
+    Proof {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// File path inside the snapshot.
+        path: String,
+        /// Predicate to prove (`size<=N`, `hash-prefix=<hex>`; repeatable).
+        #[arg(long = "predicate")]
+        predicate: Vec<String>,
+        /// `BLAKE3(content)` hex for slice-backed files with hash predicates.
+        #[arg(long = "content-hash")]
+        content_hash: Option<String>,
+        /// Custody report whose root/seq the proof must match; its
+        /// `report_blake3` is embedded as the case binding.
+        #[arg(long = "case-report")]
+        case_report: Option<PathBuf>,
+        /// Case identifier to embed (default: the case report's case id).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Write the proof document here (JSON).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Sealed evidence flow: optionally pin a legal hold, write a pending
+    /// OpenTimestamps-compatible storage-anchor proof, and build/sign the
+    /// custody report binding it.
+    Seal {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// Pin a legal hold on the snapshot (`daemon.json` `retention.hold`).
+        #[arg(long)]
+        hold: bool,
+        /// Write a pending storage-anchor proof for the snapshot manifest
+        /// root here (JSON) and bind it into the report.
+        #[arg(long = "anchor-out")]
+        anchor_out: Option<PathBuf>,
+        /// Write the JSON report here (default: print to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Operator case identifier (e.g. `case-2027-001`).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Redacted free-form note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Sign the report with the vault signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key.
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
     },
 }
 
@@ -4852,6 +5024,20 @@ enum Cmd {
         #[command(subcommand)]
         action: ComplianceAction,
     },
+    /// Chain-of-custody evidence case files (#328): build, sign and
+    /// verify snapshot reports, and emit case-bound selective-disclosure
+    /// proofs.
+    Custody {
+        #[command(subcommand)]
+        action: CustodyAction,
+    },
+    /// Threshold legacy and emergency-access kits (#329): compose a
+    /// recovery bundle with M-of-N key shares and guardrails, and verify
+    /// a kit. Shares are never printed in reports.
+    Legacy {
+        #[command(subcommand)]
+        action: LegacyAction,
+    },
     /// Data residency and sovereignty policy: apply, show, check,
     /// report, verify (#295).
     Residency {
@@ -5211,6 +5397,29 @@ enum ImportAction {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Repair an extracted Google Takeout photo export into a clean,
+    /// dated, deduplicated staging library (#326). The source directory
+    /// is read-only; exact duplicates across year and album folders are
+    /// collapsed to one canonical copy, capture timestamps are restored
+    /// from sidecar JSON, and a deterministic report is written.
+    Takeout {
+        /// Extracted Takeout directory (containing `Google Photos/`), or
+        /// the `Google Photos` folder itself.
+        #[arg(long)]
+        source: PathBuf,
+        /// Destination staging library directory (new or empty, a previous
+        /// Takeout import directory, or any directory with --force).
+        #[arg(long)]
+        to: PathBuf,
+        /// Do not set staged file mtimes from Takeout sidecar capture
+        /// timestamps (metadata is still recorded in the report).
+        #[arg(long = "no-recover-timestamps")]
+        no_recover_timestamps: bool,
+        /// Allow writing into a non-empty directory that is not a previous
+        /// Takeout import. Existing files are never deleted.
+        #[arg(long)]
+        force: bool,
+    },
     /// List attached read-only repositories.
     List,
     /// Detach an attached read-only repository (by name or repo path).
@@ -5466,7 +5675,14 @@ impl PolicyArgs {
 }
 
 fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
-    (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+    (cmd_kind == "export-bagit-verify"
+        && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "custody-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "legacy-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "drill"
+            && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
@@ -5879,6 +6095,8 @@ fn run_cli() -> ExitCode {
                 | Cmd::Erase { .. }
                 | Cmd::VerifyErasure
                 | Cmd::Compliance { .. }
+                | Cmd::Custody { .. }
+                | Cmd::Legacy { .. }
                 | Cmd::Residency { .. }
                 | Cmd::Dsr { .. }
                 | Cmd::Export {
@@ -5887,7 +6105,9 @@ fn run_cli() -> ExitCode {
                         | ExportAction::List { .. }
                         | ExportAction::Sparsebundle { .. }
                         | ExportAction::Nbd { .. }
-                        | ExportAction::NbdScripts { .. },
+                        | ExportAction::NbdScripts { .. }
+                        | ExportAction::Bagit { .. }
+                        | ExportAction::BagitVerify { .. },
                 }
                 | Cmd::Device { .. }
                 | Cmd::Disk { .. }
@@ -8694,6 +8914,8 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => erase_cmd(vault_dir, &drops, dry_run, confirm.as_deref(), identity),
         Cmd::VerifyErasure => verify_erasure_cmd(vault_dir),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
+        Cmd::Custody { action } => custody_cmd(vault_dir, identity, &action),
+        Cmd::Legacy { action } => legacy_cmd(vault_dir, identity, &action),
         Cmd::Residency { action } => residency_cmd(vault_dir, &action),
         Cmd::Dsr { action } => dsr_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
@@ -10861,6 +11083,23 @@ fn import_cmd(
         ATTACHMENT_KIND_TIME_MACHINE,
     };
     match action {
+        ImportAction::Takeout {
+            source,
+            to,
+            no_recover_timestamps,
+            force,
+        } => {
+            let report = limnium_core::takeout::import_takeout(
+                &source,
+                &to,
+                &limnium_core::takeout::TakeoutOptions {
+                    recover_timestamps: !no_recover_timestamps,
+                    force,
+                },
+            )?;
+            serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }
         ImportAction::List => {
             let store = AttachmentStore::load(vault_dir)?;
             serde_json::to_value(&store)
@@ -13396,6 +13635,34 @@ fn export_cmd(
             let report =
                 limnium_core::connect_scripts::write_nbd_client_scripts(out, &config, *overwrite)?;
             serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }
+        ExportAction::Bagit {
+            snapshot,
+            to,
+            rocrate,
+            source_org,
+            contact,
+            description,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let report = limnium_core::bagit::export_bagit(
+                vault,
+                *snapshot,
+                to,
+                &limnium_core::bagit::BagitOptions {
+                    rocrate: *rocrate,
+                    source_organization: source_org.clone(),
+                    contact: contact.clone(),
+                    description: description.clone(),
+                },
+            )?;
+            serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }),
+        ExportAction::BagitVerify { dir } => {
+            let verification = limnium_core::bagit::verify_bagit(dir)?;
+            serde_json::to_value(verification)
                 .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
         }
     }
@@ -18698,6 +18965,12 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "agent-diff" => print_agent_diff(value),
         "agent-rewind" => print_agent_rewind(value),
         "import" => print_import(value),
+        "export-bagit" => print_bagit(value),
+        "export-bagit-verify" => print_bagit_verify(value),
+        "custody-report" | "custody-seal" | "custody-verify" | "custody-proof" => {
+            print_custody(cmd, value);
+        }
+        "legacy-create" | "legacy-verify" => print_legacy(cmd, value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -19420,7 +19693,176 @@ fn print_setup(value: &serde_json::Value) {
     );
 }
 
+fn print_legacy(cmd: &str, value: &serde_json::Value) {
+    if cmd == "legacy-verify" {
+        let ok = value["ok"].as_bool().unwrap_or(false);
+        println!(
+            "legacy verify: {} · {}-of-{} · {} file(s) checked · bundle {} · manifest {} · shares {}",
+            if ok { "PASS" } else { "FAIL" },
+            value["threshold"],
+            value["shares_total"],
+            value["files_checked"],
+            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["manifest_valid"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["shares_valid"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+        );
+        if let Some(warnings) = value["warnings"].as_array() {
+            for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                println!("  warning: {warning}");
+            }
+        }
+        if let Some(errors) = value["errors"].as_array() {
+            for error in errors.iter().filter_map(serde_json::Value::as_str) {
+                println!("  error: {error}");
+            }
+        }
+    } else {
+        println!(
+            "legacy kit: {} · {}-of-{} · {} file(s) + {} share(s) · bundle {}",
+            value["label"].as_str().unwrap_or("legacy-kit"),
+            value["threshold"],
+            value["shares_total"],
+            value["files"].as_array().map_or(0, std::vec::Vec::len),
+            value["shares"].as_array().map_or(0, std::vec::Vec::len),
+            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "FAIL"
+            },
+        );
+        if let Some(kit) = value["kit"].as_str() {
+            println!("  kit: {kit}");
+        }
+        for warning in value["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            println!("  warning: {warning}");
+        }
+    }
+}
+
+fn print_custody(cmd: &str, value: &serde_json::Value) {
+    match cmd {
+        "custody-verify" => {
+            let ok = value["ok"].as_bool().unwrap_or(false);
+            println!(
+                "custody verify: {} · snapshot root {} · signature {}",
+                if ok { "PASS" } else { "FAIL" },
+                if value["snapshot_root_matches"].as_bool().unwrap_or(false) {
+                    "matches"
+                } else {
+                    "MISMATCH"
+                },
+                if value["signature_valid"].as_bool().unwrap_or(false) {
+                    "valid"
+                } else {
+                    "invalid"
+                },
+            );
+            if let Some(warnings) = value["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    println!("  warning: {warning}");
+                }
+            }
+            if let Some(errors) = value["errors"].as_array() {
+                for error in errors.iter().filter_map(serde_json::Value::as_str) {
+                    println!("  error: {error}");
+                }
+            }
+        }
+        "custody-proof" => {
+            println!(
+                "custody proof: snapshot #{} · {} · {}",
+                value["seq"],
+                value["path"].as_str().unwrap_or("?"),
+                value["out"].as_str().unwrap_or("(stdout)"),
+            );
+        }
+        _ => {
+            let case = value["case_id"].as_str().unwrap_or("-");
+            let signature = if value["signature"].is_string() {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            println!(
+                "custody report: case {} · snapshot #{} · {} entries · held {} · {}",
+                case,
+                value["snapshot"]["seq"],
+                value["entries"]["entries"],
+                value["holds"]["snapshot_held"].as_bool().unwrap_or(false),
+                signature,
+            );
+            println!(
+                "  manifest root: {}",
+                value["snapshot"]["root"].as_str().unwrap_or("?")
+            );
+            if let Some(path) = value["out"].as_str() {
+                println!("  report: {path}");
+            }
+        }
+    }
+}
+
+fn print_bagit(value: &serde_json::Value) {
+    println!(
+        "bagit: snapshot #{} -> {} · {} payload file(s) · {} · {} tag file(s) · {}",
+        value["snapshot"],
+        value["bag"].as_str().unwrap_or("?"),
+        value["payload_files"],
+        fmt_bytes(value["payload_bytes"].as_u64().unwrap_or(0)),
+        value["tag_files"],
+        if value["rocrate"].as_bool().unwrap_or(false) {
+            "RO-Crate 1.1"
+        } else {
+            "BagIt 1.0"
+        }
+    );
+}
+
+fn print_bagit_verify(value: &serde_json::Value) {
+    let ok = value["ok"].as_bool().unwrap_or(false);
+    println!(
+        "bagit verify: {} · {} payload file(s) · {} · {} tag file(s)",
+        if ok { "PASS" } else { "FAIL" },
+        value["payload_files"],
+        fmt_bytes(value["payload_bytes"].as_u64().unwrap_or(0)),
+        value["tag_files"]
+    );
+    if let Some(errors) = value["errors"].as_array() {
+        for error in errors {
+            if let Some(text) = error.as_str() {
+                println!("  error: {text}");
+            }
+        }
+    }
+}
+
 fn print_import(value: &serde_json::Value) {
+    if value.get("copied_files").is_some() && value.get("duplicate_files").is_some() {
+        println!(
+            "takeout: staged {} file(s) · {} · {} duplicate(s) omitted · {} timestamp(s) recovered · {} album(s)",
+            value["copied_files"],
+            fmt_bytes(value["copied_bytes"].as_u64().unwrap_or(0)),
+            value["duplicate_files"],
+            value["timestamps_recovered"],
+            value["albums"].as_array().map_or(0, std::vec::Vec::len),
+        );
+        if let Some(path) = value["destination"].as_str() {
+            println!("  library: {path}");
+        }
+        if let Some(warnings) = value["warnings"].as_array() {
+            for warning in warnings {
+                if let Some(text) = warning.as_str() {
+                    println!("  warning: {text}");
+                }
+            }
+        }
+        return;
+    }
     let kind = value["kind"].as_str().unwrap_or("restic");
     if let Some(list) = value["snapshots"].as_array() {
         println!(
@@ -23029,6 +23471,222 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
+fn legacy_cmd(vault_dir: &Path, identity: Option<&Path>, action: &LegacyAction) -> CmdResult {
+    use limnium_core::legacy;
+    match action {
+        LegacyAction::Create {
+            out,
+            threshold,
+            shares,
+            bin_dir,
+            force,
+            label,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let report = legacy::create_legacy_kit(
+                vault_dir,
+                out,
+                &legacy::LegacyOptions {
+                    threshold: *threshold,
+                    shares: *shares,
+                    bin_dir: bin_dir.clone(),
+                    force: *force,
+                    label: label.clone(),
+                    identity: identity.map(Path::to_path_buf),
+                },
+                limnium_core::now_ms(),
+            )?;
+            to_json(report)
+        }
+        LegacyAction::Verify { dir } => {
+            let verification = legacy::verify_legacy_kit(dir)?;
+            to_json(verification)
+        }
+    }
+}
+
+fn resolve_signing_identity(
+    vault_dir: &Path,
+    signing_key: Option<&PathBuf>,
+    sign: bool,
+) -> Result<Option<SigningIdentity>, limnium_core::VaultError> {
+    if !sign {
+        return Ok(None);
+    }
+    let key_path = signing_key
+        .cloned()
+        .or_else(|| vault_signing_key_path(vault_dir))
+        .ok_or_else(|| {
+            limnium_core::VaultError::InvalidInput(
+                "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                    .to_string(),
+            )
+        })?;
+    Ok(Some(SigningIdentity::load(&key_path)?))
+}
+
+#[allow(clippy::too_many_lines)]
+fn custody_cmd(vault_dir: &Path, identity: Option<&Path>, action: &CustodyAction) -> CmdResult {
+    use limnium_core::custody;
+    match action {
+        CustodyAction::Report {
+            snapshot,
+            out,
+            markdown,
+            case_id,
+            note,
+            storage_anchor,
+            sign,
+            signing_key,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let signing = resolve_signing_identity(vault_dir, signing_key.as_ref(), *sign)?;
+            let now_ms = limnium_core::now_ms();
+            let options = custody::CustodyOptions {
+                case_id: case_id.clone(),
+                note: note.clone(),
+                storage_anchor: storage_anchor.clone(),
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let mut report = custody::build_report(vault, *snapshot, &options, now_ms)?;
+                if let Some(identity) = &signing {
+                    custody::sign_report(vault_dir, &mut report, identity)?;
+                }
+                write_custody_outputs(&report, out.as_deref(), markdown.as_deref())?;
+                to_json(report)
+            })
+        }
+        CustodyAction::Seal {
+            snapshot,
+            hold,
+            anchor_out,
+            out,
+            markdown,
+            case_id,
+            note,
+            sign,
+            signing_key,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let signing = resolve_signing_identity(vault_dir, signing_key.as_ref(), *sign)?;
+            let now_ms = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                if *hold {
+                    limnium_core::anomaly::pin_snapshots(vault.dir(), &[*snapshot], false)?;
+                }
+                let storage_anchor = if let Some(path) = anchor_out {
+                    let anchor = limnium_core::disclosure::storage_anchor(
+                        vault,
+                        Some(*snapshot),
+                        None,
+                        now_ms / 1_000,
+                    )?;
+                    let text = serde_json::to_string_pretty(&anchor.proof)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    limnium_core::vault::atomic_write(path, text.as_bytes())?;
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let options = custody::CustodyOptions {
+                    case_id: case_id.clone(),
+                    note: note.clone(),
+                    storage_anchor,
+                };
+                let mut report = custody::build_report(vault, *snapshot, &options, now_ms)?;
+                if let Some(identity) = &signing {
+                    custody::sign_report(vault_dir, &mut report, identity)?;
+                }
+                write_custody_outputs(&report, out.as_deref(), markdown.as_deref())?;
+                to_json(report)
+            })
+        }
+        CustodyAction::Verify { report } => {
+            let bytes = std::fs::read(report)?;
+            let report = custody::parse_report(&bytes)?;
+            let verification = custody::verify_report(vault_dir, &report)?;
+            to_json(verification)
+        }
+        CustodyAction::Proof {
+            snapshot,
+            path,
+            predicate,
+            content_hash,
+            case_report,
+            case_id,
+            out,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let case_report = case_report
+                .as_deref()
+                .map(std::fs::read)
+                .transpose()?
+                .map(|bytes| custody::parse_report(&bytes))
+                .transpose()?;
+            let binding = if case_report.is_some() || case_id.is_some() {
+                Some(custody::CustodyProofBinding {
+                    case_id: case_id.clone().or_else(|| {
+                        case_report
+                            .as_ref()
+                            .and_then(|report| report.case_id.clone())
+                    }),
+                    report_blake3: case_report
+                        .as_ref()
+                        .and_then(|report| report.report_blake3.clone()),
+                    report_seq: case_report.as_ref().map(|report| report.snapshot.seq),
+                    report_root: case_report
+                        .as_ref()
+                        .map(|report| report.snapshot.root.clone()),
+                })
+            } else {
+                None
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let mut value = custody::build_proof(
+                    vault,
+                    *snapshot,
+                    path,
+                    predicate,
+                    content_hash.as_deref(),
+                    binding.as_ref(),
+                )?;
+                if let Some(out_path) = out {
+                    let text = serde_json::to_string_pretty(&value)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    limnium_core::vault::atomic_write(out_path, text.as_bytes())?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "out".to_string(),
+                            serde_json::Value::String(out_path.to_string_lossy().to_string()),
+                        );
+                    }
+                }
+                Ok(value)
+            })
+        }
+    }
+}
+
+fn write_custody_outputs(
+    report: &limnium_core::custody::CustodyReport,
+    out: Option<&Path>,
+    markdown: Option<&Path>,
+) -> Result<(), limnium_core::VaultError> {
+    if let Some(path) = out {
+        let text = serde_json::to_string_pretty(report)
+            .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+        limnium_core::vault::atomic_write(path, format!("{text}\n").as_bytes())?;
+    }
+    if let Some(path) = markdown {
+        let text = limnium_core::custody::render_markdown(report);
+        limnium_core::vault::atomic_write(path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> CmdResult {
     match action {
         WormAction::Verify {
@@ -25187,12 +25845,24 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             ExportAction::Sparsebundle { .. } => "export",
             ExportAction::Nbd { .. } => "export-nbd",
             ExportAction::NbdScripts { .. } => "export-nbd-scripts",
+            ExportAction::Bagit { .. } => "export-bagit",
+            ExportAction::BagitVerify { .. } => "export-bagit-verify",
         },
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",
             ComplianceAction::Verify { .. } => "compliance-verify",
             ComplianceAction::Pack { .. } => "compliance-pack",
             ComplianceAction::VerifyPack { .. } => "compliance-verify-pack",
+        },
+        Cmd::Custody { action } => match action {
+            CustodyAction::Report { .. } => "custody-report",
+            CustodyAction::Verify { .. } => "custody-verify",
+            CustodyAction::Proof { .. } => "custody-proof",
+            CustodyAction::Seal { .. } => "custody-seal",
+        },
+        Cmd::Legacy { action } => match action {
+            LegacyAction::Create { .. } => "legacy-create",
+            LegacyAction::Verify { .. } => "legacy-verify",
         },
         Cmd::Residency { action } => match action {
             ResidencyAction::Apply { .. } => "residency-apply",

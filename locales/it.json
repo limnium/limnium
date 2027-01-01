@@ -235,6 +235,8 @@
     "cli.cmd.worm.about": "Audit WORM/Object Lock e verifica firmata della catena di audit (#115)",
     "cli.cmd.anchor.about": "Ancora firmata del catalogo: mostra, firma o verifica la testa del catalogo (rilevamento di rollback per `catalog.json`)",
     "cli.cmd.compliance.about": "Report di conformità firmato: raccoglie evidenze di conservazione, integrità, blocco legale e RPO, lo firma, lo verifica e segnala le deviazioni (#210)",
+    "cli.cmd.custody.about": "Fascicoli di catena di custodia (#328): creare, firmare e verificare report degli snapshot ed emettere prove di divulgazione selettiva legate al caso",
+    "cli.cmd.legacy.about": "Kit di eredità e accesso di emergenza a soglia (#329): comporre un pacchetto di ripristino con quote di chiave M-di-N e salvaguardie, e verificare un kit. Le quote non vengono mai stampate nei report",
     "cli.cmd.device.about": "Backup di dispositivi iPhone/iPad: ispeziona o importa un backup locale; verifica gli snapshot del dispositivo (#94)",
     "cli.cmd.disk.about": "Backup di dispositivi a blocchi e immagini disco di VM: snapshot di immagini raw o qcow2, ripristino ed esportazione (#251)",
     "cli.cmd.photos.about": "Ispeziona, esegui il backup ed esporta una libreria Foto (`.photoslibrary`) (#94)",
