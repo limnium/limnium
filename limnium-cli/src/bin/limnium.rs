@@ -2168,6 +2168,108 @@ enum AnchorAction {
     },
 }
 
+#[derive(Clone, Subcommand)]
+enum CustodyAction {
+    /// Build a chain-of-custody report for a snapshot: snapshot identity
+    /// and manifest root, complete listing digest, legal-hold, WORM,
+    /// catalog-anchor and witness context, and an optional verified
+    /// storage-anchor proof bound to the snapshot root. Sign with `--sign`.
+    Report {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// Write the JSON report here (default: print to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Operator case identifier (e.g. `case-2027-001`).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Redacted free-form note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Existing storage-anchor proof file (JSON or `.ots`) to verify
+        /// against the snapshot root and bind into the report.
+        #[arg(long = "storage-anchor")]
+        storage_anchor: Option<PathBuf>,
+        /// Sign the report with the vault signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key.
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+    },
+    /// Verify a custody report's digest and signature, and confirm the
+    /// snapshot seq/root still match the live vault. Exits non-zero on
+    /// failure.
+    Verify {
+        /// Report file written by `limnium custody report` / `seal`.
+        report: PathBuf,
+    },
+    /// Emit a selective-disclosure proof for a snapshot file, optionally
+    /// bound to a custody report. The written file is a standard proof
+    /// document (`limnium prove-verify` verifies it directly).
+    Proof {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// File path inside the snapshot.
+        path: String,
+        /// Predicate to prove (`size<=N`, `hash-prefix=<hex>`; repeatable).
+        #[arg(long = "predicate")]
+        predicate: Vec<String>,
+        /// `BLAKE3(content)` hex for slice-backed files with hash predicates.
+        #[arg(long = "content-hash")]
+        content_hash: Option<String>,
+        /// Custody report whose root/seq the proof must match; its
+        /// `report_blake3` is embedded as the case binding.
+        #[arg(long = "case-report")]
+        case_report: Option<PathBuf>,
+        /// Case identifier to embed (default: the case report's case id).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Write the proof document here (JSON).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Sealed evidence flow: optionally pin a legal hold, write a pending
+    /// OpenTimestamps-compatible storage-anchor proof, and build/sign the
+    /// custody report binding it.
+    Seal {
+        /// Snapshot sequence number.
+        snapshot: u64,
+        /// Pin a legal hold on the snapshot (`daemon.json` `retention.hold`).
+        #[arg(long)]
+        hold: bool,
+        /// Write a pending storage-anchor proof for the snapshot manifest
+        /// root here (JSON) and bind it into the report.
+        #[arg(long = "anchor-out")]
+        anchor_out: Option<PathBuf>,
+        /// Write the JSON report here (default: print to stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Also render the report as Markdown here.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
+        /// Operator case identifier (e.g. `case-2027-001`).
+        #[arg(long = "case-id")]
+        case_id: Option<String>,
+        /// Redacted free-form note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Sign the report with the vault signing identity and pin the
+        /// signer in `keys/signers.json`.
+        #[arg(long)]
+        sign: bool,
+        /// Signing identity (PKCS#8 PEM); defaults to the vault's
+        /// configured signing key.
+        #[arg(long, env = "LIMNIUM_SIGNING_KEY")]
+        signing_key: Option<PathBuf>,
+    },
+}
+
 #[derive(Clone, Debug, Subcommand)]
 enum ComplianceAction {
     /// Build the report from the vault's evidence and write it as JSON,
@@ -4882,6 +4984,13 @@ enum Cmd {
         #[command(subcommand)]
         action: ComplianceAction,
     },
+    /// Chain-of-custody evidence case files (#328): build, sign and
+    /// verify snapshot reports, and emit case-bound selective-disclosure
+    /// proofs.
+    Custody {
+        #[command(subcommand)]
+        action: CustodyAction,
+    },
     /// Data residency and sovereignty policy: apply, show, check,
     /// report, verify (#295).
     Residency {
@@ -5521,6 +5630,8 @@ impl PolicyArgs {
 fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
     (cmd_kind == "export-bagit-verify"
         && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "custody-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
@@ -5934,6 +6045,7 @@ fn run_cli() -> ExitCode {
                 | Cmd::Erase { .. }
                 | Cmd::VerifyErasure
                 | Cmd::Compliance { .. }
+                | Cmd::Custody { .. }
                 | Cmd::Residency { .. }
                 | Cmd::Dsr { .. }
                 | Cmd::Export {
@@ -8751,6 +8863,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         } => erase_cmd(vault_dir, &drops, dry_run, confirm.as_deref(), identity),
         Cmd::VerifyErasure => verify_erasure_cmd(vault_dir),
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
+        Cmd::Custody { action } => custody_cmd(vault_dir, identity, &action),
         Cmd::Residency { action } => residency_cmd(vault_dir, &action),
         Cmd::Dsr { action } => dsr_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
@@ -18802,6 +18915,9 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "import" => print_import(value),
         "export-bagit" => print_bagit(value),
         "export-bagit-verify" => print_bagit_verify(value),
+        "custody-report" | "custody-seal" | "custody-verify" | "custody-proof" => {
+            print_custody(cmd, value);
+        }
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -19522,6 +19638,69 @@ fn print_setup(value: &serde_json::Value) {
         "  health notifications: {} webhook(s)",
         value["notifications"]["webhooks"]
     );
+}
+
+fn print_custody(cmd: &str, value: &serde_json::Value) {
+    match cmd {
+        "custody-verify" => {
+            let ok = value["ok"].as_bool().unwrap_or(false);
+            println!(
+                "custody verify: {} · snapshot root {} · signature {}",
+                if ok { "PASS" } else { "FAIL" },
+                if value["snapshot_root_matches"].as_bool().unwrap_or(false) {
+                    "matches"
+                } else {
+                    "MISMATCH"
+                },
+                if value["signature_valid"].as_bool().unwrap_or(false) {
+                    "valid"
+                } else {
+                    "invalid"
+                },
+            );
+            if let Some(warnings) = value["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    println!("  warning: {warning}");
+                }
+            }
+            if let Some(errors) = value["errors"].as_array() {
+                for error in errors.iter().filter_map(serde_json::Value::as_str) {
+                    println!("  error: {error}");
+                }
+            }
+        }
+        "custody-proof" => {
+            println!(
+                "custody proof: snapshot #{} · {} · {}",
+                value["seq"],
+                value["path"].as_str().unwrap_or("?"),
+                value["out"].as_str().unwrap_or("(stdout)"),
+            );
+        }
+        _ => {
+            let case = value["case_id"].as_str().unwrap_or("-");
+            let signature = if value["signature"].is_string() {
+                "signed"
+            } else {
+                "unsigned"
+            };
+            println!(
+                "custody report: case {} · snapshot #{} · {} entries · held {} · {}",
+                case,
+                value["snapshot"]["seq"],
+                value["entries"]["entries"],
+                value["holds"]["snapshot_held"].as_bool().unwrap_or(false),
+                signature,
+            );
+            println!(
+                "  manifest root: {}",
+                value["snapshot"]["root"].as_str().unwrap_or("?")
+            );
+            if let Some(path) = value["out"].as_str() {
+                println!("  report: {path}");
+            }
+        }
+    }
 }
 
 fn print_bagit(value: &serde_json::Value) {
@@ -23188,6 +23367,189 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
+fn resolve_signing_identity(
+    vault_dir: &Path,
+    signing_key: Option<&PathBuf>,
+    sign: bool,
+) -> Result<Option<SigningIdentity>, limnium_core::VaultError> {
+    if !sign {
+        return Ok(None);
+    }
+    let key_path = signing_key
+        .cloned()
+        .or_else(|| vault_signing_key_path(vault_dir))
+        .ok_or_else(|| {
+            limnium_core::VaultError::InvalidInput(
+                "no signing identity: pass --signing-key <PEM> or configure signing_key".to_string(),
+            )
+        })?;
+    Ok(Some(SigningIdentity::load(&key_path)?))
+}
+
+#[allow(clippy::too_many_lines)]
+fn custody_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    action: &CustodyAction,
+) -> CmdResult {
+    use limnium_core::custody;
+    match action {
+        CustodyAction::Report {
+            snapshot,
+            out,
+            markdown,
+            case_id,
+            note,
+            storage_anchor,
+            sign,
+            signing_key,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let signing = resolve_signing_identity(vault_dir, signing_key.as_ref(), *sign)?;
+            let now_ms = limnium_core::now_ms();
+            let options = custody::CustodyOptions {
+                case_id: case_id.clone(),
+                note: note.clone(),
+                storage_anchor: storage_anchor.clone(),
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let mut report = custody::build_report(vault, *snapshot, &options, now_ms)?;
+                if let Some(identity) = &signing {
+                    custody::sign_report(vault_dir, &mut report, identity)?;
+                }
+                write_custody_outputs(&report, out.as_deref(), markdown.as_deref())?;
+                to_json(report)
+            })
+        }
+        CustodyAction::Seal {
+            snapshot,
+            hold,
+            anchor_out,
+            out,
+            markdown,
+            case_id,
+            note,
+            sign,
+            signing_key,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let signing = resolve_signing_identity(vault_dir, signing_key.as_ref(), *sign)?;
+            let now_ms = limnium_core::now_ms();
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                if *hold {
+                    limnium_core::anomaly::pin_snapshots(vault.dir(), &[*snapshot], false)?;
+                }
+                let storage_anchor = if let Some(path) = anchor_out {
+                    let anchor = limnium_core::disclosure::storage_anchor(
+                        vault,
+                        Some(*snapshot),
+                        None,
+                        now_ms / 1_000,
+                    )?;
+                    let text = serde_json::to_string_pretty(&anchor.proof)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    limnium_core::vault::atomic_write(path, text.as_bytes())?;
+                    Some(path.clone())
+                } else {
+                    None
+                };
+                let options = custody::CustodyOptions {
+                    case_id: case_id.clone(),
+                    note: note.clone(),
+                    storage_anchor,
+                };
+                let mut report = custody::build_report(vault, *snapshot, &options, now_ms)?;
+                if let Some(identity) = &signing {
+                    custody::sign_report(vault_dir, &mut report, identity)?;
+                }
+                write_custody_outputs(&report, out.as_deref(), markdown.as_deref())?;
+                to_json(report)
+            })
+        }
+        CustodyAction::Verify { report } => {
+            let bytes = std::fs::read(report)?;
+            let report = custody::parse_report(&bytes)?;
+            let verification = custody::verify_report(vault_dir, &report)?;
+            to_json(verification)
+        }
+        CustodyAction::Proof {
+            snapshot,
+            path,
+            predicate,
+            content_hash,
+            case_report,
+            case_id,
+            out,
+        } => {
+            ensure_vault_dir(vault_dir)?;
+            let case_report = case_report
+                .as_deref()
+                .map(std::fs::read)
+                .transpose()?
+                .map(|bytes| custody::parse_report(&bytes))
+                .transpose()?;
+            let binding = if case_report.is_some() || case_id.is_some() {
+                Some(custody::CustodyProofBinding {
+                    case_id: case_id
+                        .clone()
+                        .or_else(|| case_report.as_ref().and_then(|report| report.case_id.clone())),
+                    report_blake3: case_report
+                        .as_ref()
+                        .and_then(|report| report.report_blake3.clone()),
+                    report_seq: case_report.as_ref().map(|report| report.snapshot.seq),
+                    report_root: case_report
+                        .as_ref()
+                        .map(|report| report.snapshot.root.clone()),
+                })
+            } else {
+                None
+            };
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let mut value = custody::build_proof(
+                    vault,
+                    *snapshot,
+                    path,
+                    predicate,
+                    content_hash.as_deref(),
+                    binding.as_ref(),
+                )?;
+                if let Some(out_path) = out {
+                    let text = serde_json::to_string_pretty(&value)
+                        .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+                    limnium_core::vault::atomic_write(out_path, text.as_bytes())?;
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert(
+                            "out".to_string(),
+                            serde_json::Value::String(out_path.to_string_lossy().to_string()),
+                        );
+                    }
+                }
+                Ok(value)
+            })
+        }
+    }
+}
+
+fn write_custody_outputs(
+    report: &limnium_core::custody::CustodyReport,
+    out: Option<&Path>,
+    markdown: Option<&Path>,
+) -> Result<(), limnium_core::VaultError> {
+    if let Some(path) = out {
+        let text = serde_json::to_string_pretty(report)
+            .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))?;
+        limnium_core::vault::atomic_write(path, format!("{text}\n").as_bytes())?;
+    }
+    if let Some(path) = markdown {
+        let text = limnium_core::custody::render_markdown(report);
+        limnium_core::vault::atomic_write(path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn worm_cmd(vault_dir: &Path, identity: Option<&Path>, action: &WormAction) -> CmdResult {
     match action {
         WormAction::Verify {
@@ -25354,6 +25716,12 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             ComplianceAction::Verify { .. } => "compliance-verify",
             ComplianceAction::Pack { .. } => "compliance-pack",
             ComplianceAction::VerifyPack { .. } => "compliance-verify-pack",
+        },
+        Cmd::Custody { action } => match action {
+            CustodyAction::Report { .. } => "custody-report",
+            CustodyAction::Verify { .. } => "custody-verify",
+            CustodyAction::Proof { .. } => "custody-proof",
+            CustodyAction::Seal { .. } => "custody-seal",
         },
         Cmd::Residency { action } => match action {
             ResidencyAction::Apply { .. } => "residency-apply",

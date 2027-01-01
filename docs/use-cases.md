@@ -22,6 +22,8 @@ that drive it; commands marked **planned** are not in the CLI yet.
 
 | U12 | Verified archival handoff — BagIt 1.0 / RO-Crate packages | [preservation packages #327](https://github.com/limnium/limnium/issues/327) | **Available.** `limnium export bagit --snapshot 1 --to ./bag --rocrate`; `limnium export bagit-verify --dir ./bag`. See [preservation.md](preservation.md). |
 
+| U13 | Evidence case files — signed chain-of-custody reports and selective proofs | [custody workflow #328](https://github.com/limnium/limnium/issues/328) | **Available.** `limnium custody seal 1 --hold --out case.json --sign --signing-key key.pem`; `limnium custody verify case.json`; `limnium custody proof 1 docs/file --case-report case.json --out proof.json`. See [custody.md](custody.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):
