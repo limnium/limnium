@@ -79,7 +79,7 @@ Time Machine, Arq, Duplicacy). "—" means out of scope or not claimed;
 ## Roadmap / vision narrative
 
 The public issue tree in `limnium/limnium` is the roadmap (#1 umbrella
-plus the SOTA 2027 series: assurance, compliance, trust, resilience,
+plus the 2027 issue series: assurance, compliance, trust, resilience,
 sources, governance, crypto agility, enterprise platform). Priorities
 for 1.0: independent security audit completion, signed release tags and
 platform signing, SSO/RBAC hooks, and broader real-world validation.
