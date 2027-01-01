@@ -65,8 +65,7 @@ fn import_takeout_json_reports_the_staged_library() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("json output");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json output");
     assert_eq!(report["version"], 1);
     assert_eq!(report["copied_files"], 2);
     assert_eq!(report["duplicate_files"], 1);

@@ -69,10 +69,19 @@ fn custody_seal_verify_and_proof_roundtrip() {
     write(&src.join("data.csv"), b"a,b\n1,2\n");
 
     ok(&run(&["init"], &vault));
-    ok(&run(&["backup", src.to_str().expect("utf8"), "--json"], &vault));
+    ok(&run(
+        &["backup", src.to_str().expect("utf8"), "--json"],
+        &vault,
+    ));
     let key = work.join("signing.pem");
     ok(&run(
-        &["key", "generate-signing", "--out", key.to_str().expect("utf8"), "--json"],
+        &[
+            "key",
+            "generate-signing",
+            "--out",
+            key.to_str().expect("utf8"),
+            "--json",
+        ],
         &vault,
     ));
 
@@ -163,16 +172,9 @@ fn custody_seal_verify_and_proof_roundtrip() {
     let proof_json = json(&proof_out);
     assert_eq!(proof_json["kind"], "limnium.custody.proof");
     assert_eq!(proof_json["case_id"], "case-2027-001");
-    assert_eq!(
-        proof_json["case_report_blake3"],
-        sealed["report_blake3"]
-    );
+    assert_eq!(proof_json["case_report_blake3"], sealed["report_blake3"]);
     let proof_verify = run(
-        &[
-            "prove-verify",
-            proof.to_str().expect("utf8"),
-            "--json",
-        ],
+        &["prove-verify", proof.to_str().expect("utf8"), "--json"],
         &vault,
     );
     ok(&proof_verify);

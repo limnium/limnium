@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::civil_time::iso8601_utc;
 use crate::error::{Result, VaultError};
 use crate::recovery::{self, BundleOptions};
-use crate::vaultkeys::{hex_encode, atomic_write_private, RecipientIdentity, VaultKeyStore};
+use crate::vaultkeys::{atomic_write_private, hex_encode, RecipientIdentity, VaultKeyStore};
 
 /// Manifest schema version.
 pub const LEGACY_KIT_VERSION: u32 = 1;
@@ -172,10 +172,7 @@ fn check_destination(out: &Path, force: bool) -> Result<()> {
         if !out.is_dir() {
             return Err(VaultError::NotADirectory(out.display().to_string()));
         }
-        if fs::read_dir(out)?.next().is_some()
-            && !force
-            && !is_previous_legacy_kit(out)
-        {
+        if fs::read_dir(out)?.next().is_some() && !force && !is_previous_legacy_kit(out) {
             return Err(VaultError::InvalidInput(format!(
                 "legacy kit destination is not empty: {} (choose a new directory, refresh a \
                  previous legacy kit, or pass --force; existing unrelated files are never deleted)",
@@ -294,11 +291,8 @@ pub fn create_legacy_kit(
         })?;
         Some(RecipientIdentity::load(path)?)
     };
-    let split = store.split_recovery_shares_with(
-        identity.as_ref(),
-        options.threshold,
-        options.shares,
-    )?;
+    let split =
+        store.split_recovery_shares_with(identity.as_ref(), options.threshold, options.shares)?;
     if split.shares.len() != usize::from(options.shares) {
         return Err(VaultError::Corrupt(format!(
             "legacy: split produced {} shares, expected {}",
@@ -385,9 +379,7 @@ pub fn create_legacy_kit(
     if !bundle_verification.ok {
         return Err(VaultError::Corrupt(format!(
             "legacy: generated recovery bundle failed verification: {:?} {:?} {:?}",
-            bundle_verification.missing,
-            bundle_verification.mismatches,
-            bundle_verification.errors
+            bundle_verification.missing, bundle_verification.mismatches, bundle_verification.errors
         )));
     }
     let warnings = vec![
@@ -423,7 +415,10 @@ fn parse_sums(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
         let hash = parts.next().unwrap_or_default();
         let name = parts.next().unwrap_or_default().trim_start();
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            errors.push(format!("{LEGACY_SUMS_FILE} line {}: invalid SHA-256", index + 1));
+            errors.push(format!(
+                "{LEGACY_SUMS_FILE} line {}: invalid SHA-256",
+                index + 1
+            ));
             continue;
         }
         if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
@@ -433,7 +428,10 @@ fn parse_sums(text: &str) -> (BTreeMap<String, String>, Vec<String>) {
             ));
             continue;
         }
-        if entries.insert(name.to_string(), hash.to_ascii_lowercase()).is_some() {
+        if entries
+            .insert(name.to_string(), hash.to_ascii_lowercase())
+            .is_some()
+        {
             errors.push(format!("{LEGACY_SUMS_FILE}: duplicate entry for {name:?}"));
         }
     }
@@ -459,8 +457,18 @@ pub fn verify_legacy_kit(dir: &Path) -> Result<LegacyVerification> {
     let recovery_bundle_ok = bundle_verification.ok;
     if !recovery_bundle_ok {
         let mut detail = Vec::new();
-        detail.extend(bundle_verification.missing.iter().map(|name| format!("missing {name}")));
-        detail.extend(bundle_verification.mismatches.iter().map(|name| format!("mismatch {name}")));
+        detail.extend(
+            bundle_verification
+                .missing
+                .iter()
+                .map(|name| format!("missing {name}")),
+        );
+        detail.extend(
+            bundle_verification
+                .mismatches
+                .iter()
+                .map(|name| format!("mismatch {name}")),
+        );
         detail.extend(bundle_verification.errors.iter().cloned());
         errors.push(format!("recovery bundle: {}", detail.join("; ")));
     }
@@ -526,7 +534,10 @@ pub fn verify_legacy_kit(dir: &Path) -> Result<LegacyVerification> {
                 Ok((actual, bytes)) => {
                     if bytes != file.bytes || actual != file.sha256 {
                         manifest_valid = false;
-                        errors.push(format!("legacy manifest: hash/size mismatch for {:?}", file.name));
+                        errors.push(format!(
+                            "legacy manifest: hash/size mismatch for {:?}",
+                            file.name
+                        ));
                     }
                 }
                 Err(error) => {
@@ -566,7 +577,9 @@ pub fn verify_legacy_kit(dir: &Path) -> Result<LegacyVerification> {
                             Ok((actual, _)) if actual == *expected => {}
                             Ok(_) => {
                                 manifest_valid = false;
-                                errors.push(format!("{LEGACY_SUMS_FILE}: hash mismatch for {name:?}"));
+                                errors.push(format!(
+                                    "{LEGACY_SUMS_FILE}: hash mismatch for {name:?}"
+                                ));
                             }
                             Err(error) => {
                                 manifest_valid = false;
@@ -598,7 +611,10 @@ pub fn verify_legacy_kit(dir: &Path) -> Result<LegacyVerification> {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"));
             if !file.name.starts_with(&expected_prefix) || !has_txt_extension {
                 shares_valid = false;
-                errors.push(format!("legacy manifest: unexpected share path {:?}", file.name));
+                errors.push(format!(
+                    "legacy manifest: unexpected share path {:?}",
+                    file.name
+                ));
                 continue;
             }
             let path = dir.join(&file.name);

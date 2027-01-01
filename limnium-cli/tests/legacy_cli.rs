@@ -69,7 +69,13 @@ fn legacy_create_and_verify_roundtrip_on_encrypted_vault() {
 
     let alice = work.join("alice.id");
     let keygen = run(
-        &["key", "generate", "--out", alice.to_str().expect("utf8"), "--json"],
+        &[
+            "key",
+            "generate",
+            "--out",
+            alice.to_str().expect("utf8"),
+            "--json",
+        ],
         &vault,
     );
     ok(&keygen);
@@ -130,13 +136,22 @@ fn legacy_create_and_verify_roundtrip_on_encrypted_vault() {
     assert_eq!(report["label"], "family-2027");
     assert_eq!(report["shares"].as_array().expect("shares").len(), 3);
     let output_text = String::from_utf8_lossy(&created.stdout);
-    assert!(!output_text.contains("LIMNIUM-SHARE"), "shares leaked in JSON");
+    assert!(
+        !output_text.contains("LIMNIUM-SHARE"),
+        "shares leaked in JSON"
+    );
     assert!(kit.join("LEGACY.md").is_file());
     assert!(kit.join("legacy.json").is_file());
     assert!(kit.join("shares/share-1.txt").is_file());
 
     let verified = run(
-        &["legacy", "verify", "--dir", kit.to_str().expect("utf8"), "--json"],
+        &[
+            "legacy",
+            "verify",
+            "--dir",
+            kit.to_str().expect("utf8"),
+            "--json",
+        ],
         &vault,
     );
     ok(&verified);
@@ -164,7 +179,13 @@ fn legacy_create_and_verify_roundtrip_on_encrypted_vault() {
     assert!(original.trim().starts_with("LIMNIUM-SHARE-V1:"));
     fs::write(&share, format!("{original}extra\n")).expect("tamper");
     let failed = run(
-        &["legacy", "verify", "--dir", kit.to_str().expect("utf8"), "--json"],
+        &[
+            "legacy",
+            "verify",
+            "--dir",
+            kit.to_str().expect("utf8"),
+            "--json",
+        ],
         &vault,
     );
     assert!(!failed.status.success());
@@ -177,5 +198,8 @@ fn legacy_create_and_verify_roundtrip_on_encrypted_vault() {
         .iter()
         .any(|error| error.as_str().unwrap_or_default().contains("share file")));
     let failed_text = String::from_utf8_lossy(&failed.stdout);
-    assert!(!failed_text.contains("LIMNIUM-SHARE"), "share leaked in failure output");
+    assert!(
+        !failed_text.contains("LIMNIUM-SHARE"),
+        "share leaked in failure output"
+    );
 }

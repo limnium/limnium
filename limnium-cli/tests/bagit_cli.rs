@@ -157,5 +157,8 @@ fn export_bagit_and_verify_roundtrip_with_tamper_failure() {
         .as_array()
         .expect("errors")
         .iter()
-        .any(|error| error.as_str().unwrap_or_default().contains("sha256 mismatch")));
+        .any(|error| error
+            .as_str()
+            .unwrap_or_default()
+            .contains("sha256 mismatch")));
 }

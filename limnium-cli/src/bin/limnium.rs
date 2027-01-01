@@ -5681,7 +5681,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "legacy-verify"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
-        || (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "drill"
+            && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
@@ -19723,7 +19724,11 @@ fn print_legacy(cmd: &str, value: &serde_json::Value) {
             value["shares_total"],
             value["files"].as_array().map_or(0, std::vec::Vec::len),
             value["shares"].as_array().map_or(0, std::vec::Vec::len),
-            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["recovery_bundle_ok"].as_bool().unwrap_or(false) {
+                "ok"
+            } else {
+                "FAIL"
+            },
         );
         if let Some(kit) = value["kit"].as_str() {
             println!("  kit: {kit}");
@@ -23466,11 +23471,7 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
-fn legacy_cmd(
-    vault_dir: &Path,
-    identity: Option<&Path>,
-    action: &LegacyAction,
-) -> CmdResult {
+fn legacy_cmd(vault_dir: &Path, identity: Option<&Path>, action: &LegacyAction) -> CmdResult {
     use limnium_core::legacy;
     match action {
         LegacyAction::Create {
@@ -23517,18 +23518,15 @@ fn resolve_signing_identity(
         .or_else(|| vault_signing_key_path(vault_dir))
         .ok_or_else(|| {
             limnium_core::VaultError::InvalidInput(
-                "no signing identity: pass --signing-key <PEM> or configure signing_key".to_string(),
+                "no signing identity: pass --signing-key <PEM> or configure signing_key"
+                    .to_string(),
             )
         })?;
     Ok(Some(SigningIdentity::load(&key_path)?))
 }
 
 #[allow(clippy::too_many_lines)]
-fn custody_cmd(
-    vault_dir: &Path,
-    identity: Option<&Path>,
-    action: &CustodyAction,
-) -> CmdResult {
+fn custody_cmd(vault_dir: &Path, identity: Option<&Path>, action: &CustodyAction) -> CmdResult {
     use limnium_core::custody;
     match action {
         CustodyAction::Report {
@@ -23629,9 +23627,11 @@ fn custody_cmd(
                 .transpose()?;
             let binding = if case_report.is_some() || case_id.is_some() {
                 Some(custody::CustodyProofBinding {
-                    case_id: case_id
-                        .clone()
-                        .or_else(|| case_report.as_ref().and_then(|report| report.case_id.clone())),
+                    case_id: case_id.clone().or_else(|| {
+                        case_report
+                            .as_ref()
+                            .and_then(|report| report.case_id.clone())
+                    }),
                     report_blake3: case_report
                         .as_ref()
                         .and_then(|report| report.report_blake3.clone()),

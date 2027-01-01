@@ -12,10 +12,7 @@ use limnium_core::{SnapshotOptions, Vault};
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "limnium-bagit-{}-{name}-{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("limnium-bagit-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -53,7 +50,10 @@ fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
             let meta = fs::symlink_metadata(&path).expect("meta");
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).expect("target");
-                out.insert(format!("symlink:{rel}"), target.to_string_lossy().as_bytes().to_vec());
+                out.insert(
+                    format!("symlink:{rel}"),
+                    target.to_string_lossy().as_bytes().to_vec(),
+                );
             } else if meta.is_dir() {
                 out.insert(format!("dir:{rel}"), Vec::new());
                 walk(root, &path, out);
@@ -107,7 +107,9 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
     assert_eq!(report.payload_files, 3);
     assert!(report.rocrate);
     assert_eq!(report.bagging_date.len(), 10);
-    assert!(report.external_identifier.starts_with("urn:limnium:snapshot:1:"));
+    assert!(report
+        .external_identifier
+        .starts_with("urn:limnium:snapshot:1:"));
 
     // BagIt structure and bag-info.
     let bagit = fs::read_to_string(bag_one.join("bagit.txt")).expect("bagit.txt");
@@ -132,7 +134,10 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
     assert!(manifest.contains("  data/docs/alpha.txt\n"));
     assert!(manifest.contains("  data/docs/100%25 done.txt\n"));
     assert!(manifest.contains("  data/root.bin\n"));
-    assert!(!manifest.contains("link.bin"), "symlinks are not hashed as files");
+    assert!(
+        !manifest.contains("link.bin"),
+        "symlinks are not hashed as files"
+    );
 
     // Snapshot tag records symlinks (unix) + root.
     let tag: serde_json::Value =
@@ -150,10 +155,7 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
     let rocrate: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(bag_one.join(ROCRATE_FILE)).expect("rocrate"))
             .expect("rocrate json");
-    assert_eq!(
-        rocrate["@context"],
-        "https://w3id.org/ro/crate/1.1/context"
-    );
+    assert_eq!(rocrate["@context"], "https://w3id.org/ro/crate/1.1/context");
     let graph = rocrate["@graph"].as_array().expect("graph");
     let dataset = graph
         .iter()
@@ -171,7 +173,8 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
     assert_eq!(alpha["sha256"].as_str().expect("sha").len(), 64);
 
     // Tag manifest covers every tag file.
-    let tagmanifest = fs::read_to_string(bag_one.join("tagmanifest-sha256.txt")).expect("tagmanifest");
+    let tagmanifest =
+        fs::read_to_string(bag_one.join("tagmanifest-sha256.txt")).expect("tagmanifest");
     for name in [
         "bagit.txt",
         "bag-info.txt",
@@ -179,7 +182,10 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
         SNAPSHOT_TAG_FILE,
         ROCRATE_FILE,
     ] {
-        assert!(tagmanifest.contains(&format!("  {name}\n")), "missing {name}");
+        assert!(
+            tagmanifest.contains(&format!("  {name}\n")),
+            "missing {name}"
+        );
     }
 
     // Restored payload matches the source bytes.
@@ -208,7 +214,10 @@ fn bagit_export_is_valid_deterministic_and_roundtrips_payload() {
     assert_eq!(verification.payload_files, 3);
     assert_eq!(verification.payload_bytes, report.payload_bytes);
     assert_eq!(verification.snapshot, Some(seq));
-    assert_eq!(verification.manifest_root, Some(report.manifest_root.clone()));
+    assert_eq!(
+        verification.manifest_root,
+        Some(report.manifest_root.clone())
+    );
     assert!(verification.rocrate);
     assert_eq!(verification.tag_files, 5);
 

@@ -14,10 +14,8 @@ use limnium_core::{catalog_anchor, SnapshotOptions, Vault};
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "limnium-custody-{}-{name}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("limnium-custody-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -81,7 +79,10 @@ fn custody_report_is_deterministic_signed_and_verified() {
         );
         assert_eq!(first.entries.listing_blake3.len(), 64);
         assert!(!first.holds.snapshot_held);
-        assert!(first.worm.audit_chain_valid, "empty WORM chain should verify");
+        assert!(
+            first.worm.audit_chain_valid,
+            "empty WORM chain should verify"
+        );
         assert!(first.anchor.present);
         assert!(first.anchor.ok);
         assert_eq!(first.anchor.status, "fresh");
@@ -126,7 +127,10 @@ fn custody_report_is_deterministic_signed_and_verified() {
         // Unsigned report never verifies.
         let verification = verify_report(vault.dir(), &first).expect("verify unsigned");
         assert!(!verification.ok);
-        assert!(verification.errors.iter().any(|error| error.contains("unsigned")));
+        assert!(verification
+            .errors
+            .iter()
+            .any(|error| error.contains("unsigned")));
 
         // Root mismatch against the live catalog is detected.
         let mut wrong_root = signed.clone();
@@ -152,13 +156,8 @@ fn custody_report_is_deterministic_signed_and_verified() {
     // Legal hold is reflected and removes the warning.
     limnium_core::anomaly::pin_snapshots(&vault_dir, &[1], false).expect("hold");
     let mut vault = Vault::open(&vault_dir).expect("reopen");
-    let held = build_report(
-        &mut vault,
-        1,
-        &CustodyOptions::default(),
-        now_ms + 1_000,
-    )
-    .expect("held report");
+    let held = build_report(&mut vault, 1, &CustodyOptions::default(), now_ms + 1_000)
+        .expect("held report");
     assert!(held.holds.snapshot_held);
     assert!(held.holds.legal_holds.contains(&1));
     let mut signed = held.clone();
@@ -169,8 +168,8 @@ fn custody_report_is_deterministic_signed_and_verified() {
 
     // Storage anchor binding: a pending proof for the snapshot binds; a
     // proof for a different snapshot root is refused.
-    let anchor = disclosure::storage_anchor(&vault, Some(1), None, 1_800_000_000)
-        .expect("storage anchor");
+    let anchor =
+        disclosure::storage_anchor(&vault, Some(1), None, 1_800_000_000).expect("storage anchor");
     let anchor_path = work.join("anchor.json");
     write(
         &anchor_path,
@@ -202,8 +201,8 @@ fn custody_report_is_deterministic_signed_and_verified() {
     vault
         .snapshot(&work.join("src"), "case2", &SnapshotOptions::default())
         .expect("snapshot 2");
-    let other_anchor = disclosure::storage_anchor(&vault, Some(2), None, 1_800_000_001)
-        .expect("anchor 2");
+    let other_anchor =
+        disclosure::storage_anchor(&vault, Some(2), None, 1_800_000_001).expect("anchor 2");
     let other_path = work.join("anchor2.json");
     write(
         &other_path,
@@ -251,8 +250,7 @@ fn custody_proof_is_case_bound_and_still_verifies_as_a_proof() {
         report_seq: Some(signed.snapshot.seq),
         report_root: Some(signed.snapshot.root.clone()),
     };
-    let proof = build_proof(&vault, 1, "docs/a.txt", &[], None, Some(&binding))
-        .expect("proof");
+    let proof = build_proof(&vault, 1, "docs/a.txt", &[], None, Some(&binding)).expect("proof");
     assert_eq!(proof["kind"], "limnium.custody.proof");
     assert_eq!(proof["case_id"], "case-proof");
     assert_eq!(
@@ -286,7 +284,7 @@ fn custody_proof_is_case_bound_and_still_verifies_as_a_proof() {
         report_seq: Some(1),
         report_root: Some("f".repeat(64)),
     };
-    let error = build_proof(&vault, 1, "docs/a.txt", &[], None, Some(&wrong))
-        .expect_err("root mismatch");
+    let error =
+        build_proof(&vault, 1, "docs/a.txt", &[], None, Some(&wrong)).expect_err("root mismatch");
     assert!(error.to_string().contains("does not match proof root"));
 }

@@ -321,7 +321,11 @@ fn build_bag_info(
             )
         });
     let mut out = String::new();
-    let _ = writeln!(out, "Bag-Software-Agent: Limnium {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "Bag-Software-Agent: Limnium {}",
+        env!("CARGO_PKG_VERSION")
+    );
     let _ = writeln!(out, "Source-Organization: {source_organization}");
     if let Some(contact) = &options.contact {
         let (name, email) = parse_contact(contact);
@@ -497,10 +501,14 @@ pub fn export_bagit(
     let external_identifier = format!("urn:limnium:snapshot:{}:{}", entry.seq, entry.root);
     let civil = civil_from_ms(entry.created_ms);
     let bagging_date = format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day);
-    let bagit_txt = format!(
-        "BagIt-Version: {BAGIT_VERSION}\nTag-File-Character-Encoding: UTF-8\n"
+    let bagit_txt = format!("BagIt-Version: {BAGIT_VERSION}\nTag-File-Character-Encoding: UTF-8\n");
+    let bag_info = build_bag_info(
+        &snapshot,
+        options,
+        payload_files,
+        payload_bytes,
+        &external_identifier,
     );
-    let bag_info = build_bag_info(&snapshot, options, payload_files, payload_bytes, &external_identifier);
     let snapshot_tag = SnapshotTag {
         version: 1,
         snapshot,
@@ -534,11 +542,11 @@ pub fn export_bagit(
     let mut tag_files: Vec<(&str, String)> = vec![
         ("bag-info.txt", sha256_bytes(bag_info.as_bytes())),
         ("bagit.txt", sha256_bytes(bagit_txt.as_bytes())),
-        (SNAPSHOT_TAG_FILE, sha256_bytes(snapshot_tag_text.as_bytes())),
         (
-            PAYLOAD_MANIFEST_FILE,
-            sha256_bytes(manifest.as_bytes()),
+            SNAPSHOT_TAG_FILE,
+            sha256_bytes(snapshot_tag_text.as_bytes()),
         ),
+        (PAYLOAD_MANIFEST_FILE, sha256_bytes(manifest.as_bytes())),
     ];
     if let Some(text) = &rocrate_text {
         tag_files.push((ROCRATE_FILE, sha256_bytes(text.as_bytes())));
@@ -617,7 +625,8 @@ fn validate_payload_path(path: &str) -> Option<PathBuf> {
     }
     let mut out = PathBuf::new();
     for component in rest.split('/') {
-        if component.is_empty() || component == "." || component == ".." || component.contains('\\') {
+        if component.is_empty() || component == "." || component == ".." || component.contains('\\')
+        {
             return None;
         }
         out.push(component);
@@ -700,7 +709,10 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
                     ));
                     continue;
                 }
-                if manifest_entries.insert(line.path.clone(), line.checksum).is_some() {
+                if manifest_entries
+                    .insert(line.path.clone(), line.checksum)
+                    .is_some()
+                {
                     errors.push(format!("manifest: duplicate path {:?}", line.path));
                 }
             }
@@ -751,9 +763,9 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
 
     // Payload-Oxum check (when present, and always for our bags).
     if let Some(oxum) = bag_info.get("payload-oxum") {
-        let parsed = oxum
-            .split_once('.')
-            .and_then(|(bytes, files)| Some((bytes.parse::<u64>().ok()?, files.parse::<u64>().ok()?)));
+        let parsed = oxum.split_once('.').and_then(|(bytes, files)| {
+            Some((bytes.parse::<u64>().ok()?, files.parse::<u64>().ok()?))
+        });
         match parsed {
             Some((bytes, files)) if bytes == payload_bytes && files == payload_files as u64 => {}
             Some(_) | None => errors.push(format!(
@@ -771,8 +783,9 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
     if snapshot_tag_path.is_file() {
         match fs::read_to_string(&snapshot_tag_path)
             .map_err(|error| error.to_string())
-            .and_then(|text| serde_json::from_str::<SnapshotTag>(&text).map_err(|error| error.to_string()))
-        {
+            .and_then(|text| {
+                serde_json::from_str::<SnapshotTag>(&text).map_err(|error| error.to_string())
+            }) {
             Ok(tag) => {
                 snapshot = Some(tag.snapshot.seq);
                 manifest_root = Some(tag.snapshot.root.clone());
@@ -782,16 +795,20 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
                 }
                 for (path, target) in &declared {
                     match actual_symlinks.get(path) {
-                        None => errors.push(format!("declared symlink missing from payload: {path:?}")),
-                        Some(actual) if actual != target => errors.push(format!(
-                            "symlink target mismatch for {path:?}"
-                        )),
+                        None => {
+                            errors.push(format!("declared symlink missing from payload: {path:?}"))
+                        }
+                        Some(actual) if actual != target => {
+                            errors.push(format!("symlink target mismatch for {path:?}"))
+                        }
                         Some(_) => {}
                     }
                 }
                 for path in actual_symlinks.keys() {
                     if !declared.contains_key(path) {
-                        errors.push(format!("payload symlink not recorded in {SNAPSHOT_TAG_FILE}: {path:?}"));
+                        errors.push(format!(
+                            "payload symlink not recorded in {SNAPSHOT_TAG_FILE}: {path:?}"
+                        ));
                     }
                 }
             }
@@ -819,7 +836,10 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
                         errors.push(format!("tagmanifest: unsafe tag path {:?}", line.path));
                         continue;
                     }
-                    if tag_digests.insert(line.path.clone(), line.checksum).is_some() {
+                    if tag_digests
+                        .insert(line.path.clone(), line.checksum)
+                        .is_some()
+                    {
                         errors.push(format!("tagmanifest: duplicate tag file {:?}", line.path));
                     }
                 }
@@ -872,8 +892,9 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
     if rocrate {
         match fs::read_to_string(&rocrate_path)
             .map_err(|error| error.to_string())
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).map_err(|error| error.to_string()))
-        {
+            .and_then(|text| {
+                serde_json::from_str::<serde_json::Value>(&text).map_err(|error| error.to_string())
+            }) {
             Ok(value) => {
                 let context_ok = value
                     .get("@context")

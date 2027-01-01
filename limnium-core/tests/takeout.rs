@@ -9,10 +9,8 @@ use limnium_core::takeout::{import_takeout, TakeoutOptions, TAKEOUT_REPORT_FILE}
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "limnium-takeout-{}-{name}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("limnium-takeout-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -85,7 +83,8 @@ fn fixture(root: &Path) {
         .write(true)
         .open(year24.join("IMG_0002.jpg"))
         .expect("open");
-    file.set_times(FileTimes::new().set_modified(fixed)).expect("times");
+    file.set_times(FileTimes::new().set_modified(fixed))
+        .expect("times");
 }
 
 #[test]
@@ -96,8 +95,8 @@ fn takeout_collapses_exact_duplicates_restores_metadata_and_timestamps() {
     fixture(&source);
     let destination = work.join("library");
 
-    let report = import_takeout(&source, &destination, &TakeoutOptions::default())
-        .expect("import takeout");
+    let report =
+        import_takeout(&source, &destination, &TakeoutOptions::default()).expect("import takeout");
 
     assert_eq!(report.version, 1);
     assert_eq!(report.media_files, 5);
@@ -111,7 +110,8 @@ fn takeout_collapses_exact_duplicates_restores_metadata_and_timestamps() {
     assert!(report
         .skipped
         .iter()
-        .any(|item| item.path == "Photos from 2023/unmatched.json" && item.reason == "orphan_sidecar"));
+        .any(|item| item.path == "Photos from 2023/unmatched.json"
+            && item.reason == "orphan_sidecar"));
     assert!(report
         .skipped
         .iter()
@@ -186,15 +186,20 @@ fn takeout_collapses_exact_duplicates_restores_metadata_and_timestamps() {
         "restored mtime {restored}"
     );
     // No sidecar timestamp for IMG_0002: the source mtime was preserved.
-    let preserved = mtime_ms(&destination.join("Photos from 2024/IMG_0002.jpg")).expect("mtime two");
+    let preserved =
+        mtime_ms(&destination.join("Photos from 2024/IMG_0002.jpg")).expect("mtime two");
     assert!(
         preserved.abs_diff(1_500_000_000_000) < 1_000,
         "preserved mtime {preserved}"
     );
 
     // Input was not modified: both original album copies remain.
-    assert!(source.join("Takeout/Google Photos/Trip 2023/IMG_0001.jpg").is_file());
-    assert!(source.join("Takeout/Google Photos/Trip 2023/IMG_0002.jpg").is_file());
+    assert!(source
+        .join("Takeout/Google Photos/Trip 2023/IMG_0001.jpg")
+        .is_file());
+    assert!(source
+        .join("Takeout/Google Photos/Trip 2023/IMG_0002.jpg")
+        .is_file());
 }
 
 #[test]
@@ -233,7 +238,10 @@ fn takeout_is_deterministic_and_can_disable_timestamp_recovery() {
     assert_eq!(one.captured_ms, Some(1_700_000_000_000));
     // And IMG_0001 kept the source mtime instead of the sidecar time.
     let kept = mtime_ms(&plain_destination.join("Photos from 2023/IMG_0001.jpg")).expect("mtime");
-    assert!(kept.abs_diff(1_700_000_000_000) > 60_000, "mtime {kept} was recovered");
+    assert!(
+        kept.abs_diff(1_700_000_000_000) > 60_000,
+        "mtime {kept} was recovered"
+    );
 }
 
 #[test]
@@ -255,7 +263,10 @@ fn takeout_refuses_unsafe_destinations_and_reports_bad_roots() {
     let error = import_takeout(&source, &occupied, &TakeoutOptions::default())
         .expect_err("occupied destination must fail");
     assert!(error.to_string().contains("not empty"));
-    assert_eq!(fs::read(occupied.join("unrelated.txt")).expect("kept"), b"keep me");
+    assert_eq!(
+        fs::read(occupied.join("unrelated.txt")).expect("kept"),
+        b"keep me"
+    );
 
     // --force writes into it without deleting existing files.
     let forced = import_takeout(
@@ -268,7 +279,10 @@ fn takeout_refuses_unsafe_destinations_and_reports_bad_roots() {
     )
     .expect("forced import");
     assert_eq!(forced.copied_files, 3);
-    assert_eq!(fs::read(occupied.join("unrelated.txt")).expect("kept"), b"keep me");
+    assert_eq!(
+        fs::read(occupied.join("unrelated.txt")).expect("kept"),
+        b"keep me"
+    );
 
     // Google Photos root directly also works.
     let photos_root = source.join("Takeout/Google Photos");
@@ -299,8 +313,12 @@ fn takeout_skips_symlinks_instead_of_following_them() {
     symlink(&outside, photos.join("Photos from 2025/link.jpg")).expect("symlink");
 
     let destination = work.join("library");
-    let report = import_takeout(&work.join("export"), &destination, &TakeoutOptions::default())
-        .expect("import");
+    let report = import_takeout(
+        &work.join("export"),
+        &destination,
+        &TakeoutOptions::default(),
+    )
+    .expect("import");
     assert_eq!(report.copied_files, 1);
     assert_eq!(
         report.skipped,

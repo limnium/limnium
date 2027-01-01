@@ -14,10 +14,8 @@ use limnium_core::Vault;
 fn workdir(name: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "limnium-legacy-{}-{name}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("limnium-legacy-{}-{name}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("workdir");
     dir
@@ -150,14 +148,20 @@ fn legacy_kit_composes_bundle_and_shares_and_verifies() {
     assert_eq!(manifest["shares_total"], 3);
     assert_eq!(manifest["shares"].as_array().expect("shares").len(), 3);
     assert_eq!(manifest["shares"][0]["name"], "shares/share-1.txt");
-    assert_eq!(manifest["files"].as_array().expect("files").len(), report.files.len());
+    assert_eq!(
+        manifest["files"].as_array().expect("files").len(),
+        report.files.len()
+    );
 
     // SHA256SUMS covers top-level kit files including legacy.json.
     let sums = fs::read_to_string(kit.join(LEGACY_SUMS_FILE)).expect("sums");
     for name in [LEGACY_MANIFEST_FILE, LEGACY_README_FILE, "recovery.json"] {
         assert!(sums.contains(&format!("  {name}\n")), "sums missing {name}");
     }
-    assert!(!sums.contains(LEGACY_SHARES_DIR), "bundle checksum format is top-level only");
+    assert!(
+        !sums.contains(LEGACY_SHARES_DIR),
+        "bundle checksum format is top-level only"
+    );
 
     // Share files are owner-only and carry real threshold shares.
     for index in 1..=3 {
@@ -181,7 +185,10 @@ fn legacy_kit_composes_bundle_and_shares_and_verifies() {
     assert!(verification.shares_valid);
     assert_eq!(verification.threshold, Some(2));
     assert_eq!(verification.shares_total, Some(3));
-    assert_eq!(verification.vault_id.as_deref(), Some(report.vault_id.as_str()));
+    assert_eq!(
+        verification.vault_id.as_deref(),
+        Some(report.vault_id.as_str())
+    );
     assert_eq!(
         verification.files_checked,
         report.files.len() + report.shares.len()
@@ -213,17 +220,17 @@ fn legacy_kit_composes_bundle_and_shares_and_verifies() {
     )
     .expect_err("occupied");
     assert!(error.to_string().contains("not empty"));
-    assert_eq!(fs::read(occupied.join("notes.txt")).expect("kept"), b"keep me");
+    assert_eq!(
+        fs::read(occupied.join("notes.txt")).expect("kept"),
+        b"keep me"
+    );
     let mut forced = options(&fixture, None);
     forced.force = true;
-    create_legacy_kit(
-        &fixture.vault_dir,
-        &occupied,
-        &forced,
-        1_800_000_000_000,
-    )
-    .expect("forced");
-    assert_eq!(fs::read(occupied.join("notes.txt")).expect("kept"), b"keep me");
+    create_legacy_kit(&fixture.vault_dir, &occupied, &forced, 1_800_000_000_000).expect("forced");
+    assert_eq!(
+        fs::read(occupied.join("notes.txt")).expect("kept"),
+        b"keep me"
+    );
     assert!(verify_legacy_kit(&occupied).expect("verify forced").ok);
 
     // Invalid threshold parameters are refused before writing.
@@ -236,7 +243,9 @@ fn legacy_kit_composes_bundle_and_shares_and_verifies() {
         1_800_000_000_000,
     )
     .expect_err("bad threshold");
-    assert!(error.to_string().contains("threshold must be >= 1 and <= shares"));
+    assert!(error
+        .to_string()
+        .contains("threshold must be >= 1 and <= shares"));
 }
 
 #[test]
@@ -268,7 +277,10 @@ fn legacy_verify_detects_tampering_and_never_echoes_shares() {
         .iter()
         .any(|error| error.contains("share file shares/share-1.txt hash/size mismatch")));
     let text = serde_json::to_string(&verification).expect("json");
-    assert!(!text.contains(SHARE_PREFIX), "share content leaked in report");
+    assert!(
+        !text.contains(SHARE_PREFIX),
+        "share content leaked in report"
+    );
 
     // Missing share.
     let kit = make("share-missing");

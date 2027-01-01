@@ -231,7 +231,10 @@ fn anchor_status_name(status: CatalogAnchorStatus) -> &'static str {
     }
 }
 
-fn gather_anchor(vault_dir: &Path, entries: &[crate::vault::SnapshotEntry]) -> Result<CustodyAnchor> {
+fn gather_anchor(
+    vault_dir: &Path,
+    entries: &[crate::vault::SnapshotEntry],
+) -> Result<CustodyAnchor> {
     let max_seq = entries.iter().map(|entry| entry.seq).max().unwrap_or(0);
     let snapshots = u64::try_from(entries.len()).unwrap_or(u64::MAX);
     let Some(anchor) = catalog_anchor::load_catalog_anchor(vault_dir)? else {
@@ -265,10 +268,7 @@ fn gather_anchor(vault_dir: &Path, entries: &[crate::vault::SnapshotEntry]) -> R
     })
 }
 
-fn gather_storage_anchor(
-    path: &Path,
-    snapshot_root: &str,
-) -> Result<CustodyStorageAnchor> {
+fn gather_storage_anchor(path: &Path, snapshot_root: &str) -> Result<CustodyStorageAnchor> {
     let bytes = fs::read(path)?;
     let proof = disclosure::parse_storage_anchor(&bytes)?;
     let verification =
@@ -511,8 +511,8 @@ pub fn verify_report(vault_dir: &Path, report: &CustodyReport) -> Result<Custody
         .snapshots
         .iter()
         .find(|entry| entry.seq == report.snapshot.seq);
-    let snapshot_root_matches = snapshot_present
-        .is_some_and(|entry| entry.root == report.snapshot.root);
+    let snapshot_root_matches =
+        snapshot_present.is_some_and(|entry| entry.root == report.snapshot.root);
     if snapshot_present.is_none() {
         errors.push(format!(
             "snapshot #{} is not present in the live vault catalog",
@@ -613,10 +613,10 @@ pub fn build_proof(
 /// Human-readable Markdown rendering of a custody report.
 #[must_use]
 pub fn render_markdown(report: &CustodyReport) -> String {
-    let title = report
-        .case_id
-        .as_deref()
-        .map_or_else(|| format!("Snapshot #{}", report.snapshot.seq), str::to_string);
+    let title = report.case_id.as_deref().map_or_else(
+        || format!("Snapshot #{}", report.snapshot.seq),
+        str::to_string,
+    );
     let mut out = String::new();
     let _ = writeln!(out, "# Chain-of-custody report — {title}");
     let _ = writeln!(out);
@@ -629,7 +629,10 @@ pub fn render_markdown(report: &CustodyReport) -> String {
     let _ = writeln!(
         out,
         "- Entries: {} ({} files, {} directories, {} bytes)",
-        report.entries.entries, report.entries.files, report.entries.directories, report.entries.bytes
+        report.entries.entries,
+        report.entries.files,
+        report.entries.directories,
+        report.entries.bytes
     );
     let _ = writeln!(
         out,
@@ -660,7 +663,11 @@ pub fn render_markdown(report: &CustodyReport) -> String {
         out,
         "- Catalog anchor: {} ({})",
         if report.anchor.present {
-            if report.anchor.ok { "ok" } else { "failed" }
+            if report.anchor.ok {
+                "ok"
+            } else {
+                "failed"
+            }
         } else {
             "absent"
         },
