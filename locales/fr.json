@@ -235,6 +235,8 @@
     "cli.cmd.worm.about": "Audit WORM/Object Lock et vérification signée de la chaîne d'audit (#115)",
     "cli.cmd.anchor.about": "Ancre signée du catalogue : afficher, signer ou vérifier la tête du catalogue (détection de retour arrière pour `catalog.json`)",
     "cli.cmd.compliance.about": "Rapport de conformité signé : rassembler les preuves de rétention, d'intégrité, de gel légal et de RPO, le signer, le vérifier et signaler les dérives (#210)",
+    "cli.cmd.custody.about": "Dossiers de chaîne de possession (#328) : créer, signer et vérifier des rapports d'instantanés et émettre des preuves de divulgation sélective liées au dossier",
+    "cli.cmd.legacy.about": "Kits de legs et d'accès d'urgence à seuil (#329) : composer un paquet de récupération avec des parts de clé M-parmi-N et des garde-fous, et vérifier un kit. Les parts ne sont jamais imprimées dans les rapports",
     "cli.cmd.device.about": "Sauvegarde d'appareil iPhone/iPad : inspecter ou importer une sauvegarde locale ; vérifier les instantanés de l'appareil (#94)",
     "cli.cmd.disk.about": "Sauvegarde de périphériques bloc et d’images disque de VM : instantanés d’images raw ou qcow2, restauration et exportation (#251)",
     "cli.cmd.photos.about": "Inspecter, sauvegarder et exporter une photothèque (`.photoslibrary`) (#94)",

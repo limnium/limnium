@@ -235,6 +235,8 @@
     "cli.cmd.worm.about": "WORM / Object Lock 稽核與簽章稽核鏈驗證（#115）",
     "cli.cmd.anchor.about": "已簽署目錄錨點：顯示、簽署或驗證目錄頭（對 `catalog.json` 的回滾偵測）",
     "cli.cmd.compliance.about": "簽署合規報告：彙總保留期、完整性、合法保留與 RPO 證據，簽署、驗證並標記漂移 (#210)",
+    "cli.cmd.custody.about": "證據保管鏈案件檔案 (#328)：產生、簽署並驗證快照報告，並出具與案件綁定的選擇性揭露證明",
+    "cli.cmd.legacy.about": "閾值繼承與緊急存取工具包 (#329)：組合包含 M-of-N 金鑰分片與防護措施復原包，並驗證工具包。報告中絕不輸出分片內容",
     "cli.cmd.device.about": "iPhone/iPad 裝置備份：檢查或匯入本機備份；驗證裝置快照 (#94)",
     "cli.cmd.disk.about": "區塊裝置與虛擬機磁碟映像備份：對 raw 或 qcow2 映像進行快照、還原與匯出 (#251)",
     "cli.cmd.photos.about": "檢查、備份並匯出照片圖庫（`.photoslibrary`）(#94)",
