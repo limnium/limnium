@@ -20,6 +20,8 @@ that drive it; commands marked **planned** are not in the CLI yet.
 
 | U11 | Own your cloud photos — repair a Google Takeout export | [takeout repair #326](https://github.com/limnium/limnium/issues/326) | **Available.** `limnium import takeout --source ~/takeout --to ~/Pictures/GoogleTakeoutClean`; then `limnium backup ~/Pictures/GoogleTakeoutClean --tag takeout`. See [takeout.md](takeout.md). |
 
+| U12 | Verified archival handoff — BagIt 1.0 / RO-Crate packages | [preservation packages #327](https://github.com/limnium/limnium/issues/327) | **Available.** `limnium export bagit --snapshot 1 --to ./bag --rocrate`; `limnium export bagit-verify --dir ./bag`. See [preservation.md](preservation.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):

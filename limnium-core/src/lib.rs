@@ -13,6 +13,7 @@ pub mod anomaly;
 pub mod apfs;
 pub mod attachments;
 pub mod azure;
+pub mod bagit;
 pub mod borg;
 pub mod catalog_anchor;
 pub mod civil_time;

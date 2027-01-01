@@ -1893,6 +1893,36 @@ enum ExportAction {
         #[arg(long)]
         overwrite: bool,
     },
+    /// Export a snapshot as a verified `BagIt` 1.0 preservation bag
+    /// (RFC 8493), optionally with RO-Crate 1.1 metadata (#327).
+    Bagit {
+        /// Snapshot sequence number to export.
+        #[arg(long, value_name = "SEQ")]
+        snapshot: u64,
+        /// Destination directory (new or empty).
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+        /// Also write a RO-Crate 1.1 `ro-crate-metadata.json` tag file.
+        #[arg(long)]
+        rocrate: bool,
+        /// `Source-Organization` bag-info value (default `Limnium`).
+        #[arg(long = "source-org")]
+        source_org: Option<String>,
+        /// Contact tag value: `Name <email>` or a plain name.
+        #[arg(long)]
+        contact: Option<String>,
+        /// `External-Description` bag-info value.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Verify a `BagIt` 1.0 bag: manifest and tag-manifest hashes,
+    /// Payload-Oxum, missing/extra payload files, symlinks, and
+    /// RO-Crate metadata when present. Exits non-zero on failure.
+    BagitVerify {
+        /// Bag directory to verify.
+        #[arg(long, value_name = "DIR")]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -5489,7 +5519,9 @@ impl PolicyArgs {
 }
 
 fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
-    (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
+    (cmd_kind == "export-bagit-verify"
+        && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "drill" && value.get("passed").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
             && value.get("valid").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "worm"
@@ -5910,7 +5942,9 @@ fn run_cli() -> ExitCode {
                         | ExportAction::List { .. }
                         | ExportAction::Sparsebundle { .. }
                         | ExportAction::Nbd { .. }
-                        | ExportAction::NbdScripts { .. },
+                        | ExportAction::NbdScripts { .. }
+                        | ExportAction::Bagit { .. }
+                        | ExportAction::BagitVerify { .. },
                 }
                 | Cmd::Device { .. }
                 | Cmd::Disk { .. }
@@ -13438,6 +13472,34 @@ fn export_cmd(
             serde_json::to_value(report)
                 .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
         }
+        ExportAction::Bagit {
+            snapshot,
+            to,
+            rocrate,
+            source_org,
+            contact,
+            description,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let report = limnium_core::bagit::export_bagit(
+                vault,
+                *snapshot,
+                to,
+                &limnium_core::bagit::BagitOptions {
+                    rocrate: *rocrate,
+                    source_organization: source_org.clone(),
+                    contact: contact.clone(),
+                    description: description.clone(),
+                },
+            )?;
+            serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }),
+        ExportAction::BagitVerify { dir } => {
+            let verification = limnium_core::bagit::verify_bagit(dir)?;
+            serde_json::to_value(verification)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }
     }
 }
 
@@ -18738,6 +18800,8 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "agent-diff" => print_agent_diff(value),
         "agent-rewind" => print_agent_rewind(value),
         "import" => print_import(value),
+        "export-bagit" => print_bagit(value),
+        "export-bagit-verify" => print_bagit_verify(value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -19458,6 +19522,40 @@ fn print_setup(value: &serde_json::Value) {
         "  health notifications: {} webhook(s)",
         value["notifications"]["webhooks"]
     );
+}
+
+fn print_bagit(value: &serde_json::Value) {
+    println!(
+        "bagit: snapshot #{} -> {} · {} payload file(s) · {} · {} tag file(s) · {}",
+        value["snapshot"],
+        value["bag"].as_str().unwrap_or("?"),
+        value["payload_files"],
+        fmt_bytes(value["payload_bytes"].as_u64().unwrap_or(0)),
+        value["tag_files"],
+        if value["rocrate"].as_bool().unwrap_or(false) {
+            "RO-Crate 1.1"
+        } else {
+            "BagIt 1.0"
+        }
+    );
+}
+
+fn print_bagit_verify(value: &serde_json::Value) {
+    let ok = value["ok"].as_bool().unwrap_or(false);
+    println!(
+        "bagit verify: {} · {} payload file(s) · {} · {} tag file(s)",
+        if ok { "PASS" } else { "FAIL" },
+        value["payload_files"],
+        fmt_bytes(value["payload_bytes"].as_u64().unwrap_or(0)),
+        value["tag_files"]
+    );
+    if let Some(errors) = value["errors"].as_array() {
+        for error in errors {
+            if let Some(text) = error.as_str() {
+                println!("  error: {text}");
+            }
+        }
+    }
 }
 
 fn print_import(value: &serde_json::Value) {
@@ -25248,6 +25346,8 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
             ExportAction::Sparsebundle { .. } => "export",
             ExportAction::Nbd { .. } => "export-nbd",
             ExportAction::NbdScripts { .. } => "export-nbd-scripts",
+            ExportAction::Bagit { .. } => "export-bagit",
+            ExportAction::BagitVerify { .. } => "export-bagit-verify",
         },
         Cmd::Compliance { action } => match action {
             ComplianceAction::Report { .. } => "compliance-report",
