@@ -44,7 +44,7 @@ pdf-writer = { workspace = true, optional = true }
 # Unix-only FUSE adapter dependencies; none of these are selected for the
 # default build (all optional behind the `fuse` feature). `async-notify` is
 # not referenced directly: it pins fuse3's transitive `0.3` requirement to
-# the MSRV-1.85-compatible 0.3.2 (see workspace Cargo.toml).
+# the MSRV-1.91-compatible 0.3.2 (see workspace Cargo.toml).
 # `libc` is used unconditionally on Unix for the daemon's background resource
 # class (#215: PRIO_DARWIN_BG / setiopolicy_np on macOS, ioprio_set + nice on
 # Linux) and by the opt-in FUSE adapter; it is a pure syscall-binding crate.

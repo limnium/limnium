@@ -538,7 +538,7 @@ impl Binary<'_> {
                     return Err("binary plist UTF-16 string has odd length".to_string());
                 }
                 let mut units = Vec::with_capacity(len / 2);
-                for pair in raw.chunks_exact(2) {
+                for pair in raw.as_chunks::<2>().0 {
                     units.push(u16::from_be_bytes([pair[0], pair[1]]));
                 }
                 Ok(Value::String(String::from_utf16_lossy(&units)))

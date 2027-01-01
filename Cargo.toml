@@ -9,7 +9,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "Apache-2.0"
 repository = "https://github.com/limnium/limnium"
 homepage = "https://limnium.com"
@@ -144,7 +144,7 @@ limnium-cli = { path = "limnium-cli", version = "0.1.0" }
 # vault encryption primitives for issue #5 (HPKE X25519 envelopes,
 # Ed25519 manifests).
 # `key-wrap-pq` (hybrid X25519+ML-KEM-768 key wrap, pure-Rust fips203
-# + sha3, MSRV 1.85) backs the opt-in post-quantum envelopes of #218:
+# + sha3, compatible with the workspace MSRV) backs the opt-in post-quantum envelopes of #218:
 # hybrid recipient identities (`limnium key generate --pq`), mixed-reader
 # v3 envelopes (`limnium key add`), and `limnium key rotate --pq` (v2
 # `vault.key`). `signing-mldsa` (ML-DSA-65/87 manifest signatures,
@@ -170,7 +170,7 @@ clap_complete = "4.5"
 clap_mangen = "0.2"
 # Compliance-report PDF rendering behind the CLI's opt-in `pdf` feature
 # (#210): a pure-Rust, dependency-light PDF writer (MIT OR Apache-2.0).
-# Pinned to 0.15: 0.16 declares rust-version 1.88, above the 1.85 MSRV.
+# Pinned to 0.15: 0.16 declares rust-version 1.88; kept pinned until the PDF output is re-verified.
 pdf-writer = { version = "0.15", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -221,7 +221,7 @@ rustls-native-certs = "=0.8.5"
 # inside the pinned libc.
 fuse3 = { version = "=0.8.1", default-features = false, features = ["tokio-runtime", "unprivileged"] }
 # Transitive dep of fuse3 0.8 (`async-notify = "0.3"`). 0.3.4 declares
-# rust-version 1.92; pin 0.3.2 so the `--all-features` MSRV 1.85 CI leg
+# rust-version 1.92; pin 0.3.2 so the `--all-features` MSRV 1.91 CI leg
 # compiles the FUSE feature.
 async-notify = "=0.3.2"
 tokio = { version = "1", features = ["rt", "signal", "time", "net"] }

@@ -668,7 +668,7 @@ impl Qcow2Source {
         let l2_offset = l1_entry & QCOW2_OFFSET_MASK;
         let cluster_size = self.header.cluster_size;
         if l2_offset == 0
-            || l2_offset % cluster_size != 0
+            || !l2_offset.is_multiple_of(cluster_size)
             || l2_offset
                 .checked_add(cluster_size)
                 .is_none_or(|end| end > self.file_len)
@@ -704,7 +704,7 @@ impl Qcow2Source {
         }
         let data_offset = entry & QCOW2_OFFSET_MASK;
         if data_offset == 0
-            || data_offset % cluster_size != 0
+            || !data_offset.is_multiple_of(cluster_size)
             || data_offset
                 .checked_add(cluster_size)
                 .is_none_or(|end| end > self.file_len)
@@ -995,11 +995,8 @@ pub fn apply_sector_size_override(
 /// True when every byte is zero.
 #[must_use]
 pub fn is_all_zero(bytes: &[u8]) -> bool {
-    let mut chunks = bytes.chunks_exact(8);
-    if !chunks.all(|chunk| chunk == &[0u8; 8][..]) {
-        return false;
-    }
-    chunks.remainder().iter().all(|&byte| byte == 0)
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    chunks.iter().all(|chunk| *chunk == [0u8; 8]) && remainder.iter().all(|&byte| byte == 0)
 }
 
 fn validate_chunk_size(chunk_bytes: u64) -> Result<()> {

@@ -382,7 +382,9 @@ fn parse_name_oid_cn(name: &[u8]) -> Vec<(String, String)> {
             };
             let text = if tag == 0x1e {
                 let units: Vec<u16> = value
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                     .collect();
                 String::from_utf16_lossy(&units)

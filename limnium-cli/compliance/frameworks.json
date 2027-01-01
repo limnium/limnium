@@ -410,7 +410,7 @@
           "id": "21(2)(e)",
           "title": "Security in network and information systems acquisition, development and maintenance",
           "requirement": "Security in network and information systems acquisition, development and maintenance, including vulnerability handling and disclosure.",
-          "capability": "CI gates (tests on three OSes, MSRV 1.85, clippy pedantic, cargo-deny, fuzzing), vulnerability disclosure policy, advisory process.",
+          "capability": "CI gates (tests on three OSes, MSRV 1.91, clippy pedantic, cargo-deny, fuzzing), vulnerability disclosure policy, advisory process.",
           "evidence_checks": [],
           "evidence_sources": [
             "SECURITY.md",

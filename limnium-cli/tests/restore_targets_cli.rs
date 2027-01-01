@@ -995,7 +995,7 @@ fn packaging_recipes_completions_manpages_and_docs_smoke_checks() {
     // Container recipe.
     let dockerfile = read("packaging/docker/Dockerfile");
     for needle in [
-        "FROM rust:1.85",
+        "FROM rust:1.91",
         "cargo build --release --locked -p limnium-cli --bins",
         "useradd --system --uid 10001",
         "USER limnium",

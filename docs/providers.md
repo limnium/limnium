@@ -632,7 +632,7 @@ layer.
 
 The pinned versions are deliberate: `rustls-rustcrypto` 0.1.0-pre.0
 replaces the vulnerable `rsa 0.9`/`webpki 0.102` dependencies of the
-older 0.0.2-alpha provider and compiles on MSRV 1.85 (CI-verified);
+older 0.0.2-alpha provider and compiles on MSRV 1.91 (CI-verified);
 `rustls` and `rustls-native-certs` are pinned exact.
 
 The opt-in AI model endpoint (`limnium ai config`, see
@@ -1708,7 +1708,7 @@ provider endpoint alongside S3-compatible buckets, WebDAV collections,
 OAuth consumer storages, SFTP servers, local directories, and read-only
 HTTP range endpoints. The client is pure Rust
 (`limnium-core/src/smb.rs`) over the `smb2` crate (MIT OR Apache-2.0,
-`#![forbid(unsafe_code)]`, MSRV 1.85, no C/FFI): no `libsmbclient`, no
+`#![forbid(unsafe_code)]`, pure Rust, no C/FFI): no `libsmbclient`, no
 subprocesses, and no OS mount. It is opt-in: nothing is contacted until
 an SMB endpoint is configured and an operation is requested.
 
@@ -1800,8 +1800,8 @@ limnium provider setup --id nas \
   (`dfs_enabled: false`), no SMB compression (`compression: false`), no
   multi-channel, and no continuous change notifications. Each operation
   opens a new session (no persistent connection pool). `smb2` is
-  pinned to `=0.28.0` (the newest release declaring MSRV 1.85 that
-  accepts the workspace's `ctutils`/`crypto-bigint` tree). Only
+  pinned to `=0.28.0` (accepts the workspace's `ctutils`/`crypto-bigint`
+  tree). Only
   named-account username/password NTLM is wired (no Kerberos/SSO).
 - **Tests**: unit tests in `limnium-core/src/smb.rs` cover prefix/name
   safety, transport validation, unknown-field/raw-password rejection,

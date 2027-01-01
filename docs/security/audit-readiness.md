@@ -141,8 +141,8 @@ known gaps is §10 there; the pre-1.0 gates are §11.
 ## 4. What the auditor receives (evidence pack)
 
 Everything below is reproducible from the repository at the audited
-commit with the pinned toolchain (`rust-toolchain.toml`, MSRV 1.85 for
-the engine crates) and no network credentials:
+commit with the pinned toolchain (`rust-toolchain.toml`, MSRV 1.91 for
+the workspace; engine crates declare 1.85) and no network credentials:
 
 | Item | Path / command |
 |---|---|

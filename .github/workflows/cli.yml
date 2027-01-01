@@ -93,24 +93,32 @@ jobs:
         run: cargo test --workspace --exclude limnium-app --all-features
 
   msrv:
-    # The declared 1.85 floor (matches the engine) enforced on every
-    # PR, on every platform — OS-specific cfg branches must not
-    # quietly require a newer compiler.
-    name: MSRV 1.85 (${{ matrix.os }})
+    # The declared 1.91 floor enforced on every PR, on every platform —
+    # OS-specific cfg branches and the locked dependency graph must not
+    # quietly require a newer compiler. RUSTUP_TOOLCHAIN overrides
+    # rust-toolchain.toml so this job really tests 1.91.0 (not stable).
+    name: MSRV 1.91 (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.91.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@fe2a6b492f0a6e876680b967f83ad7deee724673 # 1.85
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.91.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: msrv-${{ matrix.os }}
+      - name: Assert MSRV compiler
+        shell: bash
+        run: rustc --version | grep -qE '^rustc 1\.91\.'
       - name: cargo check
         run: cargo check --workspace --exclude limnium-app --all-targets --all-features
 

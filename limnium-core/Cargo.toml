@@ -182,10 +182,9 @@ poly1305 = "0.8"
 # `#![forbid(unsafe_code)]`, MIT OR Apache-2.0, declares MSRV 1.85, and
 # pulls no C/FFI (no `-sys` crates, no ring/aws-lc-rs). Its crypto comes
 # from the RustCrypto crates; pinned exact so the audited tree does
-# not drift. 0.28.0 is the newest release that both declares MSRV 1.85
-# and accepts `ctutils ^0.4.2`: 0.29-0.34 cap ctutils below 0.4.3, which
-# conflicts with `rsa 0.10`'s `crypto-bigint` (`ctutils ^0.4.8`) already
-# in the SSH-2 tree, and 0.35+ raises MSRV above 1.85. Only the `tokio`
+# not drift. 0.28.0 accepts `ctutils ^0.4.2`: 0.29-0.34 cap ctutils below
+# 0.4.3, which conflicts with `rsa 0.10`'s `crypto-bigint`
+# (`ctutils ^0.4.8`) already in the SSH-2 tree. Only the `tokio`
 # runtime backend is enabled (no smol); the transport drives it from a
 # small current-thread runtime per operation.
 smb2 = { version = "=0.28.0", default-features = false, features = ["tokio"] }
@@ -195,8 +194,8 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 # parse and decode pure Rust (flate2/weezl/encoding_rs, no C, no
 # subprocess). Pinned exact: 0.12.0 is the newest `pdf-extract` that
 # resolves `lopdf` 0.42 (the release fixing RUSTSEC-2026-0187, the
-# unbounded PDF nesting stack overflow) while staying within the 1.85
-# MSRV; later `pdf-extract`/`lopdf` releases raise their declared MSRV.
+# unbounded PDF nesting stack overflow); later `pdf-extract`/`lopdf`
+# releases raise their declared MSRV and are evaluated separately.
 # Its `unicode-normalization` dependency is reused directly for BERT
 # diacritic folding in the local embedding tokenizer.
 pdf-extract = "=0.12.0"
@@ -238,7 +237,7 @@ libc = "0.2"
 # Linux OS-keychain backend (`org.freedesktop.secrets` Secret Service over
 # the session D-Bus, `src/credentials.rs`). zbus 5 is MIT and already in
 # Cargo.lock through limnium-app's gpui Linux tree / tray; pure Rust, no C,
-# and compiles on the 1.85 MSRV toolchain. Only compiled on Linux.
+# and compiles on the 1.91 MSRV toolchain. Only compiled on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 

@@ -1225,7 +1225,7 @@ mod tests {
             .expect("compressed");
         let packets = audio.len() / 2;
         let mut stereo_audio = Vec::with_capacity(audio.len() * 2);
-        for packet in audio.chunks_exact(2) {
+        for packet in audio.as_chunks::<2>().0 {
             stereo_audio.extend_from_slice(packet);
             stereo_audio.extend_from_slice(packet);
         }

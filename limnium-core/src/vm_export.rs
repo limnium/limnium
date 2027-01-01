@@ -962,7 +962,7 @@ fn write_vhdx(
     page83_guid: [u8; 16],
 ) -> Result<u64> {
     let virtual_size = disk.size;
-    if virtual_size % VHDX_BLOCK != 0 {
+    if !virtual_size.is_multiple_of(VHDX_BLOCK) {
         return Err(VaultError::InvalidInput(
             "vhdx virtual disk size must be a multiple of 1 MiB".to_string(),
         ));
@@ -1127,7 +1127,7 @@ const VMDK_DESCRIPTOR_SECTORS: u64 = 20;
 #[allow(clippy::too_many_lines)]
 fn write_vmdk(disk: &mut VirtualDisk, out_path: &Path, target: &Path) -> Result<u64> {
     let virtual_size = disk.size;
-    if virtual_size % SECTOR != 0 {
+    if !virtual_size.is_multiple_of(SECTOR) {
         return Err(VaultError::InvalidInput(
             "vmdk virtual disk size must be a multiple of 512 bytes".to_string(),
         ));
@@ -1312,7 +1312,7 @@ fn vhd_footer(
 
 fn write_vhd(disk: &mut VirtualDisk, out_path: &Path, unique_id: &[u8; 16]) -> Result<u64> {
     let virtual_size = disk.size;
-    if virtual_size % SECTOR != 0 {
+    if !virtual_size.is_multiple_of(SECTOR) {
         return Err(VaultError::InvalidInput(
             "vhd virtual disk size must be a multiple of 512 bytes".to_string(),
         ));

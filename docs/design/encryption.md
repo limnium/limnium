@@ -62,7 +62,7 @@ envelopes and Ed25519 manifest signatures described above.
 ### Hybrid key wrap and envelope versions
 
 Hybrid recipients use the engine's `MLKEM768-X25519` KEM (pure-Rust
-`fips203` + `sha3`, MSRV 1.85; `draft-irtf-cfrg-concrete-hybrid-kems-04`
+`fips203` + `sha3`, compatible with the workspace MSRV; `draft-irtf-cfrg-concrete-hybrid-kems-04`
 §4.2 / X-Wing combiner): the recipient key is a 1216-byte encapsulation
 key `ek_PQ || ek_T`, the KEM ciphertext is `ct_PQ || ct_T` (1120 bytes),
 and the shared secret is `SHA3-256(ss_PQ || ss_T || ct_T || ek_T || \.//^\ )`.

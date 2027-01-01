@@ -29,7 +29,7 @@ class Limnium < Formula
 
   head "https://github.com/limnium/limnium.git", branch: "main"
 
-  # Workspace MSRV is Rust 1.85 (rust-toolchain.toml pins stable).
+  # Workspace MSRV is Rust 1.91 (rust-toolchain.toml pins stable).
   depends_on "rust" => :build
   depends_on :macos
 

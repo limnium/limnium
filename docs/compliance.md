@@ -86,7 +86,7 @@ up as drift with an intact signature.
   taken from `generated_ms`). Requires a build with the `pdf` feature
   (`cargo build --features pdf`); otherwise `--pdf` is refused with an
   explicit error. The dependency is `pdf-writer` 0.15 (MIT OR
-  Apache-2.0, pure Rust, builds on the 1.85 MSRV).
+  Apache-2.0, pure Rust, builds on the 1.91 MSRV).
 
 ## Control mapping
 
