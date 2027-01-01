@@ -178,6 +178,28 @@ impl Palette {
 /// 28 pt on macOS).
 pub const MIN_HIT: f32 = 28.0;
 
+/// Type scale from docs/design/app-ux.md §5 (system UI font, tabular
+/// figures on numbers). Kept as tokens so the design pass stays on one
+/// rhythm instead of ad-hoc sizes per screen.
+pub const TEXT_MICRO: f32 = 10.5;
+pub const TEXT_CAPTION: f32 = 11.0;
+pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_SECTION: f32 = 15.0;
+pub const TEXT_TITLE: f32 = 26.0;
+pub const TEXT_HERO: f32 = 42.0;
+
+/// Spacing scale on the 4-pt grid.
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_5: f32 = 24.0;
+
+/// Corner radii (controls / cards / sheets).
+pub const RADIUS_CONTROL: f32 = 6.0;
+pub const RADIUS_CARD: f32 = 12.0;
+pub const RADIUS_SHEET: f32 = 16.0;
+
 /// User appearance preference (Settings → Appearance, #156).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

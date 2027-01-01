@@ -1,16 +1,18 @@
 //! The application shell: sidebar navigation and all screens from
 //! docs/design/app-ux.md, fed by a `VaultClient` (`MockClient` today).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    div, point, prelude::*, px, size, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem,
-    Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
-    PathBuilder, PathPromptOptions, Rgba, SharedString, Subscription, Timer, TitlebarOptions,
-    Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, point, prelude::*, px, relative, size, AnyWindowHandle, App, Bounds, ClickEvent,
+    ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, MouseMoveEvent, PathBuilder, PathPromptOptions, Pixels, Rgba, SharedString,
+    Subscription, Timer, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
 };
 
 use crate::ai_ui::{
@@ -20,7 +22,10 @@ use crate::ai_ui::{
 use crate::drill_ui::ReportFormat;
 use crate::duplicates_ui::{self, DuplicatesField, DuplicatesForm};
 use crate::exclusions_ui::{ExclusionField, ExclusionsForm};
-use crate::geometry::{fmt_bytes, fmt_count, reduction_ratio, timeline_layout, truncate_to_width};
+use crate::geometry::{
+    fmt_bytes, fmt_count, fmt_day_label, fmt_short_timestamp, fmt_timestamp, reduction_ratio,
+    sunburst_center_hit, sunburst_hit, truncate_to_width,
+};
 use crate::holds_ui;
 use crate::junk_ui::{self, JunkField, JunkForm};
 use crate::model::{
@@ -48,7 +53,9 @@ use crate::theme::{
     self, accent_gradient, backdrop, card_bg, dim, hero_bg, AppearancePref, MIN_HIT,
 };
 use crate::widgets::{
-    dot, glyph, logo, paint, partition_segments, progress_bar, ring, Glyph, SUN_SIZE,
+    donut, dot, empty_card, glyph, icon_badge, logo, meter, notice, paint, paint_timeline,
+    partition_segments, progress_bar, ring, stacked_bar, tabular, timeline_hit, Glyph,
+    SunburstStyle, TimelinePoint, SUN_SIZE,
 };
 use limnium_cli::i18n::{self, keys as i18n_keys, Locale};
 
@@ -159,10 +166,20 @@ pub struct LimniumApp {
     tl_file_mode: bool,
     tl_path: Option<String>,
     tl_selected: Option<usize>,
+    /// Timeline: hovered dot index (pointer readout).
+    timeline_hover: Option<usize>,
+    /// Last painted timeline chart bounds, for pointer hit-testing.
+    timeline_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     explorer_physical: bool,
     /// Explorer third pane: live disk / space explorer (#95, #110).
     explorer_live: bool,
     explorer_path: Vec<usize>,
+    /// Explorer sunburst: hovered segment index in the current partition.
+    explorer_hover: Option<usize>,
+    /// Explorer sunburst: colour arcs by change (new vs carried) instead of kind.
+    explorer_color_change: bool,
+    /// Last painted sunburst bounds, for pointer hit-testing.
+    explorer_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     restore_snapshot: Option<u64>,
     restore_selected: BTreeSet<usize>,
     restore_sheet: bool,
@@ -254,6 +271,8 @@ pub struct LimniumApp {
     /// Live duplicates scan panel state (#96, #111).
     duplicates_form: DuplicatesForm,
     duplicates_focus: [FocusHandle; 8],
+    /// Review → live duplicates: advanced filters disclosure.
+    duplicates_filters_open: bool,
     duplicates_report: Option<limnium_core::duplicates::DuplicateReport>,
     duplicates_error: Option<String>,
     duplicates_keeps: BTreeMap<String, String>,
@@ -416,9 +435,14 @@ impl LimniumApp {
             tl_file_mode: false,
             tl_path: None,
             tl_selected: None,
+            timeline_hover: None,
+            timeline_bounds: Rc::new(RefCell::new(None)),
             explorer_physical: false,
             explorer_live: false,
             explorer_path: Vec::new(),
+            explorer_hover: None,
+            explorer_color_change: false,
+            explorer_bounds: Rc::new(RefCell::new(None)),
             restore_snapshot: None,
             restore_selected: BTreeSet::new(),
             restore_sheet: false,
@@ -476,6 +500,7 @@ impl LimniumApp {
             space_cleanup: CleanupFlow::default(),
             duplicates_form: DuplicatesForm::default(),
             duplicates_focus,
+            duplicates_filters_open: false,
             duplicates_report: None,
             duplicates_error: None,
             duplicates_keeps: BTreeMap::new(),
@@ -1088,6 +1113,27 @@ impl LimniumApp {
         }
     }
 
+    /// Non-interactive visual twin of a primary action (e.g. Restore with
+    /// nothing selected): same footprint, clearly unavailable.
+    fn disabled_button(label: impl Into<String>) -> Div {
+        div()
+            .rounded_lg()
+            .px_4()
+            .py(px(8.))
+            .min_h(px(MIN_HIT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(theme::muted())
+            .text_color(theme::fg_faint())
+            .border_1()
+            .border_color(theme::border())
+            .child(label.into())
+    }
+
     fn chip(label: &str, color: Rgba) -> Div {
         div()
             .rounded_full()
@@ -1100,6 +1146,28 @@ impl LimniumApp {
             .text_size(px(10.5))
             .font_weight(FontWeight::SEMIBOLD)
             .child(label.to_string())
+    }
+
+    /// Chip with a leading status dot — never colour alone (P8/a11y).
+    fn chip_dot(label: &str, color: Rgba) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_full()
+            .px_2()
+            .py(px(1.5))
+            .bg(dim(color, 0.12))
+            .border_1()
+            .border_color(dim(color, 0.28))
+            .child(dot(color, 5.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(label.to_string()),
+            )
     }
 
     fn section_label(text: &str) -> Div {
@@ -1272,6 +1340,75 @@ impl LimniumApp {
             .child(label.into())
     }
 
+    fn segmented_group(children: Vec<gpui::AnyElement>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_full()
+            .bg(dim(theme::muted(), 0.55))
+            .border_1()
+            .border_color(theme::border())
+            .p(px(2.))
+            .children(children)
+    }
+
+    /// Small square icon button (timeline step arrows, carry actions).
+    fn icon_button(
+        cx: &Context<Self>,
+        id: &'static str,
+        icon: Glyph,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .focusable()
+            .tab_index(0)
+            .cursor_pointer()
+            .size(px(MIN_HIT))
+            .flex_none()
+            .rounded_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::muted())
+            .border_1()
+            .border_color(theme::border_hi())
+            .hover(|s| s.bg(theme::muted_hi()))
+            .focus(|s| s.border_color(theme::accent()))
+            .on_click(cx.listener(on_click))
+            .child(glyph(icon, theme::fg_soft(), 14.))
+    }
+
+    /// Previous / next step button for the timeline selection.
+    fn step_button(
+        cx: &Context<Self>,
+        id: &'static str,
+        icon: Glyph,
+        delta: isize,
+        count: usize,
+    ) -> impl IntoElement {
+        Self::icon_button(cx, id, icon, move |this, _, _, cx| {
+            if count == 0 {
+                return;
+            }
+            let count_i = count as isize;
+            let next = match this.tl_selected {
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        count - 1
+                    }
+                }
+                Some(current) => (current as isize + delta).rem_euclid(count_i) as usize,
+            };
+            this.tl_selected = Some(next.min(count - 1));
+            this.timeline_hover = None;
+            cx.notify();
+        })
+    }
+
     fn mode_button(
         cx: &mut Context<Self>,
         id: &'static str,
@@ -1287,22 +1424,26 @@ impl LimniumApp {
             .cursor_pointer()
             .rounded_full()
             .px_3()
-            .py(px(6.))
+            .py(px(5.))
             .min_h(px(MIN_HIT))
             .flex()
             .items_center()
             .text_size(px(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .bg(if selected {
-                dim(theme::accent(), 0.16)
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
             } else {
-                theme::card()
+                FontWeight::MEDIUM
+            })
+            .bg(if selected {
+                dim(theme::accent(), 0.18)
+            } else {
+                dim(theme::accent(), 0.0)
             })
             .border_1()
             .border_color(if selected {
                 dim(theme::accent(), 0.55)
             } else {
-                theme::border()
+                dim(theme::accent(), 0.0)
             })
             .text_color(if selected {
                 theme::fg()
@@ -1311,10 +1452,11 @@ impl LimniumApp {
             })
             .hover(|s| {
                 s.bg(if selected {
-                    dim(theme::accent(), 0.2)
+                    dim(theme::accent(), 0.22)
                 } else {
                     theme::muted()
                 })
+                .text_color(theme::fg())
             })
             .focus(|s| {
                 s.border_color(theme::accent())
@@ -1334,6 +1476,8 @@ impl LimniumApp {
                     }
                 }
                 this.tl_selected = None;
+                this.timeline_hover = None;
+                this.explorer_hover = None;
                 cx.notify();
             }))
             .child(label.to_string())
@@ -1347,6 +1491,8 @@ impl LimniumApp {
         if self.screen != screen {
             self.screen = screen;
             self.restore_sheet = false;
+            self.timeline_hover = None;
+            self.explorer_hover = None;
             if screen == Screen::Settings {
                 self.refresh_finder_status();
             }
@@ -3095,8 +3241,11 @@ impl LimniumApp {
             .child(Self::sunburst_map_with_id(
                 map_id,
                 &segments,
-                &tree,
                 tree.label.clone(),
+                None,
+                &SunburstStyle::default(),
+                None,
+                false,
             ))
             .child(legend)
             .child(Self::hint(
@@ -4574,11 +4723,53 @@ impl LimniumApp {
     fn duplicate_section(
         &mut self,
         title: &str,
+        caption: &str,
+        tone: Rgba,
         clusters: &[limnium_core::duplicates::DuplicateCluster],
         cx: &mut Context<Self>,
     ) -> Div {
         let mut block = div().flex().flex_col().gap_2();
-        block = block.child(Self::section_label(title));
+        block = block.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .rounded_lg()
+                .px_3()
+                .py_2()
+                .bg(dim(tone, 0.08))
+                .border_1()
+                .border_color(dim(tone, 0.28))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(tone, 8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tone)
+                                .child(title.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::fg_muted())
+                                .child(caption.to_string()),
+                        )
+                        .child(Self::chip(&clusters.len().to_string(), tone)),
+                ),
+        );
         if clusters.is_empty() {
             return block.child(Self::hint(
                 "No clusters found in this category.".to_string(),
@@ -4600,6 +4791,11 @@ impl LimniumApp {
             limnium_core::duplicates::DuplicateKind::Exact => theme::exact(),
             limnium_core::duplicates::DuplicateKind::Near => theme::similar(),
             limnium_core::duplicates::DuplicateKind::Perceptual => theme::accent(),
+        };
+        let trust_tone = if cluster.auto_selectable {
+            theme::ok()
+        } else {
+            theme::similar()
         };
         let mut members = div()
             .flex()
@@ -4655,13 +4851,35 @@ impl LimniumApp {
                     cx.notify();
                 }))
                 .child(if keep {
-                    Self::chip("keep", theme::ok())
+                    div()
+                        .size(px(16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme::ok())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(glyph(Glyph::Check, theme::bg(), 10.))
                 } else {
-                    Self::chip("choose keep", theme::fg_muted())
+                    div()
+                        .size(px(16.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::border_hi())
+                        .bg(theme::bg())
                 })
                 .child(
                     div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if keep { theme::ok() } else { theme::fg_faint() })
+                        .child(if keep { "KEEP" } else { "CHOOSE KEEP" }),
+                )
+                .child(
+                    div()
                         .flex_grow()
+                        .min_w(px(0.))
                         .truncate()
                         .text_size(px(12.))
                         .text_color(theme::fg())
@@ -4669,9 +4887,9 @@ impl LimniumApp {
                 )
                 .child(
                     div()
+                        .font(tabular(FontWeight::MEDIUM))
                         .text_size(px(11.5))
-                        .text_color(theme::fg_muted())
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg_soft())
                         .child(fmt_bytes(member.size)),
                 )
                 .child(
@@ -4746,44 +4964,57 @@ impl LimniumApp {
                                     .child(duplicates_ui::cluster_heading(cluster)),
                             ),
                     )
-                    .child(Self::chip(
-                        &duplicates_ui::trust_badge(cluster),
-                        if cluster.auto_selectable {
-                            theme::ok()
-                        } else {
-                            theme::similar()
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(if cluster.auto_selectable {
+                                Self::chip(
+                                    &format!(
+                                        "reclaimable ≤ {}",
+                                        fmt_bytes(cluster.reclaimable_bytes)
+                                    ),
+                                    theme::ok(),
+                                )
+                            } else {
+                                Self::chip("never auto-selected — review only", theme::similar())
+                            })
+                            .child(Self::chip(&duplicates_ui::trust_badge(cluster), trust_tone)),
+                    ),
             )
-            .child(members)
-            .child(evidence)
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::fg_soft())
-                    .child(duplicates_ui::policy_line(cluster)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::fg_muted())
-                    .child(keep_label),
-            );
-        card = if cluster.auto_selectable {
-            card.child(Self::chip(
-                &format!(
-                    "reclaimable upper bound {}",
-                    fmt_bytes(cluster.reclaimable_bytes)
+            .child(members);
+        if !cluster.evidence.is_empty() {
+            card = card.child(evidence);
+        }
+        card.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme::fg_soft())
+                .child(duplicates_ui::policy_line(cluster)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(dot(
+                    if duplicates_ui::effective_keep(cluster, &self.duplicates_keeps).is_some() {
+                        theme::ok()
+                    } else {
+                        theme::fg_faint()
+                    },
+                    6.,
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::fg_muted())
+                        .child(keep_label),
                 ),
-                theme::ok(),
-            ))
-        } else {
-            card.child(Self::chip(
-                "never auto-selected — review only",
-                theme::similar(),
-            ))
-        };
-        card
+        )
     }
 
     fn duplicate_cleanup_preview(
@@ -4865,157 +5096,216 @@ impl LimniumApp {
         let offline = self.client.offline();
         let mut panel = Self::panel("Live duplicates & similarity scan");
         panel = panel.child(Self::hint(
-            "Scans live folders and/or vault snapshots: exact content-defined chunk matches, near-duplicate chunk overlap, and pure-Rust perceptual image similarity (PNG, JPEG, BMP, PNM). Only exact duplicates are auto-selectable; similar clusters always require review (Trust law). Exact-only cleanup plans move files to Trash only after explicit plan-id confirmation; undo restores the pre-cleanup vault snapshot.".to_string(),
+            "Scans live folders and/or vault snapshots: exact content-defined chunk matches, near-duplicate chunk overlap, and pure-Rust perceptual image similarity (PNG, JPEG, BMP, PNM). Only exact duplicates are auto-selectable; similar clusters always require review (Trust law).".to_string(),
         ));
         if offline {
-            panel = panel.child(Self::hint(
-                "Sample data — connect limniumd to scan for duplicates and similarity clusters."
-                    .to_string(),
+            panel = panel.child(notice(
+                theme::warn(),
+                Glyph::Info,
+                "Sample data — connect limniumd to scan for duplicates and similarity clusters.",
             ));
         }
         panel = panel.child(
             div()
                 .flex()
-                .flex_wrap()
-                .items_end()
+                .flex_col()
                 .gap_2()
-                .child(self.duplicates_input_field(cx, "dups-paths", DuplicatesField::Paths, 340.0))
-                .child(Self::button(
-                    cx,
-                    "dups-scan-run",
-                    "Scan",
-                    theme::accent(),
-                    theme::bg(),
-                    |this, _, _, cx| {
-                        this.submit_duplicates_scan();
-                        cx.notify();
-                    },
-                ))
-                .child(Self::button(
-                    cx,
-                    "dups-scan-pick",
-                    "Choose Folders…",
-                    theme::muted(),
-                    theme::fg(),
-                    |_this, _, _, cx| {
-                        Self::pick_duplicates_folder(cx);
-                    },
-                )),
+                .rounded_lg()
+                .p_3()
+                .bg(dim(theme::bg(), 0.35))
+                .border_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_end()
+                        .gap_2()
+                        .child(self.duplicates_input_field(
+                            cx,
+                            "dups-paths",
+                            DuplicatesField::Paths,
+                            340.0,
+                        ))
+                        .child(Self::button(
+                            cx,
+                            "dups-scan-run",
+                            "Scan",
+                            theme::accent(),
+                            theme::bg(),
+                            |this, _, _, cx| {
+                                this.submit_duplicates_scan();
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::button(
+                            cx,
+                            "dups-scan-pick",
+                            "Choose Folders…",
+                            theme::muted(),
+                            theme::fg(),
+                            |_this, _, _, cx| {
+                                Self::pick_duplicates_folder(cx);
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(Self::toggle_pill(
+                            cx,
+                            "dups-from-snapshots",
+                            "From snapshots",
+                            self.duplicates_form.from_snapshots,
+                            |this, _, _, cx| {
+                                this.duplicates_form.from_snapshots =
+                                    !this.duplicates_form.from_snapshots;
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::toggle_pill(
+                            cx,
+                            "dups-include-snapshots",
+                            "Include snapshots",
+                            self.duplicates_form.include_snapshots,
+                            |this, _, _, cx| {
+                                this.duplicates_form.include_snapshots =
+                                    !this.duplicates_form.include_snapshots;
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::toggle_pill(
+                            cx,
+                            "dups-perceptual",
+                            "Perceptual images",
+                            self.duplicates_form.perceptual,
+                            |this, _, _, cx| {
+                                this.duplicates_form.perceptual = !this.duplicates_form.perceptual;
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::toggle_pill(
+                            cx,
+                            "dups-only-exact",
+                            "Only exact",
+                            self.duplicates_form.only_exact,
+                            |this, _, _, cx| {
+                                this.duplicates_form.only_exact = !this.duplicates_form.only_exact;
+                                cx.notify();
+                            },
+                        ))
+                        .child(Self::toggle_pill(
+                            cx,
+                            "dups-filters-toggle",
+                            "Filters",
+                            self.duplicates_filters_open,
+                            |this, _, _, cx| {
+                                this.duplicates_filters_open = !this.duplicates_filters_open;
+                                cx.notify();
+                            },
+                        )),
+                ),
         );
-        let toggles = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(Self::toggle_pill(
-                cx,
-                "dups-from-snapshots",
-                "From snapshots",
-                self.duplicates_form.from_snapshots,
-                |this, _, _, cx| {
-                    this.duplicates_form.from_snapshots = !this.duplicates_form.from_snapshots;
-                    cx.notify();
-                },
-            ))
-            .child(Self::toggle_pill(
-                cx,
-                "dups-include-snapshots",
-                "Include snapshots",
-                self.duplicates_form.include_snapshots,
-                |this, _, _, cx| {
-                    this.duplicates_form.include_snapshots =
-                        !this.duplicates_form.include_snapshots;
-                    cx.notify();
-                },
-            ))
-            .child(Self::toggle_pill(
-                cx,
-                "dups-perceptual",
-                "Perceptual images",
-                self.duplicates_form.perceptual,
-                |this, _, _, cx| {
-                    this.duplicates_form.perceptual = !this.duplicates_form.perceptual;
-                    cx.notify();
-                },
-            ))
-            .child(Self::toggle_pill(
-                cx,
-                "dups-only-exact",
-                "Only exact",
-                self.duplicates_form.only_exact,
-                |this, _, _, cx| {
-                    this.duplicates_form.only_exact = !this.duplicates_form.only_exact;
-                    cx.notify();
-                },
-            ));
-        panel = panel.child(toggles);
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_end()
-                .gap_2()
-                .child(self.duplicates_input_field(cx, "dups-seqs", DuplicatesField::Seqs, 130.0))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-min-size",
-                    DuplicatesField::MinSize,
-                    100.0,
-                ))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-max-size",
-                    DuplicatesField::MaxSize,
-                    100.0,
-                ))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-extensions",
-                    DuplicatesField::Extensions,
-                    160.0,
-                ))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-min-jaccard",
-                    DuplicatesField::MinJaccard,
-                    90.0,
-                ))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-perceptual-distance",
-                    DuplicatesField::PerceptualDistance,
-                    100.0,
-                ))
-                .child(self.duplicates_input_field(
-                    cx,
-                    "dups-max-files",
-                    DuplicatesField::MaxFiles,
-                    110.0,
-                )),
-        );
-        panel = panel.child(Self::hint(
-            "Snapshot inclusion: From snapshots scans vault history instead of live paths; Include snapshots adds vault files to live paths; snapshot ids narrow the snapshot set. Enter runs the scan · Esc clears.".to_string(),
-        ));
-        if let Some(error) = self.duplicates_error.clone() {
+        if self.duplicates_filters_open {
             panel = panel.child(
                 div()
-                    .text_size(px(12.5))
-                    .text_color(theme::danger())
-                    .child(format!("Duplicates scan failed: {error}")),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_lg()
+                    .p_3()
+                    .bg(dim(theme::bg(), 0.25))
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-seqs",
+                                DuplicatesField::Seqs,
+                                130.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-min-size",
+                                DuplicatesField::MinSize,
+                                100.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-max-size",
+                                DuplicatesField::MaxSize,
+                                100.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-extensions",
+                                DuplicatesField::Extensions,
+                                160.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-min-jaccard",
+                                DuplicatesField::MinJaccard,
+                                90.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-perceptual-distance",
+                                DuplicatesField::PerceptualDistance,
+                                100.0,
+                            ))
+                            .child(self.duplicates_input_field(
+                                cx,
+                                "dups-max-files",
+                                DuplicatesField::MaxFiles,
+                                110.0,
+                            )),
+                    )
+                    .child(Self::hint(
+                        "Snapshot inclusion: From snapshots scans vault history instead of live paths; Include snapshots adds vault files to live paths; snapshot ids narrow the snapshot set. Enter runs the scan · Esc clears.".to_string(),
+                    )),
             );
+        }
+        if let Some(error) = self.duplicates_error.clone() {
+            panel = panel.child(notice(
+                theme::danger(),
+                Glyph::Alert,
+                format!("Duplicates scan failed: {error}"),
+            ));
         }
         if let Some(report) = self.duplicates_report.clone() {
             panel = panel.child(
                 div()
-                    .text_size(px(12.5))
-                    .text_color(theme::fg_soft())
-                    .child(duplicates_ui::report_headline(&report)),
-            );
-            panel = panel.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::fg_muted())
-                    .child(duplicates_ui::report_counters_line(&report)),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded_lg()
+                    .px_4()
+                    .py_3()
+                    .bg(dim(theme::accent(), 0.07))
+                    .border_1()
+                    .border_color(dim(theme::accent(), 0.28))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg())
+                            .child(duplicates_ui::report_headline(&report)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::fg_muted())
+                            .child(duplicates_ui::report_counters_line(&report)),
+                    ),
             );
             if !report.errors.is_empty() {
                 let lines: Vec<String> = report
@@ -5030,14 +5320,23 @@ impl LimniumApp {
             let near = report.near_clusters.clone();
             let perceptual = report.perceptual_clusters.clone();
             panel = panel.child(self.duplicate_section(
-                "EXACT DUPLICATES — AUTO-SELECTABLE",
+                "EXACT DUPLICATES",
+                "Auto-selectable · exact content match",
+                theme::exact(),
                 &exact,
                 cx,
             ));
-            panel =
-                panel.child(self.duplicate_section("NEAR DUPLICATES — REVIEW REQUIRED", &near, cx));
             panel = panel.child(self.duplicate_section(
-                "PERCEPTUAL SIMILARITY — REVIEW REQUIRED",
+                "NEAR DUPLICATES",
+                "Review required · chunk overlap",
+                theme::similar(),
+                &near,
+                cx,
+            ));
+            panel = panel.child(self.duplicate_section(
+                "PERCEPTUAL SIMILARITY",
+                "Review required · perceptual image similarity",
+                theme::accent(),
                 &perceptual,
                 cx,
             ));
@@ -5046,8 +5345,17 @@ impl LimniumApp {
             if self.duplicates_cleanup.has_state() {
                 panel = panel.child(self.cleanup_flow_panel(CleanupWhich::Duplicates, cx));
             }
+        } else {
+            panel = panel.child(empty_card(
+                Glyph::Review,
+                "No duplicates scan yet",
+                "Choose one or more folders (or snapshot ids) above and press Scan. Results split into exact, near, and perceptual tiers — exact is auto-selectable, the rest always needs review.",
+            ));
         }
         panel.child(Self::hint(
+            "Only exact duplicates are ever selected; near/perceptual clusters and snapshot copies stay untouched. Building a plan touches nothing; moving files to Trash requires confirming the exact plan id, and undo restores the pre-cleanup vault snapshot.".to_string(),
+        ))
+        .child(Self::hint(
             "CLI twin: limnium duplicates cleanup --path <dir> --policy newest-wins --out plan.json, then limnium reclaim execute --plan plan.json --confirm <plan_id> (moves to Trash), with limnium reclaim undo --plan plan.json --to <dir>. Files are never deleted; undo restores from the vault snapshot.".to_string(),
         ))
     }
@@ -6264,12 +6572,37 @@ impl LimniumApp {
                 .filter(|cluster| !self.decisions.contains_key(&cluster.id))
                 .count()
         };
+        let storage_line = if status.stored_bytes > 0 {
+            format!("{} stored", fmt_bytes(status.stored_bytes))
+        } else if status.online() {
+            "No snapshot yet".to_string()
+        } else {
+            "Connect limniumd".to_string()
+        };
 
         let mut nav = div().flex().flex_col().gap_1();
         for i in 0..Screen::ALL.len() {
             let screen = Screen::ALL[i];
             let selected = self.screen == screen;
             let focus = self.nav_focus[i].clone();
+            let heading = match i {
+                0 => Some("PROTECT"),
+                4 => Some("REVIEW & INSIGHT"),
+                7 => Some("SYSTEM"),
+                _ => None,
+            };
+            if let Some(heading) = heading {
+                nav = nav.child(
+                    div()
+                        .px_3()
+                        .pt(if i == 0 { px(2.) } else { px(12.) })
+                        .pb(px(3.))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::fg_faint())
+                        .child(heading),
+                );
+            }
             let mut row = div()
                 .id(nav_id(screen))
                 .track_focus(&focus)
@@ -6312,6 +6645,20 @@ impl LimniumApp {
                     this.navigate(screen, window);
                     cx.notify();
                 }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(9.))
+                        .bottom(px(9.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(if selected {
+                            theme::accent()
+                        } else {
+                            dim(theme::accent(), 0.0)
+                        }),
+                )
                 .child(glyph(
                     nav_glyph(screen),
                     if selected {
@@ -6331,6 +6678,22 @@ impl LimniumApp {
             if screen == Screen::Review && undecided > 0 {
                 row = row.child(Self::chip(&undecided.to_string(), theme::similar()));
             }
+            let shortcut_hint = if cfg!(target_os = "macos") {
+                format!("⌘{}", i + 1)
+            } else {
+                format!("Ctrl+{}", i + 1)
+            };
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_size(px(9.5))
+                    .text_color(if selected {
+                        theme::fg_muted()
+                    } else {
+                        theme::fg_faint()
+                    })
+                    .child(shortcut_hint),
+            );
             nav = nav.child(row);
         }
 
@@ -6376,22 +6739,7 @@ impl LimniumApp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .pt_2()
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::fg_faint())
-                                    .child(self.text(i18n_keys::APP_WORKSPACE)),
-                            )
-                            .child(nav),
-                    ),
+                    .child(div().flex().flex_col().pt_1().child(nav)),
             )
             .child(
                 div()
@@ -6414,10 +6762,11 @@ impl LimniumApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(glyph(Glyph::Shield, theme::accent(), 14.))
+                                    .child(icon_badge(Glyph::Shield, theme::accent(), 26.))
                                     .child(
                                         div()
                                             .flex_grow()
+                                            .truncate()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::fg())
@@ -6433,6 +6782,7 @@ impl LimniumApp {
                                     .child(
                                         div()
                                             .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme::fg_muted())
                                             .child(state_label.to_string()),
                                     )
@@ -6441,6 +6791,23 @@ impl LimniumApp {
                                             .text_size(px(10.))
                                             .text_color(theme::fg_faint())
                                             .child(self.text(i18n_keys::APP_LOCAL_VAULT)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .px_2()
+                                    .py(px(4.))
+                                    .bg(dim(theme::bg(), 0.55))
+                                    .child(dot(theme::accent(), 5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::fg_muted())
+                                            .child(storage_line),
                                     ),
                             ),
                     )
@@ -6679,12 +7046,11 @@ impl LimniumApp {
         ));
         panel = panel.child(actions);
         if let Some(error) = self.drill_error.clone() {
-            panel = panel.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::danger())
-                    .child(format!("Restore drill: {error}")),
-            );
+            panel = panel.child(notice(
+                theme::danger(),
+                Glyph::Alert,
+                format!("Restore drill: {error}"),
+            ));
         }
         if let Some(report) = self.drill_report.clone() {
             panel = panel.child(Self::hint(format!(
@@ -7182,16 +7548,21 @@ impl LimniumApp {
             "Source is a path prefix or glob · tag is exact · snapshot range is inclusive sequence numbers · limit defaults to 100 · Enter runs the search · Esc clears · ⌘F focuses (Ctrl+F elsewhere).".to_string(),
         ));
         if let Some(error) = self.search_error.clone() {
-            panel = panel.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::danger())
-                    .child(format!("Search failed: {error}")),
-            );
+            panel = panel.child(notice(
+                theme::danger(),
+                Glyph::Alert,
+                format!("Search failed: {error}"),
+            ));
         }
         if let Some(report) = self.search_report.clone() {
             panel = panel.child(self.render_search_results(&report, cx));
             panel = panel.child(self.render_search_detail(cx));
+        } else if self.search_error.is_none() {
+            panel = panel.child(empty_card(
+                Glyph::Timeline,
+                "Search every snapshot",
+                "Type a filename or path above and press Search, or pick a file from the results to see its full revision history.",
+            ));
         }
         panel
     }
@@ -7662,12 +8033,18 @@ impl LimniumApp {
         let ratio = reduction_ratio(status.logical_bytes, status.stored_bytes);
         let snapshots = self.client.snapshots().len();
         let coverage = status.scrub_coverage.clamp(0.0, 1.0);
+        let saved_bytes = status.logical_bytes.saturating_sub(status.stored_bytes);
+        let stored_fraction = if status.logical_bytes > 0 {
+            (status.stored_bytes as f64 / status.logical_bytes as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
 
-        let hero = div()
+        let mut hero = div()
             .relative()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_4()
             .w_full()
             .rounded_xl()
             .p(px(26.))
@@ -7682,7 +8059,7 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(glyph(Glyph::Shield, theme::accent(), 15.))
+                    .child(icon_badge(Glyph::Shield, theme::accent(), 26.))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -7751,8 +8128,8 @@ impl LimniumApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(42.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font(tabular(FontWeight::BOLD))
+                                    .text_size(px(theme::TEXT_HERO))
                                     .text_color(theme::accent())
                                     .child(format!("{ratio:.1}×")),
                             )
@@ -7765,6 +8142,61 @@ impl LimniumApp {
                             ),
                     ),
             );
+        // Reduction bar: stored bytes against the logical bytes saved by
+        // dedup + compression (P2 — the one number that matters, drawn).
+        if status.logical_bytes > 0 && status.stored_bytes > 0 {
+            hero = hero
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(8.))
+                        .rounded_full()
+                        .bg(dim(theme::accent(), 0.14))
+                        .overflow_hidden()
+                        .flex()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(stored_fraction))
+                                .bg(accent_gradient()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(dot(theme::accent(), 6.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::fg_muted())
+                                        .child(format!(
+                                            "{} stored",
+                                            fmt_bytes(status.stored_bytes)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(dot(dim(theme::accent(), 0.35), 6.))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::fg_muted())
+                                        .child(format!("{} deduplicated", fmt_bytes(saved_bytes))),
+                                ),
+                        ),
+                );
+        }
 
         let rpo_value = if status.backup_in_progress {
             self.text(i18n_keys::OVERVIEW_RPO_BACKING_UP).to_string()
@@ -7776,13 +8208,27 @@ impl LimniumApp {
                 &[("rpo", &rpo_literal(status.rpo_secs))],
             )
         };
-        let rpo_card = Self::stat_card(
+        let mut rpo_card = Self::stat_card(
             self.text(i18n_keys::OVERVIEW_RPO_SCHEDULE),
             Glyph::Clock,
             dot_color,
             rpo_value,
             sentence.clone(),
         );
+        if status.rpo_secs > 0 && !status.backup_in_progress {
+            let elapsed = ((status.rpo_secs.saturating_sub(status.next_snapshot_secs)) as f64
+                / status.rpo_secs as f64)
+                .clamp(0.0, 1.0) as f32;
+            rpo_card = rpo_card.child(meter(elapsed, dot_color)).child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::fg_faint())
+                    .child(format!(
+                        "next snapshot in {} m",
+                        status.next_snapshot_secs / 60
+                    )),
+            );
+        }
 
         let mut health_card = Self::stat_card(
             self.text(i18n_keys::OVERVIEW_VAULT_HEALTH),
@@ -7798,7 +8244,7 @@ impl LimniumApp {
             ),
         );
         health_card = health_card
-            .child(progress_bar(220., coverage as f32, theme::ok()))
+            .child(meter(coverage as f32, theme::ok()))
             .child(div().flex().items_center().gap_2().child(Self::chip(
                 if status.redundancy_ok {
                     self.text(i18n_keys::OVERVIEW_REDUNDANCY_OK)
@@ -7826,13 +8272,141 @@ impl LimniumApp {
             ),
         );
 
+        // Health checks: the vault's protection posture in four rows.
+        let drill_summary = match &self.drill_report {
+            Some(report) if report.passed => {
+                format!("PASS · {}", fmt_timestamp(report.finished_ms))
+            }
+            Some(report) => format!("FAIL · {}", fmt_timestamp(report.finished_ms)),
+            None => "Not run yet".to_string(),
+        };
+        let drill_tone = match &self.drill_report {
+            Some(report) if report.passed => theme::ok(),
+            Some(_) => theme::danger(),
+            None => theme::fg_muted(),
+        };
+        let checks = Self::panel("Health checks")
+            .child(Self::hint(
+                "A quick read on the vault's protection posture.".to_string(),
+            ))
+            .child(Self::health_row(
+                "Scrub coverage",
+                &format!("{:.0}% of bytes verified", coverage * 100.0),
+                if coverage >= 0.99 {
+                    theme::ok()
+                } else if coverage >= 0.9 {
+                    theme::warn()
+                } else {
+                    theme::danger()
+                },
+                Some(coverage as f32),
+            ))
+            .child(Self::health_row(
+                "Last audit",
+                &format!("{} h ago", status.audit_hours_ago),
+                if status.audit_hours_ago <= 24 {
+                    theme::ok()
+                } else {
+                    theme::warn()
+                },
+                None,
+            ))
+            .child(Self::health_row(
+                "Redundancy (3-2-1)",
+                if status.redundancy_ok {
+                    "Satisfied"
+                } else {
+                    "Incomplete — add a copy"
+                },
+                if status.redundancy_ok {
+                    theme::ok()
+                } else {
+                    theme::warn()
+                },
+                None,
+            ))
+            .child(Self::health_row(
+                "Restore drill",
+                &drill_summary,
+                drill_tone,
+                None,
+            ));
+
+        // Recent alerts: the alert center's four newest entries, honestly
+        // empty when the daemon has recorded none.
+        let alerts = self.client.notifications().alerts;
+        let mut alert_rows = div().flex().flex_col().gap_2();
+        if alerts.is_empty() {
+            alert_rows = alert_rows.child(notice(
+                if self.client.offline() {
+                    theme::fg_muted()
+                } else {
+                    theme::ok()
+                },
+                Glyph::Shield,
+                if self.client.offline() {
+                    "Sample data — connect limniumd to see live alerts for this vault."
+                } else {
+                    "No alerts — your vault is quiet."
+                },
+            ));
+        } else {
+            for alert in alerts.iter().rev().take(4) {
+                let tone = alert_tone(alert.kind);
+                alert_rows = alert_rows.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_lg()
+                        .px_3()
+                        .py_2()
+                        .bg(dim(theme::bg(), 0.35))
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(dot(tone, 7.))
+                        .child(Self::chip(alert.kind.title(), tone))
+                        .child(
+                            div()
+                                .flex_grow()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(theme::fg_soft())
+                                .child(alert.message.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(theme::fg_faint())
+                                .child(fmt_short_timestamp(alert.ts_ms)),
+                        ),
+                );
+            }
+        }
+        let alert_panel = Self::panel("Recent alerts")
+            .child(Self::hint(
+                "Native notifications and webhooks are configured in Settings → Alerts."
+                    .to_string(),
+            ))
+            .child(alert_rows);
+
         let mut root = div().flex().flex_col().gap_4().child(hero).child(
             div()
                 .flex()
+                .items_start()
                 .gap_4()
                 .child(rpo_card)
                 .child(health_card)
                 .child(storage_card),
+        );
+        root = root.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(checks)
+                .child(alert_panel),
         );
 
         if status.backup_in_progress {
@@ -7845,6 +8419,46 @@ impl LimniumApp {
             self.locale,
         ));
         root.child(self.render_drill_panel(cx))
+    }
+
+    /// One row of the Overview health checks: tone dot, label, value and
+    /// an optional inline meter.
+    fn health_row(label: &str, detail: &str, tone: Rgba, fraction: Option<f32>) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .px_3()
+            .py_2()
+            .bg(dim(theme::bg(), 0.35))
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 7.))
+                    .child(
+                        div()
+                            .flex_grow()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::fg())
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::fg_muted())
+                            .child(detail.to_string()),
+                    ),
+            );
+        if let Some(fraction) = fraction {
+            row = row.child(meter(fraction, tone));
+        }
+        row
     }
 
     fn stat_card(title: &str, icon_kind: Glyph, tone: Rgba, value: String, sub: String) -> Div {
@@ -7864,19 +8478,10 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(icon_badge(icon_kind, tone, 28.))
                     .child(
                         div()
-                            .size(px(28.))
-                            .rounded_lg()
-                            .bg(dim(tone, 0.16))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(glyph(icon_kind, tone, 15.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
+                            .text_size(px(theme::TEXT_MICRO))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::fg_muted())
                             .child(title.to_string()),
@@ -7884,8 +8489,8 @@ impl LimniumApp {
             )
             .child(
                 div()
+                    .font(tabular(FontWeight::SEMIBOLD))
                     .text_size(px(22.))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::fg())
                     .child(value),
             )
@@ -8042,9 +8647,9 @@ impl LimniumApp {
     fn render_timeline(&mut self, cx: &mut Context<Self>) -> Div {
         let file_path = self.timeline_file_path();
         let chart = if self.tl_file_mode {
-            self.timeline_chart_versions(file_path.as_deref())
+            self.timeline_chart_versions(file_path.as_deref(), cx)
         } else {
-            self.timeline_chart_snapshots()
+            self.timeline_chart_snapshots(cx)
         };
         let file_label = match &file_path {
             Some(path) => format!("This file: {}", path.rsplit('/').next().unwrap_or(path)),
@@ -8063,34 +8668,39 @@ impl LimniumApp {
                 .flex()
                 .items_center()
                 .justify_between()
+                .child(Self::segmented_group(vec![
+                    Self::mode_button(
+                        cx,
+                        "tl-all",
+                        "All files",
+                        !self.tl_file_mode,
+                        ModePane::Timeline,
+                        false,
+                    )
+                    .into_any_element(),
+                    Self::mode_button(
+                        cx,
+                        "tl-file",
+                        &file_label,
+                        self.tl_file_mode,
+                        ModePane::Timeline,
+                        true,
+                    )
+                    .into_any_element(),
+                ]))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(Self::mode_button(
-                            cx,
-                            "tl-all",
-                            "All files",
-                            !self.tl_file_mode,
-                            ModePane::Timeline,
-                            false,
+                        .child(Self::chip_dot(
+                            if self.tl_file_mode {
+                                "revisions"
+                            } else {
+                                "snapshots"
+                            },
+                            theme::accent(),
                         ))
-                        .child(Self::mode_button(
-                            cx,
-                            "tl-file",
-                            &file_label,
-                            self.tl_file_mode,
-                            ModePane::Timeline,
-                            true,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(dot(theme::accent(), 6.))
                         .child(
                             div()
                                 .text_size(px(11.5))
@@ -8105,37 +8715,129 @@ impl LimniumApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn timeline_chart_snapshots(&mut self) -> Div {
+    fn timeline_chart_snapshots(&mut self, cx: &mut Context<Self>) -> Div {
         let snapshots = self.client.snapshots();
         let times: Vec<u64> = snapshots.iter().map(|s| s.created_ms).collect();
-        let xs = timeline_layout(&times, 820.0, 28.0);
         let max_new = snapshots
             .iter()
             .map(|s| s.new_drops)
             .max()
             .unwrap_or(1)
             .max(1);
-        let mut chart = div().relative().w_full().h(px(230.));
-        for frac in [0.22_f32, 0.46, 0.70, 0.94] {
-            chart = chart.child(
+        let points: Vec<TimelinePoint> = snapshots
+            .iter()
+            .map(|snap| TimelinePoint {
+                time_ms: snap.created_ms,
+                weight: ((snap.new_drops as f64) / (max_new as f64))
+                    .sqrt()
+                    .clamp(0.0, 1.0) as f32,
+                changed: true,
+            })
+            .collect();
+        let selected = self.tl_selected;
+        let hover = self.timeline_hover;
+        let paint_points = points.clone();
+        let bounds_paint = Rc::clone(&self.timeline_bounds);
+        let bounds_move = Rc::clone(&self.timeline_bounds);
+        let bounds_click = Rc::clone(&self.timeline_bounds);
+        let times_move = times.clone();
+        let times_click = times.clone();
+        let canvas = gpui::canvas(
+            move |bounds, _, _| {
+                *bounds_paint.borrow_mut() = Some(bounds);
+            },
+            move |bounds, (), window, _cx| {
+                paint_timeline(window, bounds, &paint_points, selected, hover);
+            },
+        )
+        .size_full();
+
+        let readout = if let Some(snap) = hover.and_then(|i| snapshots.get(i)) {
+            format!(
+                "{} · +{} new drops · {} files",
+                fmt_short_timestamp(snap.created_ms),
+                snap.new_drops,
+                fmt_count(snap.regular_files)
+            )
+        } else if let Some(snap) = selected.and_then(|i| snapshots.get(i)) {
+            format!(
+                "selected {} · snapshot #{}",
+                fmt_short_timestamp(snap.created_ms),
+                snap.seq
+            )
+        } else if snapshots.is_empty() {
+            "No snapshots yet".to_string()
+        } else {
+            "Hover a dot to inspect · click to select".to_string()
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(Self::section_label("Snapshot history"))
+            .child(
                 div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(230.0 * frac))
-                    .h(px(1.))
-                    .bg(dim(theme::border(), 0.45)),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::fg_muted())
+                            .child(readout),
+                    )
+                    .child(Self::step_button(
+                        cx,
+                        "tl-prev",
+                        Glyph::ChevronLeft,
+                        -1,
+                        snapshots.len(),
+                    ))
+                    .child(Self::step_button(
+                        cx,
+                        "tl-next",
+                        Glyph::ChevronRight,
+                        1,
+                        snapshots.len(),
+                    )),
             );
-        }
-        chart = chart.child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(22.))
-                .h(px(1.))
-                .bg(theme::border_hi()),
-        );
+
+        let mut chart = div()
+            .id("tl-chart-snapshots")
+            .relative()
+            .w_full()
+            .h(px(crate::widgets::TIMELINE_HEIGHT))
+            .child(canvas)
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let Some(bounds) = *bounds_move.borrow() else {
+                    return;
+                };
+                let width = f64::from(bounds.size.width);
+                let x = f64::from(ev.position.x - bounds.origin.x);
+                let hit = timeline_hit(&times_move, width, x);
+                if this.timeline_hover != hit {
+                    this.timeline_hover = hit;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.timeline_hover.is_some() {
+                    this.timeline_hover = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(bounds) = *bounds_click.borrow() else {
+                    return;
+                };
+                let width = f64::from(bounds.size.width);
+                let x = f64::from(ev.position().x - bounds.origin.x);
+                if let Some(index) = timeline_hit(&times_click, width, x) {
+                    this.tl_selected = Some(index);
+                    cx.notify();
+                }
+            }));
         if snapshots.is_empty() {
             chart = chart.child(empty_state(
                 Glyph::Timeline,
@@ -8143,46 +8845,19 @@ impl LimniumApp {
                 "Back up a source and its history will appear here",
             ));
         }
-        for (i, x) in xs.iter().enumerate() {
-            let snap = &snapshots[i];
-            let t = ((snap.new_drops as f64) / (max_new as f64).max(1.0)).powf(0.4) as f32;
-            let d = 12.0 + t * 18.0;
-            let y = 26.0 + t * 140.0;
-            let selected = self.tl_selected == Some(i);
-            let stem_h = (y + d / 2.0 - 22.0).max(0.0);
-            chart = chart.child(
-                div()
-                    .absolute()
-                    .left(px(*x as f32 - 1.0))
-                    .bottom(px(22.))
-                    .w(px(2.))
-                    .h(px(stem_h))
-                    .bg(if selected {
-                        theme::accent()
-                    } else {
-                        dim(theme::accent(), 0.28)
-                    }),
-            );
-            let mut dot_view = div()
-                .id(("tl-dot", i))
-                .cursor_pointer()
-                .absolute()
-                .left(px(*x as f32 - d / 2.0))
-                .bottom(px(y))
-                .size(px(d))
-                .rounded_full()
-                .bg(if selected {
-                    theme::accent()
-                } else {
-                    dim(theme::accent(), 0.78)
-                })
-                .border_1()
-                .border_color(dim(theme::accent(), 0.55));
-            if selected {
-                dot_view = dot_view.border_2().border_color(theme::fg());
-            }
-            chart = chart.child(dot_view);
-        }
+        let oldest = snapshots.iter().map(|s| s.created_ms).min();
+        let newest = snapshots.iter().map(|s| s.created_ms).max();
+        let axis = match (oldest, newest) {
+            (Some(oldest), Some(newest)) if snapshots.len() > 1 => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(22.))
+                .child(axis_label(&format!("oldest · {}", fmt_day_label(oldest))))
+                .child(axis_label(&format!("{} snapshots", snapshots.len())))
+                .child(axis_label(&format!("newest · {}", fmt_day_label(newest)))),
+            _ => div(),
+        };
         div()
             .flex()
             .flex_col()
@@ -8194,48 +8869,136 @@ impl LimniumApp {
             .border_1()
             .border_color(theme::border())
             .shadow_sm()
+            .child(header)
+            .child(chart)
+            .child(axis)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn timeline_chart_versions(&mut self, path: Option<&str>, cx: &mut Context<Self>) -> Div {
+        let versions = path.map_or_else(Vec::new, |path| self.client.file_versions(path));
+        let times: Vec<u64> = versions.iter().map(|v| v.at_ms).collect();
+        let max_size = versions.iter().map(|v| v.size).max().unwrap_or(1).max(1);
+        let points: Vec<TimelinePoint> = versions
+            .iter()
+            .map(|v| TimelinePoint {
+                time_ms: v.at_ms,
+                weight: ((v.size as f64) / (max_size as f64)).sqrt().clamp(0.0, 1.0) as f32,
+                changed: v.delta_bytes > 0,
+            })
+            .collect();
+        let selected = self.tl_selected;
+        let hover = self.timeline_hover;
+        let paint_points = points.clone();
+        let bounds_paint = Rc::clone(&self.timeline_bounds);
+        let bounds_move = Rc::clone(&self.timeline_bounds);
+        let bounds_click = Rc::clone(&self.timeline_bounds);
+        let times_move = times.clone();
+        let times_click = times.clone();
+        let canvas = gpui::canvas(
+            move |bounds, _, _| {
+                *bounds_paint.borrow_mut() = Some(bounds);
+            },
+            move |bounds, (), window, _cx| {
+                paint_timeline(window, bounds, &paint_points, selected, hover);
+            },
+        )
+        .size_full();
+
+        let version_readout = |index: usize| -> Option<String> {
+            let version = versions.get(index)?;
+            let delta = if version.delta_bytes > 0 {
+                format!("+{}", fmt_bytes(version.delta_bytes as u64))
+            } else {
+                "carried forward".to_string()
+            };
+            Some(format!(
+                "{} · {} · {}",
+                fmt_short_timestamp(version.at_ms),
+                fmt_bytes(version.size),
+                delta
+            ))
+        };
+        let readout = if let Some(text) = hover.and_then(version_readout) {
+            text
+        } else if let Some(text) = selected.and_then(version_readout) {
+            format!("selected {text}")
+        } else if versions.is_empty() {
+            "No versions recorded".to_string()
+        } else {
+            "Hover a dot to inspect · click to select".to_string()
+        };
+        let title = path
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or("Select a file");
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(Self::section_label(&format!("File history · {title}")))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(Self::section_label("Snapshot history"))
+                    .gap_2()
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(theme::fg_faint())
-                            .child(format!("{} snapshots", snapshots.len())),
-                    ),
-            )
-            .child(chart)
-    }
-
-    fn timeline_chart_versions(&mut self, path: Option<&str>) -> Div {
-        let versions = path.map_or_else(Vec::new, |path| self.client.file_versions(path));
-        let times: Vec<u64> = versions.iter().map(|v| v.at_ms).collect();
-        let xs = timeline_layout(&times, 820.0, 28.0);
-        let max_size = versions.iter().map(|v| v.size).max().unwrap_or(1).max(1);
-        let mut chart = div().relative().w_full().h(px(230.));
-        for frac in [0.22_f32, 0.46, 0.70, 0.94] {
-            chart = chart.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(230.0 * frac))
-                    .h(px(1.))
-                    .bg(dim(theme::border(), 0.45)),
+                            .text_color(theme::fg_muted())
+                            .child(readout),
+                    )
+                    .child(Self::step_button(
+                        cx,
+                        "tlv-prev",
+                        Glyph::ChevronLeft,
+                        -1,
+                        versions.len(),
+                    ))
+                    .child(Self::step_button(
+                        cx,
+                        "tlv-next",
+                        Glyph::ChevronRight,
+                        1,
+                        versions.len(),
+                    )),
             );
-        }
-        chart = chart.child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(22.))
-                .h(px(1.))
-                .bg(theme::border_hi()),
-        );
+
+        let mut chart = div()
+            .id("tl-chart-versions")
+            .relative()
+            .w_full()
+            .h(px(crate::widgets::TIMELINE_HEIGHT))
+            .child(canvas)
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let Some(bounds) = *bounds_move.borrow() else {
+                    return;
+                };
+                let width = f64::from(bounds.size.width);
+                let x = f64::from(ev.position.x - bounds.origin.x);
+                let hit = timeline_hit(&times_move, width, x);
+                if this.timeline_hover != hit {
+                    this.timeline_hover = hit;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.timeline_hover.is_some() {
+                    this.timeline_hover = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(bounds) = *bounds_click.borrow() else {
+                    return;
+                };
+                let width = f64::from(bounds.size.width);
+                let x = f64::from(ev.position().x - bounds.origin.x);
+                if let Some(index) = timeline_hit(&times_click, width, x) {
+                    this.tl_selected = Some(index);
+                    cx.notify();
+                }
+            }));
         if versions.is_empty() {
             chart = chart.child(empty_state(
                 Glyph::Timeline,
@@ -8243,49 +9006,19 @@ impl LimniumApp {
                 "Pick a file with history to see its revisions",
             ));
         }
-        for (i, x) in xs.iter().enumerate() {
-            let v = &versions[i];
-            let changed = v.delta_bytes > 0;
-            let t = ((v.size as f64) / (max_size as f64).max(1.0)).sqrt() as f32;
-            let stem_h = 34.0 + t * 120.0;
-            let selected = self.tl_selected == Some(i);
-            let color = if changed {
-                theme::accent()
-            } else {
-                theme::fg_muted()
-            };
-            chart = chart.child(
-                div()
-                    .absolute()
-                    .left(px(*x as f32 - 1.0))
-                    .bottom(px(22.))
-                    .w(px(2.))
-                    .h(px(stem_h))
-                    .bg(if selected { color } else { dim(color, 0.32) }),
-            );
-            let mut dot_view = div()
-                .id(("tlv-dot", i))
-                .cursor_pointer()
-                .absolute()
-                .left(px(*x as f32 - 5.0))
-                .bottom(px(22.0 + stem_h - 5.0))
-                .size(px(10.))
-                .rounded_full()
-                .bg(if changed {
-                    theme::accent()
-                } else {
-                    dim(theme::fg_muted(), 0.8)
-                })
-                .border_1()
-                .border_color(dim(color, 0.6));
-            if selected {
-                dot_view = dot_view.border_2().border_color(theme::fg());
-            }
-            chart = chart.child(dot_view);
-        }
-        let title = path
-            .and_then(|p| p.rsplit('/').next())
-            .unwrap_or("Select a file");
+        let oldest = versions.iter().map(|v| v.at_ms).min();
+        let newest = versions.iter().map(|v| v.at_ms).max();
+        let axis = match (oldest, newest) {
+            (Some(oldest), Some(newest)) if versions.len() > 1 => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(22.))
+                .child(axis_label(&format!("oldest · {}", fmt_day_label(oldest))))
+                .child(axis_label(&format!("{} revisions", versions.len())))
+                .child(axis_label(&format!("newest · {}", fmt_day_label(newest)))),
+            _ => div(),
+        };
         div()
             .flex()
             .flex_col()
@@ -8297,20 +9030,9 @@ impl LimniumApp {
             .border_1()
             .border_color(theme::border())
             .shadow_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(Self::section_label("File history"))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::fg_faint())
-                            .child(format!("{title} · {} revisions", versions.len())),
-                    ),
-            )
+            .child(header)
             .child(chart)
+            .child(axis)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8439,7 +9161,13 @@ impl LimniumApp {
                             .child(Self::chip(
                                 if s.tag.is_empty() { "untagged" } else { &s.tag },
                                 theme::accent(),
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::fg_muted())
+                                    .child(fmt_short_timestamp(s.created_ms)),
+                            ),
                     )
                     .child(
                         div()
@@ -8556,45 +9284,48 @@ impl LimniumApp {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_4()
+                .child(Self::segmented_group(vec![
+                    Self::mode_button(
+                        cx,
+                        "ex-logical",
+                        "Logical — what is in this snapshot",
+                        !self.explorer_physical && !self.explorer_live,
+                        ModePane::Explorer,
+                        false,
+                    )
+                    .into_any_element(),
+                    Self::mode_button(
+                        cx,
+                        "ex-physical",
+                        "Physical — why is my vault 1.8 TB",
+                        self.explorer_physical && !self.explorer_live,
+                        ModePane::Explorer,
+                        true,
+                    )
+                    .into_any_element(),
+                    Self::mode_button(
+                        cx,
+                        "ex-live",
+                        "Live disk — what is using space now",
+                        self.explorer_live,
+                        ModePane::ExplorerLive,
+                        true,
+                    )
+                    .into_any_element(),
+                ]))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Self::mode_button(
-                            cx,
-                            "ex-logical",
-                            "Logical — what is in this snapshot",
-                            !self.explorer_physical && !self.explorer_live,
-                            ModePane::Explorer,
-                            false,
-                        ))
-                        .child(Self::mode_button(
-                            cx,
-                            "ex-physical",
-                            "Physical — why is my vault 1.8 TB",
-                            self.explorer_physical && !self.explorer_live,
-                            ModePane::Explorer,
-                            true,
-                        ))
-                        .child(Self::mode_button(
-                            cx,
-                            "ex-live",
-                            "Live disk — what is using space now",
-                            self.explorer_live,
-                            ModePane::ExplorerLive,
-                            true,
-                        )),
-                )
-                .child(div().text_size(px(11.5)).text_color(theme::fg_muted()).child(
-                    if self.explorer_live {
-                        "Live scans and sunburst, snapshot time travel, reclaim preview, and confirmed vault-backed cleanup"
-                    } else if self.explorer_physical {
-                        "Where every stored byte is accounted for"
-                    } else {
-                        "The list is the map's twin — click a row to drill down"
-                    },
-                )),
+                        .text_size(px(11.5))
+                        .text_color(theme::fg_muted())
+                        .child(if self.explorer_live {
+                            "Live scans and sunburst, snapshot time travel, reclaim preview, and confirmed vault-backed cleanup"
+                        } else if self.explorer_physical {
+                            "Where every stored byte is accounted for"
+                        } else {
+                            "Hover the map to inspect · click a ring to drill · centre to go up"
+                        }),
+                ),
         );
         if self.explorer_live {
             return root.child(self.render_space_live(cx));
@@ -8605,62 +9336,304 @@ impl LimniumApp {
 
         let tree = self.client.snapshot_tree();
         let node = self.explorer_node(&tree);
-        let segments = partition_segments(&tree);
+        // The map zooms with the list: partition the current node, not the
+        // root, so drilling into a folder re-centres the rings (DaisyDisk).
+        let segments = partition_segments(node);
+        let color_change = self.explorer_color_change;
+        let hovered = self
+            .explorer_hover
+            .and_then(|index| segments.get(index))
+            .filter(|seg| !seg.consolidated)
+            .cloned();
+        let center_label = hovered
+            .as_ref()
+            .map_or_else(|| node.label.clone(), |seg| seg.label.clone());
+        let center_sub = hovered
+            .as_ref()
+            .map(|seg| fmt_bytes(seg.size))
+            .or_else(|| (node.size > 0).then(|| fmt_bytes(node.size)));
+        let style = SunburstStyle {
+            hover: self.explorer_hover,
+            color_change,
+        };
+        let mut map = Self::sunburst_map_with_id(
+            "sb-up",
+            &segments,
+            center_label,
+            center_sub,
+            &style,
+            Some(Rc::clone(&self.explorer_bounds)),
+            !self.explorer_path.is_empty(),
+        );
+        let segments_move = segments.clone();
+        let segments_click = segments.clone();
+        let bounds_move = Rc::clone(&self.explorer_bounds);
+        let bounds_click = Rc::clone(&self.explorer_bounds);
+        map = map
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                let Some(bounds) = *bounds_move.borrow() else {
+                    return;
+                };
+                let side = f64::from(bounds.size.width.min(bounds.size.height));
+                let lx = f64::from(ev.position.x - bounds.origin.x);
+                let ly = f64::from(ev.position.y - bounds.origin.y);
+                let hit = sunburst_hit(&segments_move, side, lx, ly);
+                if this.explorer_hover != hit {
+                    this.explorer_hover = hit;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.explorer_hover.is_some() {
+                    this.explorer_hover = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                let Some(bounds) = *bounds_click.borrow() else {
+                    return;
+                };
+                let side = f64::from(bounds.size.width.min(bounds.size.height));
+                let lx = f64::from(ev.position().x - bounds.origin.x);
+                let ly = f64::from(ev.position().y - bounds.origin.y);
+                if sunburst_center_hit(side, lx, ly) {
+                    if !this.explorer_path.is_empty() {
+                        this.explorer_path.pop();
+                        this.explorer_hover = None;
+                        cx.notify();
+                    }
+                    return;
+                }
+                let Some(index) = sunburst_hit(&segments_click, side, lx, ly) else {
+                    return;
+                };
+                let seg = segments_click[index].clone();
+                if seg.consolidated {
+                    // "Smaller objects" stays a consolidated petal; its
+                    // members are all present in the list beside the map.
+                    this.explorer_hover = Some(index);
+                    cx.notify();
+                    return;
+                }
+                if seg.kind == NodeKind::Dir {
+                    this.explorer_path.extend(seg.path.iter().copied());
+                    this.explorer_hover = None;
+                    cx.notify();
+                }
+            }));
+
+        // Breadcrumb trail: every ancestor is one click away (and the
+        // centre hole pops a single level).
+        let mut crumbs: Vec<(String, Vec<usize>)> = vec![(tree.label.clone(), Vec::new())];
+        let mut walk = &tree;
+        for (depth, &index) in self.explorer_path.iter().enumerate() {
+            let Some(child) = walk.children.get(index) else {
+                break;
+            };
+            crumbs.push((child.label.clone(), self.explorer_path[..=depth].to_vec()));
+            walk = child;
+        }
+        let mut crumb_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::fg_faint())
+                    .mr_1()
+                    .child("PATH"),
+            );
+        for (position, (label, path)) in crumbs.iter().enumerate() {
+            if position > 0 {
+                crumb_row = crumb_row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::fg_faint())
+                        .child("›"),
+                );
+            }
+            let is_current = position + 1 == crumbs.len();
+            let target = path.clone();
+            crumb_row = crumb_row.child(
+                div()
+                    .id(("sb-crumb", position))
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_2()
+                    .py(px(3.))
+                    .min_h(px(MIN_HIT))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.5))
+                    .font_weight(if is_current {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_current {
+                        theme::fg()
+                    } else {
+                        theme::accent()
+                    })
+                    .bg(if is_current {
+                        dim(theme::accent(), 0.12)
+                    } else {
+                        dim(theme::accent(), 0.0)
+                    })
+                    .hover(|s| s.bg(theme::muted()))
+                    .focus(|s| s.border_color(theme::accent()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.explorer_path.clone_from(&target);
+                        this.explorer_hover = None;
+                        cx.notify();
+                    }))
+                    .child(label.clone()),
+            );
+        }
 
         let mut legend = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_center()
-            .gap_3();
-        for (i, child) in tree.children.iter().take(7).enumerate() {
-            let color = if child.kind == NodeKind::Dir {
-                crate::theme::palette(i)
-            } else {
-                crate::theme::file_grey()
-            };
-            legend = legend.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(dot(color, 8.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::fg_muted())
-                            .child(child.label.clone()),
-                    ),
-            );
+            .gap_3()
+            .w_full();
+        if color_change {
+            legend = legend
+                .child(legend_item(theme::accent(), "new in this snapshot"))
+                .child(legend_item(dim(theme::file_grey(), 0.4), "carried forward"));
+        } else {
+            for (i, child) in node.children.iter().take(7).enumerate() {
+                let color = if child.kind == NodeKind::Dir {
+                    theme::palette(i)
+                } else {
+                    theme::file_grey()
+                };
+                legend = legend.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(color, 8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::fg_muted())
+                                .child(child.label.clone()),
+                        ),
+                );
+            }
+            if !node.children.is_empty() {
+                legend = legend.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(dim(theme::file_grey(), 0.42), 8.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::fg_faint())
+                                .child("faded = carried forward"),
+                        ),
+                );
+            }
         }
+
         let map_card = div()
             .flex()
             .flex_col()
-            .items_center()
             .gap_3()
+            .w(px(SUN_SIZE + 40.))
+            .flex_none()
             .rounded_xl()
             .p_5()
             .bg(card_bg())
             .border_1()
             .border_color(theme::border())
             .shadow_sm()
-            .child(Self::sunburst_map(
-                &segments,
-                node,
-                if self.explorer_path.is_empty() {
-                    "vault".to_string()
-                } else {
-                    node.label.clone()
-                },
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .w_full()
+                    .child(Self::section_label("Storage map"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::fg_faint())
+                                    .mr_1()
+                                    .child("COLOR BY"),
+                            )
+                            .child(Self::toggle_pill(
+                                cx,
+                                "ex-color-kind",
+                                "Kind",
+                                !color_change,
+                                |this, _, _, cx| {
+                                    this.explorer_color_change = false;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(Self::toggle_pill(
+                                cx,
+                                "ex-color-change",
+                                "Change",
+                                color_change,
+                                |this, _, _, cx| {
+                                    this.explorer_color_change = true;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .child(map),
+            )
+            .child(crumb_row)
             .child(legend);
 
         let count = node.children.len();
+        let list_meta = if let Some(seg) = hovered.as_ref() {
+            format!(
+                "{} · {:.0}% of {}",
+                fmt_bytes(seg.size),
+                if node.size > 0 {
+                    seg.size as f64 / node.size as f64 * 100.0
+                } else {
+                    0.0
+                },
+                node.label
+            )
+        } else {
+            format!("{count} items · {}", fmt_bytes(node.size))
+        };
         let list_card = div()
             .flex()
             .flex_col()
             .gap_2()
-            .h(px(452.))
+            .flex_grow()
+            .min_w(px(0.))
+            .h(px(548.))
             .rounded_xl()
             .p_4()
             .bg(card_bg())
@@ -8672,6 +9645,7 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .px_1()
                     .child(Self::section_label(if self.explorer_path.is_empty() {
                         "Vault contents"
@@ -8680,13 +9654,14 @@ impl LimniumApp {
                     }))
                     .child(
                         div()
+                            .truncate()
                             .text_size(px(11.))
                             .text_color(theme::fg_faint())
-                            .child(format!("{count} items")),
+                            .child(list_meta),
                     ),
             )
             .child(
-                self.explorer_list(node, cx)
+                self.explorer_list(node, &segments, cx)
                     .id("explorer-list")
                     .flex_grow()
                     .min_h(px(0.))
@@ -8699,32 +9674,33 @@ impl LimniumApp {
                 .items_start()
                 .gap_5()
                 .child(map_card)
-                .child(div().flex_grow().child(list_card)),
+                .child(list_card),
         )
     }
 
-    fn sunburst_map(
-        segments: &[crate::geometry::Segment],
-        node: &TreeNode,
-        center_label: String,
-    ) -> Div {
-        Self::sunburst_map_with_id("sb-up", segments, node, center_label)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn sunburst_map_with_id(
         id: &'static str,
         segments: &[crate::geometry::Segment],
-        _node: &TreeNode,
         center_label: String,
-    ) -> Div {
+        center_sub: Option<String>,
+        style: &SunburstStyle,
+        bounds_cell: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>,
+        center_clickable: bool,
+    ) -> gpui::Stateful<Div> {
         let canvas_segments = segments.to_vec();
+        let canvas_style = style.clone();
         let label = if center_label.chars().count() > 12 {
             format!("{}…", center_label.chars().take(11).collect::<String>())
         } else {
             center_label
         };
         let halo = SUN_SIZE - 28.0;
+        let prepaint_cell = bounds_cell;
+        let map_id = SharedString::from(format!("{id}-map"));
+        let center_id = SharedString::from(format!("{id}-center"));
         div()
+            .id(map_id)
             .relative()
             .size(px(SUN_SIZE))
             .child(
@@ -8739,28 +9715,40 @@ impl LimniumApp {
             .child(
                 div().absolute().size(px(SUN_SIZE)).child(
                     gpui::canvas(
-                        move |_, _, _| {},
-                        move |bounds, (), window, _cx| paint(window, bounds, &canvas_segments),
+                        move |bounds, _, _| {
+                            if let Some(cell) = &prepaint_cell {
+                                *cell.borrow_mut() = Some(bounds);
+                            }
+                        },
+                        move |bounds, (), window, _cx| {
+                            paint(window, bounds, &canvas_segments, &canvas_style);
+                        },
                     )
                     .size(px(SUN_SIZE)),
                 ),
             )
             .child(
                 div()
-                    .id(id)
+                    .id(center_id)
                     .cursor_pointer()
                     .absolute()
-                    .left(px((SUN_SIZE - 76.) / 2.))
-                    .top(px((SUN_SIZE - 76.) / 2.))
-                    .size(px(76.))
+                    .left(px((SUN_SIZE - 84.) / 2.))
+                    .top(px((SUN_SIZE - 84.) / 2.))
+                    .size(px(84.))
                     .rounded_full()
                     .bg(theme::sidebar())
                     .border_1()
-                    .border_color(theme::border_hi())
+                    .border_color(if center_clickable {
+                        dim(theme::accent(), 0.5)
+                    } else {
+                        theme::border_hi()
+                    })
                     .shadow_md()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_1()
                     .hover(|s| s.bg(theme::muted()))
                     .child(
                         div()
@@ -8768,22 +9756,31 @@ impl LimniumApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::fg_soft())
                             .child(label),
-                    ),
+                    )
+                    .child(if let Some(sub) = center_sub {
+                        div()
+                            .text_size(px(9.))
+                            .text_color(theme::fg_muted())
+                            .child(sub)
+                    } else {
+                        div()
+                    }),
             )
     }
 
     #[allow(clippy::too_many_lines)]
-    fn explorer_list(&mut self, node: &TreeNode, cx: &mut Context<Self>) -> Div {
-        let top_slot = self.explorer_path.first().copied().unwrap_or(0);
-        let mut list = div().flex().flex_col().gap_1().child(
-            div().flex().items_center().gap_2().px_1().pb_1().child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::fg_soft())
-                    .child(format!("/{}", node.label)),
-            ),
-        );
+    fn explorer_list(
+        &mut self,
+        node: &TreeNode,
+        segments: &[crate::geometry::Segment],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hovered_child = self
+            .explorer_hover
+            .and_then(|index| segments.get(index))
+            .filter(|seg| seg.depth == 0 && !seg.consolidated)
+            .and_then(|seg| seg.path.first().copied());
+        let mut list = div().flex().flex_col().gap_1();
         if !self.explorer_path.is_empty() {
             list = list.child(
                 div()
@@ -8807,41 +9804,61 @@ impl LimniumApp {
                     .focus(|s| s.border_color(theme::accent()).text_color(theme::fg()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.explorer_path.pop();
+                        this.explorer_hover = None;
                         cx.notify();
                     }))
                     .child("← Up one level"),
             );
         }
+        if node.children.is_empty() {
+            return list.child(empty_card(
+                Glyph::Folder,
+                "This folder is empty",
+                "No files are recorded at this point in the snapshot.",
+            ));
+        }
         for (i, child) in node.children.iter().enumerate() {
             let carried = child.carried_ratio >= 1.0;
             let is_dir = child.kind == NodeKind::Dir;
             let color = if is_dir {
-                crate::theme::palette(if self.explorer_path.is_empty() {
-                    i
-                } else {
-                    top_slot
-                })
+                crate::theme::palette(i)
             } else {
                 crate::theme::file_grey()
             };
-            let mut row = div()
+            let percent = if node.size > 0 {
+                (child.size as f64 / node.size as f64 * 100.0) as f32
+            } else {
+                0.0
+            };
+            let highlighted = hovered_child == Some(i);
+            let row = div()
                 .id(("sb-row", i))
                 .focusable()
                 .tab_index(0)
                 .cursor_pointer()
                 .rounded_lg()
                 .border_1()
-                .border_color(dim(theme::accent(), 0.0))
+                .border_color(if highlighted {
+                    dim(theme::accent(), 0.45)
+                } else {
+                    dim(theme::accent(), 0.0)
+                })
                 .px_3()
                 .py(px(8.))
                 .min_h(px(MIN_HIT))
                 .flex()
                 .items_center()
                 .gap_3()
+                .bg(if highlighted {
+                    dim(theme::accent(), 0.10)
+                } else {
+                    dim(theme::accent(), 0.0)
+                })
                 .hover(|s| s.bg(theme::muted()))
                 .focus(|s| s.border_color(theme::accent()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.explorer_path.push(i);
+                    this.explorer_hover = None;
                     cx.notify();
                 }))
                 .child(dot(color, 8.))
@@ -8851,8 +9868,10 @@ impl LimniumApp {
                         .flex_col()
                         .gap_1()
                         .flex_grow()
+                        .min_w(px(0.))
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(12.5))
                                 .font_weight(if is_dir {
                                     FontWeight::MEDIUM
@@ -8864,19 +9883,35 @@ impl LimniumApp {
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .text_color(theme::fg_faint())
-                                .child(if is_dir { "folder" } else { "file" }),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::fg_faint())
+                                        .child(if is_dir { "folder" } else { "file" }),
+                                )
+                                .child(Self::chip(
+                                    if carried { "carried" } else { "new" },
+                                    if carried {
+                                        theme::fg_muted()
+                                    } else {
+                                        theme::accent()
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::fg_faint())
+                                        .child(format!("{percent:.0}% of parent")),
+                                ),
                         ),
-                );
-            if carried {
-                row = row.child(Self::chip("carried", theme::fg_muted()));
-            }
-            row = row
+                )
                 .child(
                     div()
+                        .font(tabular(FontWeight::MEDIUM))
                         .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg_muted())
                         .child(fmt_bytes(child.size)),
                 )
@@ -8886,7 +9921,7 @@ impl LimniumApp {
                         .text_color(theme::fg_faint())
                         .child("›")
                 } else {
-                    div()
+                    div().w(px(4.))
                 });
             list = list.child(row);
         }
@@ -8931,23 +9966,20 @@ impl LimniumApp {
             }
         };
 
-        let mut bar = div()
-            .flex()
-            .w_full()
-            .h(px(30.))
-            .rounded_lg()
-            .overflow_hidden()
-            .bg(theme::muted());
-        for (_, value, color, _) in shares {
-            bar = bar.child(div().w(px(pct(value) / 100.0 * 820.0)).h_full().bg(color));
-        }
-        let mut tiles = div().flex().gap_3();
+        let bar = stacked_bar(
+            shares
+                .iter()
+                .map(|(_, value, color, _)| (pct(*value) / 100.0, *color))
+                .collect(),
+            30.0,
+        );
+        let mut tiles = div().flex().items_start().gap_3();
         for (label, value, color, note) in shares {
             tiles = tiles.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .flex_1()
                     .rounded_xl()
                     .p_4()
@@ -8971,11 +10003,12 @@ impl LimniumApp {
                     )
                     .child(
                         div()
+                            .font(tabular(FontWeight::SEMIBOLD))
                             .text_size(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::fg())
                             .child(fmt_bytes(value)),
                     )
+                    .child(meter(pct(value) / 100.0, color))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -8987,7 +10020,8 @@ impl LimniumApp {
         let header = div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
+            .w_full()
             .rounded_xl()
             .p_5()
             .bg(card_bg())
@@ -9026,6 +10060,13 @@ impl LimniumApp {
             .find(|snapshot| snapshot.seq == snap_id)
             .and_then(|snapshot| original_source_root(&snapshot.source).ok());
         let dest_is_original = original_root.as_deref() == Some(dest_root.as_path());
+        let total_bytes: u64 = listing.rows.iter().map(|row| row.size).sum();
+        let all_selected = !listing.rows.is_empty()
+            && listing
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(index, _)| self.restore_selected.contains(&index));
 
         let mut root = div().flex().flex_col().gap_4();
         root = root.child(
@@ -9033,6 +10074,7 @@ impl LimniumApp {
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_4()
                 .rounded_xl()
                 .px_5()
                 .py_4()
@@ -9053,15 +10095,16 @@ impl LimniumApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(dot(theme::accent(), 6.))
+                        .child(Self::chip_dot("browsing", theme::accent()))
                         .child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(theme::fg_muted())
                                 .child(format!(
-                                    "browsing snapshot #{} · {} items",
+                                    "snapshot #{} · {} items · {}",
                                     listing.snapshot_id,
-                                    listing.rows.len()
+                                    listing.rows.len(),
+                                    fmt_bytes(total_bytes)
                                 )),
                         ),
                 ),
@@ -9074,6 +10117,62 @@ impl LimniumApp {
             dest_is_original,
             cx,
         ));
+        let row_count = listing.rows.len();
+        let table_head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_5()
+            .py_2()
+            .bg(dim(theme::muted(), 0.5))
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .id("restore-select-all")
+                            .focusable()
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .rounded_md()
+                            .p_1()
+                            .focus(|s| s.border_color(theme::accent()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if all_selected {
+                                    this.restore_selected.clear();
+                                } else {
+                                    this.restore_selected = (0..row_count).collect();
+                                }
+                                cx.notify();
+                            }))
+                            .child(Self::checkbox(all_selected)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg_faint())
+                            .child(if all_selected {
+                                "NAME · ALL SELECTED"
+                            } else {
+                                "NAME"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Self::table_head("VER", 32.))
+                    .child(Self::table_head("LAST CHANGE", 96.))
+                    .child(Self::table_head_end("SIZE", 100.))
+                    .child(Self::table_head_end("", 70.)),
+            );
         let table = div()
             .flex()
             .flex_col()
@@ -9083,74 +10182,76 @@ impl LimniumApp {
             .border_color(theme::border())
             .shadow_sm()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_5()
-                    .py_2()
-                    .bg(dim(theme::muted(), 0.5))
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::fg_faint())
-                            .child("NAME"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(Self::table_head("VER", 32.))
-                            .child(Self::table_head("LAST CHANGE", 96.))
-                            .child(Self::table_head_end("SIZE", 100.))
-                            .child(Self::table_head_end("", 70.)),
-                    ),
-            )
+            .child(table_head)
             .child(div().p_2().child(rows));
         root = root.child(table);
-        let summary = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .rounded_xl()
-            .px_5()
-            .py_4()
-            .bg(card_bg())
-            .border_1()
-            .border_color(theme::border())
-            .shadow_sm()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::fg())
-                            .child(format!(
-                                "{} target{} selected",
-                                plan.targets.len(),
-                                if plan.targets.len() == 1 { "" } else { "s" }
-                            )),
+
+        // Selection bar: the one primary action on the screen, clearly
+        // unavailable until something is selected.
+        let left = if plan.targets.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(glyph(Glyph::Info, theme::fg_faint(), 15.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::fg_muted())
+                        .child("Select files or folders below to begin a restore"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg())
+                        .child(format!(
+                            "{} target{} selected",
+                            plan.targets.len(),
+                            if plan.targets.len() == 1 { "" } else { "s" }
+                        )),
+                )
+                .child(Self::chip(&fmt_bytes(plan.bytes), theme::accent()))
+                .child(if plan.cold_bytes > 0 {
+                    Self::chip(
+                        &format!("cold {}", fmt_bytes(plan.cold_bytes)),
+                        theme::warn(),
                     )
-                    .child(Self::chip(&fmt_bytes(plan.bytes), theme::accent()))
-                    .child(if plan.cold_bytes > 0 {
-                        Self::chip(
-                            &format!("cold {}", fmt_bytes(plan.cold_bytes)),
-                            theme::warn(),
-                        )
-                    } else {
-                        div()
-                    }),
-            )
-            .child(Self::button(
+                } else {
+                    div()
+                })
+                .child(
+                    div()
+                        .id("restore-clear")
+                        .focusable()
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py(px(4.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::fg_muted())
+                        .hover(|s| s.bg(theme::muted()).text_color(theme::fg()))
+                        .focus(|s| s.border_color(theme::accent()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.restore_selected.clear();
+                            cx.notify();
+                        }))
+                        .child("Clear selection"),
+                )
+                .into_any_element()
+        };
+        let action: gpui::AnyElement = if plan.targets.is_empty() {
+            Self::disabled_button(self.text(i18n_keys::ACTION_RESTORE)).into_any_element()
+        } else {
+            Self::button(
                 cx,
                 "restore-btn",
                 self.text(i18n_keys::ACTION_RESTORE),
@@ -9163,8 +10264,29 @@ impl LimniumApp {
                     }
                     cx.notify();
                 },
-            ));
-        root = root.child(summary);
+            )
+            .into_any_element()
+        };
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .rounded_xl()
+                .px_5()
+                .py_4()
+                .bg(card_bg())
+                .border_1()
+                .border_color(if plan.targets.is_empty() {
+                    theme::border()
+                } else {
+                    dim(theme::accent(), 0.45)
+                })
+                .shadow_sm()
+                .child(left)
+                .child(action),
+        );
         if let Some(result) = &self.restore_result {
             let lines = result
                 .lines()
@@ -9191,6 +10313,32 @@ impl LimniumApp {
             ));
         }
         root
+    }
+
+    /// 16 px checkbox visual used by restore rows and the select-all header.
+    fn checkbox(checked: bool) -> Div {
+        let mut box_view = div()
+            .size(px(16.))
+            .flex_none()
+            .rounded_md()
+            .border_1()
+            .border_color(if checked {
+                theme::accent()
+            } else {
+                theme::border_hi()
+            })
+            .bg(if checked {
+                theme::accent()
+            } else {
+                theme::bg()
+            })
+            .flex()
+            .items_center()
+            .justify_center();
+        if checked {
+            box_view = box_view.child(glyph(Glyph::Check, theme::bg(), 10.));
+        }
+        box_view
     }
 
     /// Effective restore root for snapshot `seq`: the user-chosen folder
@@ -9301,13 +10449,6 @@ impl LimniumApp {
                     .gap_2()
                     .flex_grow()
                     .child(Self::section_label("Restore destination"))
-                    .child(glyph(Glyph::Folder, theme::accent(), 14.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme::fg_soft())
-                            .child(dest_label),
-                    )
                     .child(if dest_is_original {
                         Self::chip("original location", theme::ok())
                     } else if custom {
@@ -9317,6 +10458,27 @@ impl LimniumApp {
                     }),
             )
             .child(actions);
+        let path_well = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .rounded_lg()
+            .px_3()
+            .py_2()
+            .min_h(px(MIN_HIT))
+            .bg(theme::muted())
+            .border_1()
+            .border_color(theme::border())
+            .child(icon_badge(Glyph::Folder, theme::accent(), 24.))
+            .child(
+                div()
+                    .flex_grow()
+                    .min_w(px(0.))
+                    .text_size(px(12.5))
+                    .text_color(theme::fg_soft())
+                    .child(dest_label),
+            );
         let manual = div()
             .flex()
             .items_center()
@@ -9351,6 +10513,7 @@ impl LimniumApp {
             .border_color(theme::border())
             .shadow_sm()
             .child(top)
+            .child(path_well)
             .child(manual);
         if dest_is_original {
             let warning = original_location_warning(dest_root, dest_root.exists());
@@ -9364,12 +10527,7 @@ impl LimniumApp {
             }
         }
         if let Some(error) = self.restore_dest_error.clone() {
-            panel = panel.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(theme::danger())
-                    .child(error),
-            );
+            panel = panel.child(notice(theme::danger(), Glyph::Alert, error));
         }
         panel
     }
@@ -9504,7 +10662,7 @@ impl LimniumApp {
                         this.restore_dest_error = None;
                         cx.notify();
                     }))
-                    .child(format!("snapshot #{seq}")),
+                    .child(format!("#{seq} · {}", fmt_short_timestamp(snap.created_ms))),
             );
         }
         picker
@@ -9514,14 +10672,11 @@ impl LimniumApp {
     fn restore_rows(&mut self, listing: &RestoreListing, cx: &mut Context<Self>) -> Div {
         let mut rows = div().flex().flex_col().gap_1();
         if listing.rows.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(px(12.))
-                    .text_color(theme::fg_muted())
-                    .child("no rows — the snapshot is empty or the daemon is offline"),
-            );
+            return rows.child(empty_card(
+                Glyph::Folder,
+                "Nothing to restore here",
+                "This snapshot has no rows — pick another snapshot above, or connect limniumd if the listing failed to load.",
+            ));
         }
         for (i, row) in listing.rows.iter().enumerate() {
             let checked = self.restore_selected.contains(&i);
@@ -9531,7 +10686,12 @@ impl LimniumApp {
                 .justify_end()
                 .items_center()
                 .gap_2()
-                .text_color(theme::fg())
+                .font(tabular(FontWeight::MEDIUM))
+                .text_color(if checked {
+                    theme::fg()
+                } else {
+                    theme::fg_soft()
+                })
                 .child(fmt_bytes(row.size));
             if row.cold_bytes > 0 {
                 size_text = size_text.child(Self::chip(
@@ -9540,33 +10700,24 @@ impl LimniumApp {
                 ));
             }
             let is_dir = row.kind == NodeKind::Dir;
-            let mut checkbox = div()
-                .size(px(16.))
-                .rounded_md()
-                .border_1()
-                .border_color(if checked {
-                    theme::accent()
-                } else {
-                    theme::border_hi()
-                })
-                .bg(if checked {
-                    theme::accent()
-                } else {
-                    theme::bg()
-                })
-                .flex()
-                .items_center()
-                .justify_center();
-            if checked {
-                checkbox = checkbox.child(glyph(Glyph::Check, theme::bg(), 10.));
-            }
             let mut name_cell = div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .min_w(px(0.))
                 .text_color(theme::fg())
+                .child(icon_badge(
+                    if is_dir { Glyph::Folder } else { Glyph::File },
+                    if is_dir {
+                        theme::accent()
+                    } else {
+                        theme::fg_muted()
+                    },
+                    24.,
+                ))
                 .child(
                     div()
+                        .truncate()
                         .font_weight(if is_dir {
                             FontWeight::MEDIUM
                         } else {
@@ -9585,16 +10736,20 @@ impl LimniumApp {
                     .cursor_pointer()
                     .rounded_lg()
                     .border_1()
-                    .border_color(dim(theme::accent(), 0.0))
+                    .border_color(if checked {
+                        dim(theme::accent(), 0.5)
+                    } else {
+                        dim(theme::accent(), 0.0)
+                    })
                     .px_3()
-                    .py(px(9.))
-                    .min_h(px(MIN_HIT))
+                    .py(px(8.))
+                    .min_h(px(42.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_size(px(13.))
                     .bg(if checked {
-                        dim(theme::accent(), 0.08)
+                        dim(theme::accent(), 0.09)
                     } else {
                         dim(theme::card(), 0.0)
                     })
@@ -9617,7 +10772,8 @@ impl LimniumApp {
                             .items_center()
                             .gap_3()
                             .flex_grow()
-                            .child(checkbox)
+                            .min_w(px(0.))
+                            .child(Self::checkbox(checked))
                             .child(name_cell),
                     )
                     .child(Self::restore_row_meta(row, i, size_text, cx)),
@@ -9750,12 +10906,7 @@ impl LimniumApp {
             }
         }
         if let Some(error) = dest_error {
-            dest_block = dest_block.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme::danger())
-                    .child(error),
-            );
+            dest_block = dest_block.child(notice(theme::danger(), Glyph::Alert, error));
         }
         let mut landing_paths = div().flex().flex_col().gap_1();
         for path in landing.iter().take(3) {
@@ -10114,7 +11265,6 @@ impl LimniumApp {
     fn render_review(&mut self, cx: &mut Context<Self>) -> Div {
         let summary = self.client.review_summary();
         let clusters = self.client.review_clusters();
-
         let decided = clusters
             .iter()
             .filter(|cluster| self.decisions.contains_key(&cluster.id))
@@ -10130,7 +11280,152 @@ impl LimniumApp {
             cards = cards.child(self.cluster_card(cluster, cx));
         }
 
-        let mut what = Self::panel("What will happen");
+        let mut root = div().flex().flex_col().gap_4();
+        root = root.child(Self::review_hero(
+            &summary,
+            decided,
+            clusters.len(),
+            fraction,
+            cx,
+        ));
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(Self::section_label("Similar clusters — needs review"))
+                .child(Self::chip_dot(
+                    &format!(
+                        "{} cluster{}",
+                        clusters.len(),
+                        if clusters.len() == 1 { "" } else { "s" }
+                    ),
+                    theme::similar(),
+                )),
+        );
+        if clusters.is_empty() {
+            root = root.child(
+                Self::panel("Similar clusters")
+                    .child(empty_card(
+                        Glyph::Review,
+                        "No similar clusters to review",
+                        "Run analyze in limniumd, or a duplicates scan below, to populate the review queue.",
+                    )),
+            );
+        } else {
+            root = root.child(cards);
+        }
+        root.child(self.render_duplicates_panel(cx))
+            .child(self.render_junk_panel(cx))
+    }
+
+    /// Gemini-style summary: a donut ring of exact / similar / unique
+    /// bytes, the hero auto-resolved figure, and the staged plan.
+    #[allow(clippy::too_many_lines)]
+    fn review_hero(
+        summary: &ReviewSummary,
+        decided: usize,
+        total: usize,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let total_bytes = summary
+            .exact_bytes
+            .saturating_add(summary.similar_bytes)
+            .saturating_add(summary.unique_bytes);
+        let ring = donut(
+            vec![
+                (summary.exact_bytes as f32, theme::ok()),
+                (summary.similar_bytes as f32, theme::similar()),
+                (summary.unique_bytes as f32, theme::palette(1)),
+            ],
+            150.,
+            16.,
+        )
+        .child(
+            div()
+                .absolute()
+                .size(px(150.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font(tabular(FontWeight::BOLD))
+                        .text_size(px(21.))
+                        .text_color(theme::fg())
+                        .child(fmt_bytes(summary.exact_bytes)),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ok())
+                        .child("AUTO-RESOLVED"),
+                ),
+        );
+        let mut legend = div().flex().flex_col().gap_2().flex_none();
+        for (label, bytes, count, tone) in [
+            (
+                "Exact duplicates",
+                summary.exact_bytes,
+                format!("{} groups", summary.exact_groups),
+                theme::ok(),
+            ),
+            (
+                "Needs review",
+                summary.similar_bytes,
+                format!("{} clusters", summary.similar_clusters),
+                theme::similar(),
+            ),
+            (
+                "Unique data",
+                summary.unique_bytes,
+                "stored once".to_string(),
+                theme::palette(1),
+            ),
+        ] {
+            let share = if total_bytes > 0 {
+                bytes as f64 / total_bytes as f64 * 100.0
+            } else {
+                0.0
+            };
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(tone, 8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::fg_soft())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::fg_faint())
+                                    .child(format!(
+                                        "{} · {} · {share:.0}%",
+                                        fmt_bytes(bytes),
+                                        count
+                                    )),
+                            ),
+                    ),
+            );
+        }
+
+        let mut will_happen = div().flex().flex_col().gap_2();
         for line in [
             format!(
                 "{} exact groups collapse to one identity each — nothing is removed",
@@ -10145,7 +11440,7 @@ impl LimniumApp {
                 summary.recovered_files_with_path
             ),
         ] {
-            what = what.child(
+            will_happen = will_happen.child(
                 div()
                     .flex()
                     .items_center()
@@ -10159,101 +11454,103 @@ impl LimniumApp {
                     ),
             );
         }
-
-        div()
+        let progress = div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(Self::review_summary_cards(&summary))
-            .child(what)
-            .child(cards)
+            .gap_2()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .rounded_xl()
-                    .px_5()
-                    .py_4()
-                    .bg(card_bg())
-                    .border_1()
-                    .border_color(theme::border())
-                    .shadow_sm()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg_muted())
+                            .child("REVIEW PROGRESS"),
+                    )
+                    .child(
+                        div()
+                            .font(tabular(FontWeight::MEDIUM))
+                            .text_size(px(11.5))
+                            .text_color(theme::fg_soft())
+                            .child(format!("{decided}/{total} clusters decided")),
+                    ),
+            )
+            .child(meter(fraction, theme::ok()));
+        let commit = Self::button(
+            cx,
+            "review-commit",
+            "Build decision report",
+            theme::accent(),
+            theme::bg(),
+            |this, _, _, cx| {
+                let policy = this
+                    .decisions
+                    .values()
+                    .copied()
+                    .find(|p| *p != Policy::DecideLater)
+                    .unwrap_or(Policy::NewestWins);
+                let staging = this.merge_staging_dir();
+                this.toast = match this.client.apply_merge(policy, &staging) {
+                    Some(message) => Some(message.into()),
+                    None => Some(
+                        "Decision report drafted (offline — connect the daemon to apply)".into(),
+                    ),
+                };
+                cx.notify();
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .rounded_xl()
+            .p_5()
+            .bg(card_bg())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_sm()
+            .child(Self::section_label("Review at a glance"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_6()
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .gap_5()
+                            .child(ring)
+                            .child(legend),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
                             .gap_3()
-                            .child(progress_bar(150., fraction, theme::ok()))
+                            .flex_grow()
+                            .min_w(px(280.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(theme::fg_muted())
-                                    .child(format!(
-                                        "{decided}/{} clusters decided",
-                                        clusters.len()
-                                    )),
-                            ),
-                    )
-                    .child(Self::button(
-                        cx,
-                        "review-commit",
-                        "Build decision report",
-                        theme::accent(),
-                        theme::bg(),
-                        |this, _, _, cx| {
-                            let policy = this
-                                .decisions
-                                .values()
-                                .copied()
-                                .find(|p| *p != Policy::DecideLater)
-                                .unwrap_or(Policy::NewestWins);
-                            let staging = this.merge_staging_dir();
-                            this.toast = match this.client.apply_merge(policy, &staging) {
-                                Some(message) => Some(message.into()),
-                                None => Some(
-                                    "Decision report drafted (offline — connect the daemon to apply)"
-                                        .into(),
-                                ),
-                            };
-                            cx.notify();
-                        },
-                    )),
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::fg())
+                                    .child("What will happen"),
+                            )
+                            .child(will_happen)
+                            .child(progress)
+                            .child(div().flex().items_center().justify_end().child(commit)),
+                    ),
             )
-            .child(self.render_duplicates_panel(cx))
-            .child(self.render_junk_panel(cx))
     }
 
     fn merge_staging_dir(&self) -> std::path::PathBuf {
         let _ = self;
         std::env::temp_dir().join(format!("limnium-merged-{}", limnium_core::now_ms()))
-    }
-
-    fn review_summary_cards(summary: &ReviewSummary) -> Div {
-        div()
-            .flex()
-            .gap_4()
-            .child(Self::stat_card(
-                "AUTO-RESOLVED · EXACT",
-                Glyph::Check,
-                theme::ok(),
-                fmt_bytes(summary.exact_bytes),
-                format!("{} groups collapse to one copy each", summary.exact_groups),
-            ))
-            .child(Self::stat_card(
-                "NEEDS REVIEW · SIMILAR",
-                Glyph::Review,
-                theme::similar(),
-                fmt_bytes(summary.similar_bytes),
-                format!("{} clusters wait for your call", summary.similar_clusters),
-            ))
-            .child(Self::stat_card(
-                "UNIQUE DATA",
-                Glyph::Folder,
-                theme::accent(),
-                fmt_bytes(summary.unique_bytes),
-                "stored once, no variants".to_string(),
-            ))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -10264,6 +11561,7 @@ impl LimniumApp {
         } else {
             theme::similar()
         };
+        let keep = suggested_keep(cluster);
         let mut variants = div()
             .flex()
             .flex_col()
@@ -10273,8 +11571,8 @@ impl LimniumApp {
             .bg(dim(theme::bg(), 0.45))
             .border_1()
             .border_color(theme::border());
-        for v in &cluster.variants {
-            variants = variants.child(Self::variant_row(v));
+        for (index, v) in cluster.variants.iter().enumerate() {
+            variants = variants.child(Self::variant_row(v, keep == Some(index)));
         }
         let decision_chip = if let Some(policy) = decided {
             Self::chip(&format!("decided: {}", policy.label()), theme::ok())
@@ -10300,21 +11598,13 @@ impl LimniumApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .rounded_lg()
-                                    .bg(dim(tone, 0.16))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(glyph(Glyph::Review, tone, 15.)),
-                            )
+                            .child(icon_badge(Glyph::Review, tone, 28.))
                             .child(
                                 div()
                                     .flex()
@@ -10351,54 +11641,127 @@ impl LimniumApp {
                             .child(decision_chip),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::fg_faint())
+                                    .child("SHARED CHUNKS"),
+                            )
+                            .child(
+                                div()
+                                    .font(tabular(FontWeight::MEDIUM))
+                                    .text_size(px(11.))
+                                    .text_color(theme::fg_soft())
+                                    .child(format!("{:.0}%", cluster.shared_chunk_ratio * 100.0)),
+                            ),
+                    )
+                    .child(meter(cluster.shared_chunk_ratio as f32, tone)),
+            )
             .child(variants);
 
-        let mut evidence = div().flex().flex_wrap().items_center().gap_2();
-        for e in &cluster.evidence {
-            evidence = evidence.child(Self::chip(
-                &format!("{}: {}", e.kind, e.detail),
-                theme::fg_muted(),
-            ));
+        if !cluster.evidence.is_empty() {
+            let mut evidence = div().flex().flex_wrap().items_center().gap_2();
+            for e in &cluster.evidence {
+                evidence = evidence.child(Self::chip(
+                    &format!("{}: {}", e.kind, e.detail),
+                    theme::fg_muted(),
+                ));
+            }
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg_faint())
+                            .child("EVIDENCE"),
+                    )
+                    .child(evidence),
+            );
         }
-        card = card.child(evidence);
         card.child(Self::policy_buttons(cluster, decided, cx))
     }
 
-    fn variant_row(v: &Variant) -> Div {
+    fn variant_row(v: &Variant, suggested_keep: bool) -> Div {
         let prov_color = match v.provenance {
             Provenance::Known => theme::ok(),
             Provenance::Inferred => theme::fg_muted(),
             Provenance::Untrusted => theme::warn(),
         };
-        div()
+        let mut row = div()
             .flex()
             .items_center()
             .gap_3()
             .rounded_md()
+            .border_1()
+            .border_color(if suggested_keep {
+                dim(theme::ok(), 0.42)
+            } else {
+                dim(theme::accent(), 0.0)
+            })
+            .bg(if suggested_keep {
+                dim(theme::ok(), 0.08)
+            } else {
+                dim(theme::accent(), 0.0)
+            })
             .px_3()
             .py_2()
+            .min_h(px(MIN_HIT))
             .text_size(px(12.))
             .hover(|s| s.bg(theme::muted()))
+            .child(dot(prov_color, 7.))
             .child(Self::chip(&v.source, source_color(&v.source)))
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .flex_grow()
-                    .truncate()
-                    .text_color(theme::fg())
-                    .child(v.path.clone()),
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(theme::fg())
+                            .child(v.path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::fg_faint())
+                                    .child(v.modified.clone()),
+                            )
+                            .child(Self::chip(v.provenance.label(), prov_color)),
+                    ),
             )
             .child(
                 div()
-                    .text_color(theme::fg_muted())
-                    .font_weight(FontWeight::MEDIUM)
+                    .font(tabular(FontWeight::MEDIUM))
+                    .text_color(theme::fg_soft())
                     .child(fmt_bytes(v.size)),
-            )
-            .child(
-                div()
-                    .text_color(theme::fg_faint())
-                    .child(v.modified.clone()),
-            )
-            .child(Self::chip(v.provenance.label(), prov_color))
+            );
+        if suggested_keep {
+            row = row.child(Self::chip("suggested keep", theme::ok()));
+        }
+        row
     }
 
     fn policy_buttons(
@@ -11474,6 +12837,7 @@ impl LimniumApp {
         .child(self.policy_actions_card(cx))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_settings(&mut self, cx: &mut Context<Self>) -> Div {
         self.ensure_diagnostics_loaded();
         self.ensure_ai_config_loaded();
@@ -11491,58 +12855,106 @@ impl LimniumApp {
         let offline = self.client.offline();
         let mut root = div().flex().flex_col().gap_4();
         if offline {
-            root = root.child(
+            root = root.child(notice(
+                theme::warn(),
+                Glyph::Alert,
+                self.text(i18n_keys::SETTINGS_OFFLINE_BANNER),
+            ));
+        }
+        root = root.child(Self::settings_section(
+            "Vault & daemon",
+            "Where this vault lives, whether limniumd is reachable, and the background service.",
+        ));
+        root = root
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(Self::settings_vault_card(&settings, self.locale))
+                    .child(Self::settings_daemon_card(&settings, offline, self.locale)),
+            )
+            .child(self.settings_service_card(cx));
+        root = root.child(Self::settings_section(
+            "Backup & protection",
+            "Schedule, retention, sources, exclusions, and bootable recovery media.",
+        ));
+        root = root
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .child(Self::settings_schedule_card(&settings, self.locale, cx))
+                    .child(Self::settings_retention_card(&settings, self.locale)),
+            )
+            .child(self.settings_sources_card(&settings, cx))
+            .child(self.settings_exclusions_card(&settings, cx))
+            .child(self.settings_recovery_media_card(cx));
+        root = root.child(Self::settings_section(
+            "Storage & cloud",
+            "Providers, bucket credentials, and per-TB pricing for this vault.",
+        ));
+        root = root
+            .child(Self::settings_providers_card(&settings, self.locale))
+            .child(self.settings_provider_setup_card(cx));
+        root = root.child(Self::settings_section(
+            "Interface",
+            "Appearance and interface language — applied immediately.",
+        ));
+        root = root.child(
+            div()
+                .flex()
+                .gap_4()
+                .child(self.settings_appearance_card(cx))
+                .child(self.settings_language_card(cx)),
+        );
+        root = root.child(Self::settings_section(
+            "Alerts & assistant",
+            "Webhooks, native notifications, alert history, and the opt-in AI assistant.",
+        ));
+        root = root
+            .child(self.settings_alerts_card(cx))
+            .child(self.settings_ai_card(cx));
+        root = root.child(Self::settings_section(
+            "System",
+            "Startup, Finder integration, updates, keys, diagnostics, and about.",
+        ));
+        root = root
+            .child(self.settings_startup_card(cx))
+            .child(self.settings_finder_card(cx))
+            .child(Self::settings_updates_card(cx))
+            .child(self.settings_keys_card());
+        root.child(self.settings_diagnostics_card(cx))
+            .child(Self::settings_about_card(cx))
+    }
+
+    /// Settings group heading: title, hairline rule, and a one-line
+    /// description — the system-settings information architecture.
+    fn settings_section(title: &str, subtitle: &str) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_3()
+            .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .rounded_lg()
-                    .px_4()
-                    .py_3()
-                    .bg(dim(theme::warn(), 0.10))
-                    .border_1()
-                    .border_color(dim(theme::warn(), 0.35))
-                    .child(dot(theme::warn(), 8.))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .text_color(theme::warn())
-                            .child(self.text(i18n_keys::SETTINGS_OFFLINE_BANNER)),
-                    ),
-            );
-        }
-        root.child(
-            div()
-                .flex()
-                .items_start()
-                .gap_4()
-                .child(Self::settings_vault_card(&settings, self.locale))
-                .child(Self::settings_daemon_card(&settings, offline, self.locale)),
-        )
-        .child(self.settings_service_card(cx))
-        .child(self.settings_startup_card(cx))
-        .child(self.settings_finder_card(cx))
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap_4()
-                .child(Self::settings_schedule_card(&settings, self.locale, cx))
-                .child(Self::settings_retention_card(&settings, self.locale)),
-        )
-        .child(self.settings_sources_card(&settings, cx))
-        .child(self.settings_exclusions_card(&settings, cx))
-        .child(self.settings_recovery_media_card(cx))
-        .child(Self::settings_providers_card(&settings, self.locale))
-        .child(self.settings_language_card(cx))
-        .child(self.settings_appearance_card(cx))
-        .child(self.settings_provider_setup_card(cx))
-        .child(self.settings_alerts_card(cx))
-        .child(self.settings_ai_card(cx))
-        .child(Self::settings_updates_card(cx))
-        .child(self.settings_keys_card())
-        .child(self.settings_diagnostics_card(cx))
-        .child(Self::settings_about_card(cx))
+                            .text_size(px(theme::TEXT_SECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::fg())
+                            .child(title.to_string()),
+                    )
+                    .child(div().flex_grow().h(px(1.)).bg(theme::border())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::fg_muted())
+                    .child(subtitle.to_string()),
+            )
     }
 
     /// Settings → Appearance (#156): follow the OS appearance or override
@@ -14973,14 +16385,18 @@ impl LimniumApp {
                 )),
         );
         if let Some(error) = self.ai_ask_error.clone() {
-            section = section.child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::danger())
-                    .child(format!("AI ask failed: {error}")),
-            );
+            section = section.child(notice(
+                theme::danger(),
+                Glyph::Alert,
+                format!("AI ask failed: {error}"),
+            ));
         }
         if self.ai_ask_stream.is_active() {
+            section = section.child(notice(
+                theme::accent(),
+                Glyph::Clock,
+                "Streaming answer — partial deltas arrive as the daemon generates them…",
+            ));
             section = section.child(Self::render_text_lines(
                 "AI ASK — STREAMING",
                 &ai_ui::stream_lines(&self.ai_ask_stream),
@@ -15698,14 +17114,14 @@ impl LimniumApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(26.))
+                                    .text_size(px(theme::TEXT_TITLE))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::fg())
                                     .child(title.to_string()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(theme::TEXT_BODY))
                                     .text_color(theme::fg_muted())
                                     .truncate()
                                     .child(subtitle.to_string()),
@@ -15736,22 +17152,18 @@ impl LimniumApp {
                                             .child(state_label.to_string()),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .rounded_full()
-                                    .px_3()
-                                    .py(px(5.))
-                                    .bg(card_bg())
-                                    .border_1()
-                                    .border_color(theme::border())
-                                    .text_size(px(11.))
-                                    .text_color(theme::fg_faint())
-                                    .child(if self.client.offline() {
-                                        self.text(i18n_keys::APP_SAMPLE_DATA)
-                                    } else {
-                                        self.text(i18n_keys::APP_LIVE)
-                                    }),
-                            ),
+                            .child(Self::chip_dot(
+                                if self.client.offline() {
+                                    self.text(i18n_keys::APP_SAMPLE_DATA)
+                                } else {
+                                    self.text(i18n_keys::APP_LIVE)
+                                },
+                                if self.client.offline() {
+                                    theme::warn()
+                                } else {
+                                    theme::ok()
+                                },
+                            )),
                     ),
             )
             .child(body)
@@ -15909,6 +17321,36 @@ fn tier_color(tier: &str) -> Rgba {
     }
 }
 
+/// Severity tone for an alert kind (shared by the Overview alert center
+/// and the drill panel).
+fn alert_tone(kind: limnium_core::AlertKind) -> Rgba {
+    use limnium_core::AlertKind;
+    match kind {
+        AlertKind::SnapshotSuccess => theme::ok(),
+        AlertKind::SnapshotFailure
+        | AlertKind::HookFailure
+        | AlertKind::ExportFailure
+        | AlertKind::RemoteReadFailure
+        | AlertKind::RansomwareSuspected
+        | AlertKind::Anomaly
+        | AlertKind::SlaBreach
+        | AlertKind::DataExfiltration
+        | AlertKind::AgentBlocked
+        | AlertKind::AgentAnomaly => theme::danger(),
+        AlertKind::AtRisk
+        | AlertKind::LowSpace
+        | AlertKind::DuplicatesFound
+        | AlertKind::HoldChange
+        | AlertKind::WaitingForMedia
+        | AlertKind::SensitiveData => theme::warn(),
+        AlertKind::AuditAnomaly
+        | AlertKind::VerifyFailure
+        | AlertKind::PorFailure
+        | AlertKind::AnchorRollback => theme::similar(),
+        AlertKind::Test => theme::accent(),
+    }
+}
+
 /// Decorative calm-water ripples for the Overview hero.
 fn lake_ripples() -> Div {
     div()
@@ -15943,7 +17385,54 @@ fn lake_ripples() -> Div {
         )
 }
 
-/// Empty-state overlay for charts: icon, title, one-line hint.
+/// Tiny axis label under a chart.
+fn axis_label(text: &str) -> Div {
+    div()
+        .text_size(px(10.5))
+        .text_color(theme::fg_faint())
+        .child(text.to_string())
+}
+
+/// Index of the variant a cluster's suggested policy would keep, shown
+/// as the "suggested keep" row in the review queue (Gemini's selected
+/// row — a reading aid only; nothing is removed without a decision).
+fn suggested_keep(cluster: &ReviewCluster) -> Option<usize> {
+    if cluster.variants.is_empty() {
+        return None;
+    }
+    match cluster.suggested {
+        Policy::NewestWins => cluster
+            .variants
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.modified.cmp(&b.modified).then_with(|| ib.cmp(ia)))
+            .map(|(index, _)| index),
+        Policy::LargestWins => cluster
+            .variants
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| a.size.cmp(&b.size).then_with(|| ib.cmp(ia)))
+            .map(|(index, _)| index),
+        Policy::KeepAll | Policy::DecideLater => None,
+    }
+}
+
+/// Colour swatch + label for a chart legend.
+fn legend_item(color: Rgba, label: &str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(dot(color, 8.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme::fg_muted())
+                .child(label.to_string()),
+        )
+}
+
+/// Empty-state overlay for charts: icon badge, title, one-line hint.
 fn empty_state(icon: Glyph, title: &str, sub: &str) -> Div {
     div()
         .absolute()
@@ -15953,7 +17442,7 @@ fn empty_state(icon: Glyph, title: &str, sub: &str) -> Div {
         .items_center()
         .justify_center()
         .gap_2()
-        .child(glyph(icon, theme::fg_faint(), 26.))
+        .child(icon_badge(icon, theme::accent(), 38.))
         .child(
             div()
                 .text_size(px(13.))
@@ -15998,6 +17487,42 @@ fn nav_id(screen: Screen) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_keep_follows_cluster_policy() {
+        use crate::model::{Evidence, Policy, Provenance, ReviewCluster, Variant};
+        let variant = |path: &str, size: u64, modified: &str| Variant {
+            source: "macA".into(),
+            path: path.into(),
+            size,
+            modified: modified.into(),
+            provenance: Provenance::Known,
+        };
+        let mut cluster = ReviewCluster {
+            id: 1,
+            variants: vec![
+                variant("a", 10, "2024-01-01"),
+                variant("b", 20, "2024-03-01"),
+                variant("c", 20, "2024-02-01"),
+            ],
+            shared_chunk_ratio: 0.9,
+            suggested: Policy::NewestWins,
+            evidence: vec![Evidence {
+                kind: "chunks".into(),
+                detail: "90% shared".into(),
+            }],
+        };
+        assert_eq!(suggested_keep(&cluster), Some(1));
+        cluster.suggested = Policy::LargestWins;
+        assert_eq!(suggested_keep(&cluster), Some(1), "tie keeps lower index");
+        cluster.suggested = Policy::KeepAll;
+        assert_eq!(suggested_keep(&cluster), None);
+        cluster.suggested = Policy::DecideLater;
+        assert_eq!(suggested_keep(&cluster), None);
+        cluster.variants.clear();
+        cluster.suggested = Policy::NewestWins;
+        assert_eq!(suggested_keep(&cluster), None);
+    }
 
     #[test]
     fn policy_screen_mapping_is_complete_and_unique() {
