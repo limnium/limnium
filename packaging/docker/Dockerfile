@@ -9,7 +9,7 @@
 # All third-party crates are pure Rust; the runtime image is a slim
 # Debian base with only CA certificates.
 
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.91-bookworm AS builder
 WORKDIR /src
 ARG SOURCE_DATE_EPOCH=0
 ENV SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} \

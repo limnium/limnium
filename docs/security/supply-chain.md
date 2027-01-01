@@ -15,7 +15,7 @@ by CI, what is a target, and what remains owner-gated. Related:
   pinned in `Cargo.toml`; the engine source is never modified here.
 - **Toolchain:** `rust-toolchain.toml` pins the workspace channel; the
   release and reproducibility workflows pin the exact Rust toolchain
-  (`1.100.1`) used for release packaging. The workspace MSRV is 1.85
+  (`1.100.1`) used for release packaging. The workspace MSRV is 1.91
   and is enforced on every PR by `.github/workflows/cli.yml`.
 - **Pure Rust product graph:** the CLI/daemon dependency graph is pure
   Rust with no C build dependencies (`unsafe_code = "deny"` at the
@@ -29,7 +29,7 @@ by CI, what is a target, and what remains owner-gated. Related:
   set for the pinned GPUI tree, Symphonia MPL-2.0, and webpki-roots).
 - **CI gates:** `fmt`, clippy pedantic `-D warnings`
   (`--all-targets --all-features`), tests on macOS/Linux/Windows, MSRV
-  1.85, `cargo-deny`, nightly fuzzing, soak and fault-matrix jobs.
+  1.91, `cargo-deny`, nightly fuzzing, soak and fault-matrix jobs.
 
 ## 2. SBOM
 

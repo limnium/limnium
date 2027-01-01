@@ -5269,7 +5269,7 @@ mod tests {
             let padding = gcm_padding_length(payload_len);
             assert!(padding >= 4, "minimum padding is 4 bytes");
             assert!(
-                (1 + payload_len + padding) % BLOCK_SIZE == 0,
+                (1 + payload_len + padding).is_multiple_of(BLOCK_SIZE),
                 "encrypted GCM block is aligned"
             );
             assert!(padding < 64, "padding is small");

@@ -434,7 +434,7 @@ fn decode_hex(text: &str, label: &str) -> Result<Vec<u8>> {
         return Err(corrupt(format!("invalid hex in {label}")));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16).unwrap_or(0);
         let lo = (pair[1] as char).to_digit(16).unwrap_or(0);
         out.push(((hi << 4) | lo) as u8);
@@ -3153,7 +3153,7 @@ fn set_file_mode(path: &Path, mode: u32) {
 }
 
 // `filetime`'s path-based helpers are deprecated in favour of
-// `std::fs::set_times_nofollow`, which is newer than the 1.85 MSRV.
+// `std::fs::set_times_nofollow`, which is unavailable on the MSRV toolchain.
 #[allow(deprecated)]
 fn apply_item_times(path: &Path, item: &BorgItem, symlink: bool) {
     let Some(mtime_ns) = item.mtime_ns else {

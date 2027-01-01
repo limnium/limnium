@@ -796,7 +796,7 @@ Threat-model limits of erasure (mirrored from the engine):
   and git sources (`deny.toml`).
 - CI (`.github/workflows/cli.yml`) gates every PR on `cargo fmt`,
   clippy with `--all-targets --all-features -- -D warnings`, tests on
-  macOS/Linux/Windows with all features, MSRV 1.85, and the license
+  macOS/Linux/Windows with all features, MSRV 1.91, and the license
   scan. `unsafe_code = deny` at the workspace level; the few platform
   FFI blocks carry audited allowances and SAFETY comments.
 - The engine is format-only and air-gapped; product paths invoke no

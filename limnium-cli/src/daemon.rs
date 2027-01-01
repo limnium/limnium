@@ -5644,7 +5644,7 @@ fn schedule_loop(shared: &Arc<Mutex<Shared>>, once: bool, stop: Option<&AtomicBo
                 run_scheduled_maintenance(shared);
                 run_scheduled_db_backups(shared);
                 run_scheduled_export(shared);
-                if cycle % AUDIT_EVERY_CYCLES == 0 {
+                if cycle.is_multiple_of(AUDIT_EVERY_CYCLES) {
                     run_periodic_audit(shared, cycle);
                 }
                 let rpo = shared.lock().map_or(300, |s| s.config.rpo_secs);

@@ -3133,7 +3133,7 @@ fn parse_catalog_record(record: &[u8]) -> Result<Option<CatRecord>> {
         return Err(corrupt("catalog record has an empty name"));
     }
     let mut units = Vec::with_capacity(name_len);
-    for pair in key[6..6 + name_len * 2].chunks_exact(2) {
+    for pair in key[6..6 + name_len * 2].as_chunks::<2>().0 {
         units.push(u16::from_be_bytes([pair[0], pair[1]]));
     }
     let name = String::from_utf16_lossy(&units);
@@ -3427,7 +3427,7 @@ fn set_file_mode(path: &Path, mode: u32) {
 }
 
 // `filetime`'s path-based helpers are deprecated in favour of
-// `std::fs::set_times_nofollow`, which is newer than the 1.85 MSRV.
+// `std::fs::set_times_nofollow`, which is unavailable on the MSRV toolchain.
 #[allow(deprecated)]
 fn apply_times(path: &Path, mtime_secs: Option<i64>, symlink: bool) {
     let Some(mtime_secs) = mtime_secs else {

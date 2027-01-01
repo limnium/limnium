@@ -59,7 +59,7 @@ See the corresponding `docs/*.md` pages and CLI tests under
 - Build and test locally: `cargo fmt --all -- --check`,
   `cargo clippy --workspace --exclude limnium-app --all-targets --all-features -- -D warnings`,
   `cargo test --workspace --exclude limnium-app`,
-  `cargo deny check` (pure Rust, MSRV 1.85, no new C dependencies).
+  `cargo deny check` (pure Rust, MSRV 1.91, no new C dependencies).
 - Documentation, tests, and changelog/release notes accompany behaviour
   changes. New CLI commands must have tests, docs, and locale entries
   when their top-level `about` is localized.

@@ -9,9 +9,9 @@ Thanks for helping build Limnium. The full engineering laws live in
   push tags. Version numbers and releases are the owner's decision.
 - **Review before merge.** Every change needs a PR with a clear
   description and green CI (`fmt`, clippy pedantic `-D warnings`, tests
-  on macOS/Linux/Windows, MSRV 1.85, `cargo-deny`, plus the assurance
+  on macOS/Linux/Windows, MSRV 1.91, `cargo-deny`, plus the assurance
   and trust checks where relevant).
-- **Pure Rust, no C dependencies.** MSRV 1.85, `unsafe_code = "deny"`
+- **Pure Rust, no C dependencies.** MSRV 1.91, `unsafe_code = "deny"`
   with narrow audited allowances only where unavoidable. Network access
   is opt-in; no telemetry.
 - **Determinism.** Identical inputs produce identical bytes; honor

@@ -470,7 +470,12 @@ fn is_isobmff_image(data: &[u8]) -> bool {
     let Some((major, compatible)) = ftyp_brands(data) else {
         return false;
     };
-    is_heif_image_brand(major) || compatible.chunks_exact(4).any(is_heif_image_brand)
+    is_heif_image_brand(major)
+        || compatible
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|brand| is_heif_image_brand(brand))
 }
 
 fn is_video_ftyp_brand(brand: &[u8]) -> bool {
@@ -621,7 +626,7 @@ fn decode_pnm(data: &[u8]) -> std::result::Result<RgbImage, String> {
             };
             let body = &data[pos..pos + needed];
             if channels == 3 {
-                for pixel in body.chunks_exact(3) {
+                for pixel in body.as_chunks::<3>().0 {
                     rgb.push([scale(pixel[0]), scale(pixel[1]), scale(pixel[2])]);
                 }
             } else {
@@ -652,7 +657,7 @@ fn decode_pnm(data: &[u8]) -> std::result::Result<RgbImage, String> {
             }
             let mut rgb = Vec::with_capacity(pixels);
             if channels == 3 {
-                for pixel in values.chunks_exact(3) {
+                for pixel in values.as_chunks::<3>().0 {
                     rgb.push([pixel[0], pixel[1], pixel[2]]);
                 }
             } else {
@@ -901,12 +906,12 @@ fn decode_png(data: &[u8]) -> std::result::Result<RgbImage, String> {
     let mut rgb = Vec::with_capacity(pixels);
     match frame.color_type {
         png::ColorType::Rgb => {
-            for pixel in bytes.chunks_exact(3) {
+            for pixel in bytes.as_chunks::<3>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
         png::ColorType::Rgba => {
-            for pixel in bytes.chunks_exact(4) {
+            for pixel in bytes.as_chunks::<4>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
@@ -916,7 +921,7 @@ fn decode_png(data: &[u8]) -> std::result::Result<RgbImage, String> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for pixel in bytes.chunks_exact(2) {
+            for pixel in bytes.as_chunks::<2>().0 {
                 rgb.push([pixel[0], pixel[0], pixel[0]]);
             }
         }
@@ -982,18 +987,18 @@ fn decode_jpeg(data: &[u8]) -> std::result::Result<RgbImage, String> {
             }
         }
         2 => {
-            for pixel in frame_bytes.chunks_exact(2) {
+            for pixel in frame_bytes.as_chunks::<2>().0 {
                 let value = pixel[0];
                 rgb.push([value, value, value]);
             }
         }
         3 => {
-            for pixel in frame_bytes.chunks_exact(3) {
+            for pixel in frame_bytes.as_chunks::<3>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
         4 => {
-            for pixel in frame_bytes.chunks_exact(4) {
+            for pixel in frame_bytes.as_chunks::<4>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
@@ -1046,11 +1051,11 @@ fn decode_webp(data: &[u8]) -> std::result::Result<RgbImage, String> {
         .map_err(|error| format!("WebP decode failed: {error}"))?;
     let mut rgb = Vec::with_capacity(pixels);
     if has_alpha {
-        for pixel in buffer.chunks_exact(4) {
+        for pixel in buffer.as_chunks::<4>().0 {
             rgb.push([pixel[0], pixel[1], pixel[2]]);
         }
     } else {
-        for pixel in buffer.chunks_exact(3) {
+        for pixel in buffer.as_chunks::<3>().0 {
             rgb.push([pixel[0], pixel[1], pixel[2]]);
         }
     }
@@ -1273,17 +1278,17 @@ fn decode_tiff(data: &[u8]) -> std::result::Result<RgbImage, String> {
             }
         }
         (true, 2) => {
-            for pixel in samples.chunks_exact(2) {
+            for pixel in samples.as_chunks::<2>().0 {
                 rgb.push([pixel[0], pixel[0], pixel[0]]);
             }
         }
         (false, 3) => {
-            for pixel in samples.chunks_exact(3) {
+            for pixel in samples.as_chunks::<3>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
         (false, 4) => {
-            for pixel in samples.chunks_exact(4) {
+            for pixel in samples.as_chunks::<4>().0 {
                 rgb.push([pixel[0], pixel[1], pixel[2]]);
             }
         }
@@ -1856,7 +1861,7 @@ fn rgb_from_rgba8(
         ));
     }
     let mut rgb = Vec::with_capacity(pixels);
-    for pixel in data.chunks_exact(4) {
+    for pixel in data.as_chunks::<4>().0 {
         rgb.push([pixel[0], pixel[1], pixel[2]]);
     }
     Ok(RgbImage { width, height, rgb })
@@ -1867,7 +1872,9 @@ fn is_avif_brand(data: &[u8]) -> bool {
         brand_equals(major, b"avif")
             || brand_equals(major, b"avis")
             || compatible
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|brand| brand_equals(brand, b"avif") || brand_equals(brand, b"avis"))
     })
 }
@@ -1888,7 +1895,9 @@ fn is_heif_sequence_candidate(data: &[u8], extension: &str) -> bool {
             .iter()
             .any(|expected| brand_equals(major, expected))
             || compatible
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|brand| brand_equals(brand, b"avis") || brand_equals(brand, b"msf1"))
     });
     brand || matches!(extension, "heics" | "avis" | "avifs")

@@ -818,8 +818,8 @@ scripts/update-distribution-manifests.py --version X.Y.Z \
 `scripts/release-macos.sh` and `scripts/package-macos-app.sh` build with:
 
 - `--locked` (no lockfile drift),
-- the toolchain from `rust-toolchain.toml` (`stable`, MSRV 1.85 for the
-  engine crates),
+- the toolchain from `rust-toolchain.toml` (`stable`, MSRV 1.91 for the
+  workspace; engine crates declare 1.85),
 - `SOURCE_DATE_EPOCH` (tag commit timestamp by default),
 - `ZERO_AR_DATE=1`, `TZ=UTC`, `LC_ALL=C`,
 - `CARGO_INCREMENTAL=0`,

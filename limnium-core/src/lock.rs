@@ -48,7 +48,7 @@ impl LockGuard {
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        // fs2's trait method, not std's 1.89 inherent `unlock` (MSRV 1.85).
+        // fs2's trait method, not std's 1.89 inherent `unlock` (unambiguous at MSRV 1.91).
         let _ = FileExt::unlock(&self.file);
     }
 }

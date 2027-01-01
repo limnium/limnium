@@ -750,7 +750,7 @@ fn parse_safetensors_weights(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
         )));
     }
     let mut weights = Vec::with_capacity(floats);
-    for chunk in data[start..end].chunks_exact(4) {
+    for chunk in data[start..end].as_chunks::<4>().0 {
         weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok((rows, dim, weights))
