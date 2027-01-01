@@ -18,6 +18,8 @@ that drive it; commands marked **planned** are not in the CLI yet.
 | U9 | Cross-platform (macOS ⇄ Windows ⇄ Linux) | [universal metadata fidelity #23](https://github.com/limnium/limnium/issues/23), [Windows IPC/service #55](https://github.com/limnium/limnium/issues/55) | **Available.** The CLI/daemon build and test on macOS, Linux and Windows (`limnium restore` restores mtimes on all three); the GPUI desktop app is macOS-first ([#26](https://github.com/limnium/limnium/issues/26)). |
 | U10 | Servers / VMs / databases — the case Time Machine tells users to exclude | [incremental engine #16](https://github.com/limnium/limnium/issues/16), [CDC sub-file dedup #10](https://github.com/limnium/limnium/issues/10), [extract/restore throughput #9](https://github.com/limnium/limnium/issues/9) | **Available.** `limnium backup /var/lib/vm --chunk-kb 64` (content-defined chunking: a 20 GB VM with 1 MB changed costs megabytes); unchanged trees read zero content bytes. |
 
+| U11 | Own your cloud photos — repair a Google Takeout export | [takeout repair #326](https://github.com/limnium/limnium/issues/326) | **Available.** `limnium import takeout --source ~/takeout --to ~/Pictures/GoogleTakeoutClean`; then `limnium backup ~/Pictures/GoogleTakeoutClean --tag takeout`. See [takeout.md](takeout.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):

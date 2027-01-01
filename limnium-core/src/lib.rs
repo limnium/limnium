@@ -113,6 +113,7 @@ mod ssh_agent;
 pub mod ssh_config;
 pub mod tar;
 pub mod target;
+pub mod takeout;
 pub mod text_extract;
 pub mod tier;
 pub mod tierpolicy;

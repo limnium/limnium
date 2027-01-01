@@ -5211,6 +5211,29 @@ enum ImportAction {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Repair an extracted Google Takeout photo export into a clean,
+    /// dated, deduplicated staging library (#326). The source directory
+    /// is read-only; exact duplicates across year and album folders are
+    /// collapsed to one canonical copy, capture timestamps are restored
+    /// from sidecar JSON, and a deterministic report is written.
+    Takeout {
+        /// Extracted Takeout directory (containing `Google Photos/`), or
+        /// the `Google Photos` folder itself.
+        #[arg(long)]
+        source: PathBuf,
+        /// Destination staging library directory (new or empty, a previous
+        /// Takeout import directory, or any directory with --force).
+        #[arg(long)]
+        to: PathBuf,
+        /// Do not set staged file mtimes from Takeout sidecar capture
+        /// timestamps (metadata is still recorded in the report).
+        #[arg(long = "no-recover-timestamps")]
+        no_recover_timestamps: bool,
+        /// Allow writing into a non-empty directory that is not a previous
+        /// Takeout import. Existing files are never deleted.
+        #[arg(long)]
+        force: bool,
+    },
     /// List attached read-only repositories.
     List,
     /// Detach an attached read-only repository (by name or repo path).
@@ -10861,6 +10884,23 @@ fn import_cmd(
         ATTACHMENT_KIND_TIME_MACHINE,
     };
     match action {
+        ImportAction::Takeout {
+            source,
+            to,
+            no_recover_timestamps,
+            force,
+        } => {
+            let report = limnium_core::takeout::import_takeout(
+                &source,
+                &to,
+                &limnium_core::takeout::TakeoutOptions {
+                    recover_timestamps: !no_recover_timestamps,
+                    force,
+                },
+            )?;
+            serde_json::to_value(report)
+                .map_err(|error| limnium_core::VaultError::Corrupt(error.to_string()))
+        }
         ImportAction::List => {
             let store = AttachmentStore::load(vault_dir)?;
             serde_json::to_value(&store)
@@ -19421,6 +19461,27 @@ fn print_setup(value: &serde_json::Value) {
 }
 
 fn print_import(value: &serde_json::Value) {
+    if value.get("copied_files").is_some() && value.get("duplicate_files").is_some() {
+        println!(
+            "takeout: staged {} file(s) · {} · {} duplicate(s) omitted · {} timestamp(s) recovered · {} album(s)",
+            value["copied_files"],
+            fmt_bytes(value["copied_bytes"].as_u64().unwrap_or(0)),
+            value["duplicate_files"],
+            value["timestamps_recovered"],
+            value["albums"].as_array().map_or(0, std::vec::Vec::len),
+        );
+        if let Some(path) = value["destination"].as_str() {
+            println!("  library: {path}");
+        }
+        if let Some(warnings) = value["warnings"].as_array() {
+            for warning in warnings {
+                if let Some(text) = warning.as_str() {
+                    println!("  warning: {text}");
+                }
+            }
+        }
+        return;
+    }
     let kind = value["kind"].as_str().unwrap_or("restic");
     if let Some(list) = value["snapshots"].as_array() {
         println!(
