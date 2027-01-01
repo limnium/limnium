@@ -203,6 +203,61 @@ decides which version gets tagged. Credentials live only in the GitHub
 secrets store / the local keychain; nothing credential-related is written
 to the repository or build artifacts.
 
+### Provisioning the owner secrets (exact commands)
+
+The workflow reads these exact names: `APPLE_ASC_API_KEY_P8` (not
+`APPLE_ASC_API_KEY`), requires `APPLE_CERTIFICATE_P12_PASSWORD` for the
+`.p12`, and reads `SPARKLE_PUBLIC_ED_KEY` as a **repository variable**
+(`vars.SPARKLE_PUBLIC_ED_KEY`), not a secret.
+
+1. **Developer ID Application certificate + `.p12`**: in Xcode → Settings
+   → Accounts → Manage Certificates, create a Developer ID Application
+   certificate (or create one via Certificates, Identifiers & Profiles
+   with a CSR). Download the `.cer`, import it into the login keychain,
+   and confirm:
+
+   ```sh
+   security find-identity -v -p codesigning
+   ```
+
+   In Keychain Access → My Certificates, right-click the certificate →
+   Export… → Personal Information Exchange (`.p12`), set an export
+   password, and save `DeveloperIDApplication.p12`. Record the 10-character
+   Team ID from the Apple Developer membership page.
+
+2. **App Store Connect API key**: in App Store Connect → Users and Access
+   → Integrations (Keys) → App Store Connect API, create a Team Key with
+   the Developer (or App Manager) role, download `AuthKey_<KEY_ID>.p8`,
+   and record the Key ID and Issuer ID.
+
+3. **Base64-encode the binary credentials without line breaks**:
+
+   ```sh
+   base64 -i DeveloperIDApplication.p12 | tr -d '\n' > /tmp/limnium-cert.b64
+   base64 -i AuthKey_<KEY_ID>.p8 | tr -d '\n' > /tmp/limnium-asc.b64
+   ```
+
+4. **Set the GitHub secrets and variable** (use a separate random CI
+   keychain password; never reuse your login password):
+
+   ```sh
+   gh secret set APPLE_CERTIFICATE_P12 --repo limnium/limnium < /tmp/limnium-cert.b64
+   gh secret set APPLE_CERTIFICATE_P12_PASSWORD --repo limnium/limnium --body '<p12 export password>'
+   gh secret set APPLE_KEYCHAIN_PASSWORD --repo limnium/limnium --body "$(openssl rand -base64 32)"
+   gh secret set APPLE_TEAM_ID --repo limnium/limnium --body '<TEAM_ID>'
+   gh secret set APPLE_ASC_API_KEY_ID --repo limnium/limnium --body '<KEY_ID>'
+   gh secret set APPLE_ASC_ISSUER_ID --repo limnium/limnium --body '<ISSUER_ID>'
+   gh secret set APPLE_ASC_API_KEY_P8 --repo limnium/limnium < /tmp/limnium-asc.b64
+   # Optional; omit to let the packaging script resolve the identity by Team ID:
+   gh secret set APPLE_SIGNING_IDENTITY --repo limnium/limnium \
+     --body 'Developer ID Application: <Name> (<TEAM_ID>)'
+   gh secret list --repo limnium/limnium
+   ```
+
+   Follow the Sparkle key steps below to set `SPARKLE_EDDSA_PRIVATE_KEY`
+   and `SPARKLE_PUBLIC_ED_KEY`, then verify
+   `gh variable list --repo limnium/limnium`.
+
 Manual verification commands:
 
 ```sh
@@ -945,16 +1000,53 @@ warns and skips gracefully.
 
 Owner setup (one-time):
 
-1. Run Sparkle's `generate_keys` (from the Sparkle release tools) to create
-   the Ed25519 key pair.
-2. Store the private key as the `SPARKLE_EDDSA_PRIVATE_KEY` secret.
-3. Set the repository variable `SPARKLE_PUBLIC_ED_KEY` to the public key
-   (or pass `--sparkle-public-key` locally) so packed apps carry the real
-   `SUPublicEDKey`.
-4. Deploy the `appcast.xml` release asset to
-   `https://www.limnium.org/updates/appcast.xml` in the site repository
-   (the site repository is not part of this repo; the workflow does not
-   push to it).
+1. Run Sparkle 2.11.0's `generate_keys` from the repository's pinned tools
+   helper. It creates the Ed25519 key pair in your login keychain and
+   prints the public key:
+
+   ```sh
+   DIST="$(scripts/fetch-sparkle.sh --dist)"
+   "$DIST/bin/generate_keys"
+   "$DIST/bin/generate_keys" -p > /tmp/limnium-sparkle-public.txt
+   "$DIST/bin/generate_keys" -x "$HOME/limnium-sparkle-private-key.txt"
+   ```
+
+   Back up `~/limnium-sparkle-private-key.txt` offline; it is the private
+   signing seed. If the key already exists in the keychain, `-p` and `-x`
+   read it instead of replacing it.
+
+2. Store the exported private key file's contents as the
+   `SPARKLE_EDDSA_PRIVATE_KEY` secret, and the public key as the
+   `SPARKLE_PUBLIC_ED_KEY` **repository variable** (the workflow passes it
+   to packaging; it is not read as a secret):
+
+   ```sh
+   gh secret set SPARKLE_EDDSA_PRIVATE_KEY --repo limnium/limnium \
+     < "$HOME/limnium-sparkle-private-key.txt"
+   gh variable set SPARKLE_PUBLIC_ED_KEY --repo limnium/limnium \
+     --body "$(cat /tmp/limnium-sparkle-public.txt)"
+   ```
+
+3. Set both before cutting the first signed release: packaging embeds
+   `SUPublicEDKey` at build time, and the release workflow signs
+   `appcast.xml` only when `SPARKLE_EDDSA_PRIVATE_KEY` exists.
+
+4. After the first signed release, deploy its `appcast.xml` release asset
+   to `https://www.limnium.org/updates/appcast.xml` in the separate site
+   repository (the workflow uploads the asset and reads the live feed as
+   its base when present, but never pushes to the site repo):
+
+   ```sh
+   gh release download vX.Y.Z --repo limnium/limnium \
+     --pattern appcast.xml -O /tmp/appcast.xml
+   # In a limnium/limnium.github.io branch:
+   mkdir -p public/updates
+   cp /tmp/appcast.xml public/updates/appcast.xml
+   ```
+
+   Merge that change through a site PR; the site deploy publishes it at
+   `https://www.limnium.org/updates/appcast.xml`. Repeat for each release
+   (the workflow picks up the newly deployed live feed for the next entry).
 
 ### Runtime integration and opt-out
 
@@ -1055,18 +1147,49 @@ Owner setup (one-time):
 Manual end-to-end checklist (owner, once keys exist):
 
 1. Generate the Ed25519 pair with Sparkle's `generate_keys`; store the
-   private key as `SPARKLE_EDDSA_PRIVATE_KEY` and the public key as
-   `SPARKLE_PUBLIC_ED_KEY`.
-2. Release version N through the workflow and install `Limnium.app` from
-   the DMG into `/Applications`.
-3. Release version N+1; confirm the workflow's `dist/appcast.xml` entry
-   carries the new `sparkle:version`, `sparkle:edSignature`, `length`,
-   and release notes, and is published at `SUFeedURL`.
-4. Launch version N, choose **Limnium → Check for Updates…**, and verify
+   private key as `SPARKLE_EDDSA_PRIVATE_KEY` and the public key as the
+   `SPARKLE_PUBLIC_ED_KEY` variable (exact commands above).
+2. Bump the workspace version on a PR and merge it; decide the version.
+   Push the owner-only tag `vX.Y.Z` from the merged commit (or dispatch
+   `release.yml` with `version=X.Y.Z` at the tag ref) and wait for the
+   release workflow to finish. Verify its log shows signing, notarization
+   and stapling with no `ad-hoc` warning.
+3. Verify the published artifacts:
+
+   ```sh
+   shasum -a 256 -c SHA256SUMS
+   gh attestation verify Limnium-X.Y.Z.dmg --repo limnium/limnium
+   spctl -a -t exec -vv /Applications/Limnium.app
+   xcrun stapler validate /Applications/Limnium.app
+   codesign -dv --verbose=4 /Applications/Limnium.app
+   xcrun stapler validate Limnium-X.Y.Z.dmg
+   defaults read /Applications/Limnium.app/Contents/Info SUPublicEDKey
+   defaults read /Applications/Limnium.app/Contents/Info SUFeedURL
+   ```
+
+   `spctl` must report accepted, `codesign` must show the Developer ID and
+   Team ID, `SUPublicEDKey` must equal `SPARKLE_PUBLIC_ED_KEY`, and
+   `SUFeedURL` must be `https://www.limnium.org/updates/appcast.xml`.
+4. Download the release asset `appcast.xml` and publish it at
+   `public/updates/appcast.xml` in the site repository (commands above);
+   confirm `curl -fsSL https://www.limnium.org/updates/appcast.xml |
+   xmllint --noout -` succeeds and the entry carries the new
+   `sparkle:version`, `sparkle:edSignature`, `length`, and release notes.
+5. Launch version N, choose **Limnium → Check for Updates…**, and verify
    Sparkle prompts, installs N+1, and relaunches the app.
-5. Disable automatic checks in **Settings → Updates**, relaunch, and
+6. Disable automatic checks in **Settings → Updates**, relaunch, and
    confirm the toggle stays off and no feed request is made; re-enable it
-   and confirm the weekly schedule returns. A workflow run without
+   and confirm the weekly schedule returns.
+7. Update user-facing copy after a verified notarized release: the site
+   download badge/body and verification commands (`src/data/download.ts`
+   in `limnium/limnium.github.io`), the comparison packaging row
+   (`src/data/comparisons.ts`), all 11 locale catalogs
+   (`meta.download.description`, `download.lead`,
+   `download.badge.signed`, and solution/compare limits that mention
+   pending notarization), docs/getting-started pages, and the threat
+   model's release-tags owner action; then close issue #198.
+
+A workflow run without
    `SPARKLE_EDDSA_PRIVATE_KEY` should warn and skip the appcast step
    without failing.
 
