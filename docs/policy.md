@@ -46,6 +46,7 @@ refuses).
 | `worm` | `mode`, `retention_days`, `lock_manifests`, `lock_slabs`, `providers`, `local_append_only` | Object Lock / WORM policy (see [ransomware.md](ransomware.md)) |
 | `anomaly` | see [ransomware.md](ransomware.md) | configurable anomaly thresholds |
 | `classification` | `enabled`, `categories`, `search`/`display`/`export`/`share`/`agent`/`mcp` (`allow` \| `redact` \| `block`), `unexpected_paths`, `stale_after_days`, `alert_on_exfiltration` | on-device DSPM/DLP policy (see [classification.md](classification.md)) |
+| `agents` | `enabled`, `max_risk` (`low` \| `medium` \| `high`), `block_destructive`, `require_confirmation`, `auto_checkpoint`, `allowed_workspaces`, `blocked_paths`, `alert_on_destructive` | governed agentic operations (#296; see [agents.md](agents.md)) |
 
 Serialization is deterministic: fixed field order, `BTreeMap` maps, and
 sorted lists — the same policy produces byte-identical output.
@@ -320,6 +321,24 @@ The engine is off unless you explicitly run `limnium classify scan`;
 policy enforcement only applies when `classification.enabled` is true.
 Validation rejects unknown categories/rules, empty patterns, and a zero
 `stale_after_days`.
+
+## Agent governance policy (#296)
+
+The `agents` section governs AI agent and MCP operations
+([`agents.md`](agents.md)):
+
+* `enabled` turns on the agent governance rules; `max_risk` (`low`,
+  `medium`, `high`; default `high`) marks higher-risk inventory entries
+  `policy_allowed: false`.
+* `block_destructive` refuses `restore`/`rollback` outright;
+  `require_confirmation` (default true) requires a single-use approval
+  bound to the exact arguments and plan; `auto_checkpoint` (default
+  true) checkpoints destinations/workspaces before write tools.
+* `allowed_workspaces` and `blocked_paths` restrict destinations.
+  Paths inside the vault directory and snapshot sources under a legal
+  hold are always refused.
+* `alert_on_destructive` (default true) raises `agent_anomaly` for
+  destructive diffs and `agent_blocked` for refused actions.
 
 ## Applying a policy
 

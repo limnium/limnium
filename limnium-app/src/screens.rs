@@ -6713,7 +6713,9 @@ impl LimniumApp {
                     | limnium_core::AlertKind::RansomwareSuspected
                     | limnium_core::AlertKind::Anomaly
                     | limnium_core::AlertKind::SlaBreach
-                    | limnium_core::AlertKind::DataExfiltration => theme::danger(),
+                    | limnium_core::AlertKind::DataExfiltration
+                    | limnium_core::AlertKind::AgentBlocked
+                    | limnium_core::AlertKind::AgentAnomaly => theme::danger(),
                     limnium_core::AlertKind::AtRisk
                     | limnium_core::AlertKind::LowSpace
                     | limnium_core::AlertKind::DuplicatesFound
@@ -15211,7 +15213,9 @@ impl LimniumApp {
                     | limnium_core::notify::AlertKind::RansomwareSuspected
                     | limnium_core::notify::AlertKind::Anomaly
                     | limnium_core::notify::AlertKind::SlaBreach
-                    | limnium_core::notify::AlertKind::DataExfiltration => theme::danger(),
+                    | limnium_core::notify::AlertKind::DataExfiltration
+                    | limnium_core::notify::AlertKind::AgentBlocked
+                    | limnium_core::notify::AlertKind::AgentAnomaly => theme::danger(),
                     limnium_core::notify::AlertKind::AtRisk
                     | limnium_core::notify::AlertKind::LowSpace
                     | limnium_core::notify::AlertKind::DuplicatesFound
