@@ -1,76 +1,122 @@
-//! Custom-painted widgets: the sunburst map and small shared bits.
+//! Custom-painted widgets: the sunburst map, timeline chart, donut ring,
+//! and small shared components.
 
-use crate::geometry::{point_on_circle, Segment, TAU};
+use std::sync::Arc;
+
+use crate::geometry::{
+    nearest_timeline_index, point_on_circle, timeline_layout, Segment, SUN_MAX_DEPTH, TAU,
+};
 use crate::model::NodeKind;
 use crate::theme::{self, dim};
-use gpui::{point, prelude::*, px, Bounds, PathBuilder, Pixels, Rgba, Window};
+use gpui::{
+    point, prelude::*, px, relative, Bounds, Font, FontFeatures, FontWeight, PathBuilder, Pixels,
+    Rgba, Window,
+};
 
 /// Layout constants for the sunburst (docs/design/app-ux.md §3.3).
 pub const SUN_SIZE: f32 = 380.0;
-const HOLE: f64 = 40.0;
 const MIN_SPAN: f64 = 0.05;
-const MAX_DEPTH: usize = 4;
+/// Horizontal inset reserved for the first/last timeline dots.
+pub const TIMELINE_MARGIN: f64 = 28.0;
+/// Vertical extent of the timeline canvas.
+pub const TIMELINE_HEIGHT: f32 = 240.0;
 
 pub fn partition_segments(root: &crate::model::TreeNode) -> Vec<Segment> {
-    crate::geometry::partition(root, MIN_SPAN, MAX_DEPTH)
+    crate::geometry::partition(root, MIN_SPAN, SUN_MAX_DEPTH)
 }
 
-/// Hue for a segment: its top-level ancestor's palette slot; files are
-/// grey; consolidated groups get muted grey-blue.
-fn color_for(seg: &Segment, top_slot: usize) -> Rgba {
+/// Visual options for [`paint`]. `hover` highlights one segment (the
+/// pointer target of the interactive explorer); `color_change` swaps the
+/// kind palette for the change dimension — new in this snapshot versus
+/// carried forward by reference (docs/design/app-ux.md §3.3).
+#[derive(Clone, Debug, Default)]
+pub struct SunburstStyle {
+    pub hover: Option<usize>,
+    pub color_change: bool,
+}
+
+/// Hue for a segment in kind mode: its top-level ancestry's palette
+/// slot; files are grey; consolidated groups get muted grey-blue.
+/// Carried-forward content is desaturated to 45% so the change
+/// dimension reads even in kind mode.
+fn color_for(seg: &Segment, color_change: bool) -> Rgba {
+    if color_change {
+        if seg.consolidated {
+            return dim(theme::file_grey(), 0.22);
+        }
+        return if seg.carried {
+            dim(theme::file_grey(), 0.4)
+        } else {
+            theme::accent()
+        };
+    }
     if seg.consolidated {
         return dim(theme::file_grey(), 0.5);
     }
     if seg.kind == NodeKind::File {
-        theme::file_grey()
+        return theme::file_grey();
+    }
+    // Top-level ancestry index drives the palette slot, so a slice keeps
+    // the same colour however deep the tree is drawn (and the legend in
+    // the list can use the same index).
+    let top = seg.path.first().copied().unwrap_or(0);
+    let base = theme::palette(top % theme::active().palette.len());
+    if seg.carried {
+        dim(base, 0.45)
     } else {
-        let base = theme::palette(top_slot);
-        if seg.carried {
-            dim(base, 0.45)
-        } else {
-            base
-        }
+        base
     }
 }
 
 /// Paint the sunburst into `bounds`. Segments must come from
-/// [`partition_segments`]; draw order carries the top-level palette
-/// slot.
-pub fn paint(window: &mut Window, bounds: Bounds<Pixels>, segments: &[Segment]) {
+/// [`partition_segments`].
+pub fn paint(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    segments: &[Segment],
+    style: &SunburstStyle,
+) {
     let ox = f64::from(bounds.origin.x);
     let oy = f64::from(bounds.origin.y);
     let side = f64::from(bounds.size.width.min(bounds.size.height));
     let cx = ox + side / 2.0;
     let cy = oy + side / 2.0;
-    let max_r = side / 2.0 - 2.0;
-    let max_rings = MAX_DEPTH;
-    let ring = (max_r - HOLE) / max_rings as f64;
+    let (hole, ring) = crate::geometry::sunburst_ring(side);
 
-    let mut slot = 0usize;
-    for seg in segments {
-        if seg.depth == 0 {
-            slot += 1;
-        }
-        let r_in = HOLE + ring * seg.depth as f64;
+    for (index, seg) in segments.iter().enumerate() {
+        let r_in = hole + ring * seg.depth as f64;
         let r_out = r_in + ring;
         let span = seg.end - seg.start;
         if span <= 1e-4 {
             continue;
         }
-        let color = color_for(seg, slot.wrapping_sub(1));
-        paint_sector(
-            window,
-            &Sector {
-                cx,
-                cy,
-                r_in,
-                r_out,
-                a0: seg.start,
-                a1: seg.end,
-            },
-            color,
-        );
+        // Hairline gaps between neighbours keep the rings legible at a
+        // glance without drawing explicit separators.
+        let pad = (span * 0.02).min(0.006);
+        let sector = Sector {
+            cx,
+            cy,
+            r_in,
+            r_out,
+            a0: seg.start + pad,
+            a1: seg.end - pad,
+        };
+        let base = color_for(seg, style.color_change);
+        let hovered = style.hover == Some(index);
+        let color = if hovered { highlighted(base) } else { base };
+        paint_sector(window, &sector, color);
+        if hovered {
+            stroke_sector(window, &sector, dim(theme::fg(), 0.9), 1.5);
+        }
     }
+}
+
+fn highlighted(color: Rgba) -> Rgba {
+    let hsla = gpui::Hsla::from(color);
+    Rgba::from(gpui::Hsla {
+        l: (hsla.l + 0.12).min(1.0),
+        ..hsla
+    })
 }
 
 struct Sector {
@@ -82,7 +128,8 @@ struct Sector {
     a1: f64,
 }
 
-fn paint_sector(window: &mut Window, sector: &Sector, color: Rgba) {
+/// Build a closed annular-sector path (or its outline) into `b`.
+fn sector_path(b: &mut PathBuilder, sector: &Sector) {
     let Sector {
         cx,
         cy,
@@ -106,7 +153,6 @@ fn paint_sector(window: &mut Window, sector: &Sector, color: Rgba) {
         let (x1, y1) = point_on_circle(cx, cy, r_out, s1);
         let (x2, y2) = point_on_circle(cx, cy, r_in, s1);
         let (x3, y3) = point_on_circle(cx, cy, r_in, s0);
-        let mut b = PathBuilder::fill();
         b.move_to(point(px(x0 as f32), px(y0 as f32)));
         b.arc_to(
             point(px(r_out as f32), px(r_out as f32)),
@@ -124,10 +170,416 @@ fn paint_sector(window: &mut Window, sector: &Sector, color: Rgba) {
             point(px(x3 as f32), px(y3 as f32)),
         );
         b.close();
+    }
+}
+
+fn paint_sector(window: &mut Window, sector: &Sector, color: Rgba) {
+    let mut b = PathBuilder::fill();
+    sector_path(&mut b, sector);
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn stroke_sector(window: &mut Window, sector: &Sector, color: Rgba, width: f32) {
+    let mut b = PathBuilder::stroke(px(width));
+    sector_path(&mut b, sector);
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+// ---- donut ring chart ------------------------------------------------
+
+/// Multi-segment donut (Gemini-style summary ring). `segments` are
+/// `(fraction, colour)` pairs painted clockwise from 12 o'clock; the
+/// caller overlays centre content with an absolutely positioned child.
+pub fn donut(segments: Vec<(f32, Rgba)>, size: f32, thickness: f32) -> gpui::Div {
+    let total: f32 = segments.iter().map(|(fraction, _)| fraction.max(0.0)).sum();
+    gpui::div().size(px(size)).child(
+        gpui::canvas(
+            move |_, _, _| {},
+            move |bounds, (), window, _cx| {
+                paint_donut(window, bounds, &segments, total, thickness);
+            },
+        )
+        .size(px(size)),
+    )
+}
+
+fn paint_donut(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    segments: &[(f32, Rgba)],
+    total: f32,
+    thickness: f32,
+) {
+    let ox = f64::from(bounds.origin.x);
+    let oy = f64::from(bounds.origin.y);
+    let diameter = f64::from(bounds.size.width.min(bounds.size.height));
+    let cx = ox + diameter / 2.0;
+    let cy = oy + diameter / 2.0;
+    let r_out = diameter / 2.0 - 1.0;
+    let r_in = (r_out - f64::from(thickness)).max(0.0);
+    // Empty track ring so a zero-value chart still reads as a chart.
+    let track = Sector {
+        cx,
+        cy,
+        r_in,
+        r_out,
+        a0: 0.0,
+        a1: TAU,
+    };
+    paint_sector(window, &track, dim(theme::border_hi(), 0.55));
+    if total <= 0.0 {
+        return;
+    }
+    let gap = 0.022_f64;
+    let mut start = 0.0_f64;
+    for (fraction, color) in segments {
+        let fraction = fraction.max(0.0);
+        if fraction <= 0.0 {
+            continue;
+        }
+        let sweep = f64::from(fraction / total) * TAU;
+        if sweep <= gap * 2.0 {
+            start += sweep;
+            continue;
+        }
+        let sector = Sector {
+            cx,
+            cy,
+            r_in,
+            r_out,
+            a0: start + gap,
+            a1: start + sweep - gap,
+        };
+        paint_sector(window, &sector, *color);
+        start += sweep;
+    }
+}
+
+// ---- interactive timeline --------------------------------------------
+
+/// One plotted point on the timeline chart.
+#[derive(Clone, Copy, Debug)]
+pub struct TimelinePoint {
+    pub time_ms: u64,
+    /// Normalized 0..1 magnitude (dot size and stem height).
+    pub weight: f32,
+    /// `true` draws the bright accent mark (new data / changed version);
+    /// `false` draws the muted carried-forward mark.
+    pub changed: bool,
+}
+
+/// Paint the timeline: a soft grid, stems from the baseline, dots sized
+/// by `weight`, a selection ring and a hover halo. Horizontal positions
+/// use the same [`timeline_layout`] the pointer hit-test uses, so clicks
+/// always land on the dot that was painted.
+#[allow(clippy::too_many_lines)]
+pub fn paint_timeline(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    points: &[TimelinePoint],
+    selected: Option<usize>,
+    hover: Option<usize>,
+) {
+    let ox = f64::from(bounds.origin.x);
+    let oy = f64::from(bounds.origin.y);
+    let width = f64::from(bounds.size.width);
+    let height = f64::from(bounds.size.height);
+    if width <= TIMELINE_MARGIN * 2.0 || height <= 40.0 {
+        return;
+    }
+    let baseline = oy + height - 26.0;
+    let top = oy + 18.0;
+    let usable_h = (baseline - top).max(1.0);
+    let left = ox + TIMELINE_MARGIN;
+    let right = ox + width - TIMELINE_MARGIN;
+
+    // Horizontal guides at 25/50/75% of the plot, plus a baseline.
+    for fraction in [0.25_f64, 0.5, 0.75] {
+        let y = top + usable_h * fraction;
+        let mut b = PathBuilder::stroke(px(1.0));
+        b.move_to(point(px(left as f32), px(y as f32)));
+        b.line_to(point(px(right as f32), px(y as f32)));
         if let Ok(path) = b.build() {
-            window.paint_path(path, color);
+            window.paint_path(path, dim(theme::border(), 0.45));
         }
     }
+    let mut base = PathBuilder::stroke(px(1.0));
+    base.move_to(point(px(left as f32), px(baseline as f32)));
+    base.line_to(point(px(right as f32), px(baseline as f32)));
+    if let Ok(path) = base.build() {
+        window.paint_path(path, theme::border_hi());
+    }
+
+    let times: Vec<u64> = points.iter().map(|p| p.time_ms).collect();
+    let xs = timeline_layout(&times, width, TIMELINE_MARGIN);
+    for (index, mark) in points.iter().enumerate() {
+        let x = ox + xs[index];
+        let weight = f64::from(mark.weight.clamp(0.0, 1.0));
+        let stem_h = usable_h * (0.18 + weight * 0.78);
+        let dot_cy = baseline - stem_h;
+        let radius = 4.5 + weight * 7.5;
+        let is_selected = selected == Some(index);
+        let is_hover = hover == Some(index);
+        let accent = if mark.changed {
+            theme::accent()
+        } else {
+            theme::fg_muted()
+        };
+        let dimmed = if mark.changed {
+            dim(accent, if is_selected || is_hover { 1.0 } else { 0.55 })
+        } else {
+            dim(accent, if is_selected || is_hover { 0.9 } else { 0.45 })
+        };
+        // Stem.
+        let mut stem = PathBuilder::stroke(px(if is_selected { 2.4 } else { 1.6 }));
+        stem.move_to(point(px(x as f32), px(baseline as f32)));
+        stem.line_to(point(px(x as f32), px((dot_cy + radius) as f32)));
+        if let Ok(path) = stem.build() {
+            window.paint_path(
+                path,
+                if is_selected {
+                    accent
+                } else {
+                    dim(accent, 0.35)
+                },
+            );
+        }
+        // Hover halo, then dot, then selection ring.
+        if is_hover || is_selected {
+            paint_circle(
+                window,
+                x,
+                dot_cy,
+                radius + if is_selected { 6.0 } else { 5.0 },
+                dim(if is_selected { theme::fg() } else { accent }, 0.14),
+            );
+        }
+        paint_circle(window, x, dot_cy, radius, dimmed);
+        if is_selected {
+            paint_circle_stroke(window, x, dot_cy, radius + 2.5, theme::fg(), 1.8);
+        } else if is_hover {
+            paint_circle_stroke(window, x, dot_cy, radius + 2.0, accent, 1.4);
+        }
+    }
+}
+
+fn paint_circle(window: &mut Window, cx: f64, cy: f64, radius: f64, color: Rgba) {
+    let mut b = PathBuilder::fill();
+    let rad = point(px(radius as f32), px(radius as f32));
+    let right = point(px((cx + radius) as f32), px(cy as f32));
+    let left = point(px((cx - radius) as f32), px(cy as f32));
+    b.move_to(right);
+    b.arc_to(rad, px(0.0), false, true, left);
+    b.arc_to(rad, px(0.0), false, true, right);
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_circle_stroke(
+    window: &mut Window,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    color: Rgba,
+    width: f32,
+) {
+    let mut b = PathBuilder::stroke(px(width));
+    let rad = point(px(radius as f32), px(radius as f32));
+    let right = point(px((cx + radius) as f32), px(cy as f32));
+    let left = point(px((cx - radius) as f32), px(cy as f32));
+    b.move_to(right);
+    b.arc_to(rad, px(0.0), false, true, left);
+    b.arc_to(rad, px(0.0), false, true, right);
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Hit-test a timeline canvas: local `x` (pixels from the canvas left)
+/// resolves to the nearest dot index within 22 px.
+pub fn timeline_hit(times_ms: &[u64], width: f64, x: f64) -> Option<usize> {
+    let xs = timeline_layout(times_ms, width, TIMELINE_MARGIN);
+    nearest_timeline_index(&xs, x, 22.0)
+}
+
+// ---- typography & shared components ---------------------------------
+
+/// System UI font with tabular lining figures so changing numbers do
+/// not jitter (docs/design/app-ux.md §5).
+#[must_use]
+pub fn tabular(weight: FontWeight) -> Font {
+    let mut font = gpui::font(".SystemUIFont");
+    font.features = FontFeatures(Arc::new(vec![
+        ("tnum".to_string(), 1),
+        ("lnum".to_string(), 1),
+    ]));
+    font.weight = weight;
+    font
+}
+
+/// Rounded tinted glyph tile used for card/icon headers.
+#[must_use]
+pub fn icon_badge(kind: Glyph, tone: Rgba, size: f32) -> gpui::Div {
+    gpui::div()
+        .size(px(size))
+        .flex_none()
+        .rounded_lg()
+        .bg(dim(tone, 0.14))
+        .border_1()
+        .border_color(dim(tone, 0.22))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph(kind, tone, (size * 0.54).round()))
+}
+
+/// Quiet lake-ripple motif (zero assets) — the calm-water accent for
+/// empty states (P8).
+#[must_use]
+pub fn lake_motif(size: f32) -> gpui::Div {
+    gpui::div().size(px(size)).child(
+        gpui::canvas(
+            move |_, _, _| {},
+            move |bounds, (), window, _cx| {
+                let ox = f64::from(bounds.origin.x) as f32;
+                let oy = f64::from(bounds.origin.y) as f32;
+                let extent = f64::from(bounds.size.width.min(bounds.size.height)) as f32;
+                let cx = ox + extent / 2.0;
+                let cy = oy + extent / 2.0;
+                for (index, ring) in [0.12_f32, 0.24, 0.38, 0.54, 0.72, 0.9].iter().enumerate() {
+                    let radius = extent * ring;
+                    let alpha = (0.26 - index as f32 * 0.036).max(0.04);
+                    let rad = point(px(radius), px(radius));
+                    let mut b = PathBuilder::stroke(px(1.2));
+                    b.move_to(point(px(cx - radius), px(cy)));
+                    b.arc_to(rad, px(0.0), false, true, point(px(cx + radius), px(cy)));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, dim(theme::accent(), alpha));
+                    }
+                }
+            },
+        )
+        .size(px(size)),
+    )
+}
+
+/// Centered empty state for a card or section: ripple motif, icon,
+/// title, and a one-line explanation. Callers can append action
+/// children after this block.
+#[must_use]
+pub fn empty_card(icon: Glyph, title: &str, description: &str) -> gpui::Div {
+    gpui::div()
+        .relative()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .w_full()
+        .py(px(30.))
+        .overflow_hidden()
+        .child(
+            gpui::div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lake_motif(190.)),
+        )
+        .child(icon_badge(icon, theme::accent(), 40.))
+        .child(
+            gpui::div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::fg_soft())
+                .child(title.to_string()),
+        )
+        .child(
+            gpui::div()
+                .max_w(px(430.))
+                .text_size(px(12.))
+                .text_color(theme::fg_muted())
+                .child(description.to_string()),
+        )
+}
+
+/// Inline status notice used for offline banners, errors, and calm
+/// confirmations. Tinted by `tone` with a leading glyph.
+#[must_use]
+pub fn notice(tone: Rgba, kind: Glyph, message: impl Into<String>) -> gpui::Div {
+    let message: String = message.into();
+    gpui::div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded_lg()
+        .px_3()
+        .py_2()
+        .bg(dim(tone, 0.10))
+        .border_1()
+        .border_color(dim(tone, 0.34))
+        .child(glyph(kind, tone, 14.))
+        .child(
+            gpui::div()
+                .flex_grow()
+                .text_size(px(12.))
+                .text_color(tone)
+                .child(message),
+        )
+}
+
+/// Full-width thin meter (fills its parent).
+#[must_use]
+pub fn meter(fraction: f32, color: Rgba) -> gpui::Div {
+    let frac = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    gpui::div()
+        .w_full()
+        .h(px(5.))
+        .rounded_full()
+        .bg(theme::muted())
+        .overflow_hidden()
+        .child(
+            gpui::div()
+                .h_full()
+                .w(relative(frac))
+                .rounded_full()
+                .bg(color),
+        )
+}
+
+/// Full-width stacked bar built from `(fraction, colour)` segments;
+/// fractions are normalized so the bar always spans the parent width.
+#[must_use]
+pub fn stacked_bar(segments: Vec<(f32, Rgba)>, height: f32) -> gpui::Div {
+    let total: f32 = segments.iter().map(|(fraction, _)| fraction.max(0.0)).sum();
+    let mut bar = gpui::div()
+        .flex()
+        .w_full()
+        .h(px(height))
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(theme::muted());
+    if total <= 0.0 {
+        return bar;
+    }
+    for (fraction, color) in segments {
+        if fraction <= 0.0 {
+            continue;
+        }
+        bar = bar.child(gpui::div().h_full().w(relative(fraction / total)).bg(color));
+    }
+    bar
 }
 
 /// Small circular status dot.
@@ -154,6 +606,11 @@ pub enum Glyph {
     Lock,
     Folder,
     Clock,
+    Alert,
+    File,
+    Info,
+    ChevronLeft,
+    ChevronRight,
 }
 
 struct Pen {
@@ -396,6 +853,56 @@ fn paint_glyph(window: &mut Window, bounds: Bounds<Pixels>, kind: Glyph, color: 
             paint_line(window, &mut p, &[(8.0, 4.8), (8.0, 8.0), (10.8, 9.6)]);
             p.paint(window, color);
         }
+        Glyph::Alert => {
+            let mut p = Pen::stroke(ox, oy, s, 1.5);
+            paint_line(window, &mut p, &[(8.0, 2.4), (14.2, 13.4), (1.8, 13.4)]);
+            p.close();
+            p.paint(window, color);
+            let mut p = Pen::stroke(ox, oy, s, 1.7);
+            paint_line(window, &mut p, &[(8.0, 6.4), (8.0, 9.8)]);
+            p.paint(window, color);
+            let mut d = Pen::fill(ox, oy, s);
+            d.circle(8.0, 11.6, 0.95);
+            d.paint(window, color);
+        }
+        Glyph::File => {
+            let mut p = Pen::stroke(ox, oy, s, 1.5);
+            paint_line(
+                window,
+                &mut p,
+                &[
+                    (3.8, 2.4),
+                    (9.2, 2.4),
+                    (12.4, 5.6),
+                    (12.4, 13.6),
+                    (3.8, 13.6),
+                ],
+            );
+            p.close();
+            paint_line(window, &mut p, &[(9.2, 2.4), (9.2, 5.6), (12.4, 5.6)]);
+            paint_line(window, &mut p, &[(6.0, 8.4), (10.2, 8.4)]);
+            paint_line(window, &mut p, &[(6.0, 11.0), (10.2, 11.0)]);
+            p.paint(window, color);
+        }
+        Glyph::Info => {
+            let mut p = Pen::stroke(ox, oy, s, 1.5);
+            p.circle(8.0, 8.0, 6.0);
+            paint_line(window, &mut p, &[(8.0, 7.2), (8.0, 11.2)]);
+            p.paint(window, color);
+            let mut d = Pen::fill(ox, oy, s);
+            d.circle(8.0, 4.8, 0.95);
+            d.paint(window, color);
+        }
+        Glyph::ChevronLeft => {
+            let mut p = Pen::stroke(ox, oy, s, 1.8);
+            paint_line(window, &mut p, &[(10.2, 3.4), (5.6, 8.0), (10.2, 12.6)]);
+            p.paint(window, color);
+        }
+        Glyph::ChevronRight => {
+            let mut p = Pen::stroke(ox, oy, s, 1.8);
+            paint_line(window, &mut p, &[(5.8, 3.4), (10.4, 8.0), (5.8, 12.6)]);
+            p.paint(window, color);
+        }
     }
 }
 
@@ -513,4 +1020,31 @@ pub fn ring(fraction: f32, size: f32, color: Rgba) -> gpui::Div {
         )
         .size(px(size)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_hit_finds_nearest_dot_inside_tolerance() {
+        let times = [1_000u64, 2_000, 3_000];
+        // 900 px wide: dots at 28, 450, 872.
+        assert_eq!(timeline_hit(&times, 900.0, 30.0), Some(0));
+        assert_eq!(timeline_hit(&times, 900.0, 455.0), Some(1));
+        assert_eq!(timeline_hit(&times, 900.0, 870.0), Some(2));
+        assert_eq!(timeline_hit(&times, 900.0, 240.0), None);
+        assert_eq!(timeline_hit(&[], 900.0, 450.0), None);
+    }
+
+    #[test]
+    fn timeline_points_well_formed() {
+        let p = TimelinePoint {
+            time_ms: 5,
+            weight: 0.5,
+            changed: true,
+        };
+        assert!(p.changed);
+        assert!((p.weight - 0.5).abs() < f32::EPSILON);
+    }
 }

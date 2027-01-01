@@ -1394,3 +1394,109 @@ All three share `NotifyLevel`, `AlertTracker`, the
 tests cover pure helpers only and never post real OS notifications.
 Other OSes degrade to the same shell and the CLI/daemon path is
 cross-platform.
+
+## 9. UX/UI polish pass
+
+A visual-system and core-flow pass over the GPUI shell, staying inside
+the principles above (one primary action, numbers that matter, staged
+review, IPC-first, Trust law, cost honesty). All rendering is original
+GPUI vector/style code — no third-party assets, branding, or copied
+artwork; DaisyDisk and Gemini remain interaction references only.
+
+### 9.1 Shared visual system
+
+- **Tokens** (`limnium-app/src/theme.rs`): the type scale
+  (`TEXT_MICRO` 10.5 … `TEXT_HERO` 42), the 4-pt spacing scale
+  (`SPACE_1`…`SPACE_5`), and radii (`RADIUS_CONTROL` / `RADIUS_CARD` /
+  `RADIUS_SHEET`) are named constants used by the redesigned screens.
+  Numeric displays use `widgets::tabular(...)` (system UI font with
+  `tnum`/`lnum` features) so counters do not jitter.
+- **Components** (`limnium-app/src/widgets.rs`): `icon_badge`,
+  `lake_motif` (asset-free ripple illustration), `empty_card` (centered
+  empty state with icon, title, and one-line explanation),
+  `notice` (tinted inline banner for offline/error/loading notices),
+  `meter` (full-width proportion bar), `stacked_bar` (normalized
+  multi-segment bar), `donut` (multi-segment ring chart),
+  `tabular`, and an extended `Glyph` set (`Alert`, `File`, `Info`,
+  `ChevronLeft`, `ChevronRight`).
+- **Hit-testable charts** (`limnium-app/src/geometry.rs`): sunburst
+  sector hit-testing (`sunburst_hit`, `sunburst_center_hit`,
+  `sunburst_ring`) and timeline nearest-dot hit-testing
+  (`nearest_timeline_index` / `widgets::timeline_hit`) are pure,
+  deterministic functions shared by the painter and the pointer
+  handlers so painted geometry and clickable regions cannot drift.
+  Date helpers `fmt_timestamp`, `fmt_short_timestamp`, and
+  `fmt_day_label` render deterministic UTC labels.
+
+### 9.2 Screen-level changes
+
+- **App shell**: sidebar nav gains group overlines (Protect / Review &
+  insight / System), an active-item accent rail, shortcut hints
+  (`⌘1…8` / `Ctrl+1…8`), and a vault card with status, local-vault label,
+  and stored-bytes readout. The screen header keeps the title/subtitle
+  pair and shows status + live/sample chips with status dots (never
+  colour alone).
+- **Overview**: the hero adds a reduction bar (stored vs deduplicated
+  bytes) drawn from the logical→stored ratio, with tabular hero numbers;
+  the schedule and health stat cards carry inline meters (next-snapshot
+  progress, scrub coverage). A **Health checks** panel (scrub coverage,
+  last audit, redundancy 3-2-1, restore drill verdict) and a **Recent
+  alerts** panel (four newest alert-center entries, honest calm/offline
+  empty state) sit alongside the existing restore-drill panel.
+- **Timeline**: the fixed-width 820 px chart is replaced by a
+  responsive full-width interactive canvas. Dots are sized by new data,
+  hovered dots show a halo and a live readout in the header, clicking a
+  dot selects it, and previous/next step buttons move the selection
+  (keyboard/pointer parity). Axis labels show oldest/newest day and the
+  dot count; the empty chart shows an empty state. The same canvas
+  powers per-file revisions (bright = changed, muted = carried).
+- **Storage explorer (Logical)**: the sunburst now partitions the
+  *current* node, so drilling zooms the rings. Hovering a ring highlights
+  the arc and shows the item's name and size in the centre hole; the
+  ring list highlights the matching row with its share of the parent.
+  Clicking a folder arc drills straight into it; clicking the centre hole
+  (or the Up row) pops a level; a clickable breadcrumb trail shows the
+  full path. A **Color by: Kind | Change** toggle swaps the kind palette
+  for the change dimension (accent = new in this snapshot, faded grey =
+  carried forward). Legends explain both modes. The Physical view's
+  production bar uses the normalized `stacked_bar` and per-tile meters
+  instead of a hard-coded pixel width.
+- **Restore browser**: the snapshot picker chips show sequence and
+  short timestamp; the table header has a select-all checkbox and a
+  live "all selected" label; rows carry a folder/file icon badge, a
+  proper checkbox, accent selection styling, and tabular sizes. The
+  selection bar shows an instructional state with a visibly disabled
+  Restore button when nothing is selected, and adds a "Clear selection"
+  action. The destination panel renders the effective path in its own
+  well, and inline destination errors use `notice`. Empty listings show
+  an empty state.
+- **Review queue**: a Gemini-style summary hero adds a donut ring of
+  exact / similar / unique bytes with a legend, the auto-resolved hero
+  figure, the staged "what will happen" list, a review-progress meter,
+  and the decision-report action. Cluster cards show a shared-chunks
+  meter, mark the variant the suggested policy would keep
+  ("suggested keep"), and separate evidence into an EVIDENCE row;
+  undecided clusters remain the only actionable ones. The live
+  duplicates panel groups scan controls in a well, puts advanced filters
+  behind a **Filters** toggle, styles each tier section (exact /
+  near / perceptual) with its own tone and caption, moves reclaimable/
+  trust badges into the cluster header, and uses radio-style keep
+  selection. Empty scan state and scan errors use the shared empty/notice
+  components.
+- **Settings**: the flat stack of cards is grouped under titled sections
+  (Vault & daemon, Backup & protection, Storage & cloud, Interface,
+  Alerts & assistant, System) with hairlines and one-line descriptions;
+  paired cards (vault/daemon, schedule/retention, appearance/language)
+  sit side by side. The offline banner uses `notice`.
+- **Empty / loading / error states**: shared `empty_card` and `notice`
+  components replace bare hint lines across the Timeline search,
+  explorer list, restore rows, duplicates panel, and AI streaming panel
+  (streaming notice + partial text).
+
+### 9.3 Tests
+
+Pure helpers carry unit tests: `geometry::interaction_tests`
+(sunburst hit-testing, centre hit, timeline nearest index, timestamp
+labels), `widgets::tests` (timeline hit-test tolerance), and
+`screens::tests::suggested_keep_follows_cluster_policy`. Existing WCAG
+AA token tests remain green.

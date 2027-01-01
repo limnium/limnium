@@ -23,6 +23,123 @@ pub struct Segment {
 
 pub const TAU: f64 = std::f64::consts::TAU;
 
+/// Sunburst geometry shared by the painter and pointer hit-testing:
+/// centre-hole radius, ring depth count, and the rim inset.
+pub const SUN_HOLE: f64 = 40.0;
+pub const SUN_MAX_DEPTH: usize = 4;
+pub const SUN_RIM: f64 = 2.0;
+
+/// `(hole_radius, ring_width)` for a square sunburst canvas of `side` px.
+/// Both [`crate::widgets::paint`] and [`sunburst_hit`] derive radii here
+/// so the painted arcs and the clickable regions can never drift apart.
+pub fn sunburst_ring(side: f64) -> (f64, f64) {
+    let max_r = (side / 2.0 - SUN_RIM).max(SUN_HOLE + 1.0);
+    (SUN_HOLE, (max_r - SUN_HOLE) / SUN_MAX_DEPTH as f64)
+}
+
+/// Index of the segment under local point `(x, y)` (pixels from the
+/// canvas top-left) for a square canvas of `side` px. Returns `None` in
+/// the centre hole or outside the outer ring.
+pub fn sunburst_hit(segments: &[Segment], side: f64, x: f64, y: f64) -> Option<usize> {
+    if side <= 0.0 {
+        return None;
+    }
+    let (hole, ring_width) = sunburst_ring(side);
+    let dx = x - side / 2.0;
+    let dy = y - side / 2.0;
+    let radius = (dx * dx + dy * dy).sqrt();
+    let outer = hole + ring_width * SUN_MAX_DEPTH as f64;
+    if radius < hole || radius > outer {
+        return None;
+    }
+    let depth = ((radius - hole) / ring_width) as usize;
+    if depth >= SUN_MAX_DEPTH {
+        return None;
+    }
+    // Angles run clockwise from 12 o'clock, matching `point_on_circle`.
+    let angle = dx.atan2(-dy).rem_euclid(TAU);
+    segments.iter().position(|seg| {
+        seg.depth == depth && seg.end > seg.start && angle >= seg.start && angle < seg.end
+    })
+}
+
+/// True when local point `(x, y)` lies in the centre hole (the "up one
+/// level" affordance of the sunburst).
+pub fn sunburst_center_hit(side: f64, x: f64, y: f64) -> bool {
+    if side <= 0.0 {
+        return false;
+    }
+    let dx = x - side / 2.0;
+    let dy = y - side / 2.0;
+    (dx * dx + dy * dy).sqrt() <= SUN_HOLE
+}
+
+/// Index of the nearest timeline position within `tolerance` px of `x`.
+/// Ties resolve to the lower index so hit-testing stays deterministic.
+pub fn nearest_timeline_index(xs: &[f64], x: f64, tolerance: f64) -> Option<usize> {
+    let mut best: Option<(f64, usize)> = None;
+    for (index, &cx) in xs.iter().enumerate() {
+        let distance = (cx - x).abs();
+        if distance > tolerance {
+            continue;
+        }
+        // Strictly closer only: equal distances keep the earlier index,
+        // which makes hit-testing deterministic on ties.
+        if best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+/// `YYYY-MM-DD HH:MM` from unix milliseconds (UTC, deterministic).
+pub fn fmt_timestamp(unix_ms: u64) -> String {
+    let full = limnium_cli::fmtutil::fmt_time(unix_ms);
+    full.get(..16)
+        .map_or_else(|| full.clone(), std::string::ToString::to_string)
+}
+
+/// Short `Mon D · HH:MM` label for chips and chart readouts, e.g.
+/// `Dec 13 · 14:02`.
+pub fn fmt_short_timestamp(unix_ms: u64) -> String {
+    let full = limnium_cli::fmtutil::fmt_time(unix_ms);
+    if full.len() >= 16 {
+        let month = full
+            .get(5..7)
+            .and_then(|m| m.parse::<usize>().ok())
+            .unwrap_or(0);
+        let day = full.get(8..10).unwrap_or("00").trim_start_matches('0');
+        let clock = full.get(11..16).unwrap_or("00:00");
+        if let Some(name) = month_name(month) {
+            return format!("{name} {day} · {clock}");
+        }
+    }
+    full
+}
+
+/// `Mon D` day label for a timeline axis tick, e.g. `Dec 13`.
+pub fn fmt_day_label(unix_ms: u64) -> String {
+    let full = limnium_cli::fmtutil::fmt_time(unix_ms);
+    if full.len() >= 10 {
+        let month = full
+            .get(5..7)
+            .and_then(|m| m.parse::<usize>().ok())
+            .unwrap_or(0);
+        let day = full.get(8..10).unwrap_or("00").trim_start_matches('0');
+        if let Some(name) = month_name(month) {
+            return format!("{name} {day}");
+        }
+    }
+    full
+}
+
+fn month_name(month: usize) -> Option<&'static str> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    month.checked_sub(1).and_then(|i| MONTHS.get(i).copied())
+}
+
 /// Children whose span falls below `min_span` merge into one trailing
 /// consolidated segment, keeping the map readable (P7).
 pub fn partition(root: &TreeNode, min_span: f64, max_depth: usize) -> Vec<Segment> {
@@ -499,5 +616,93 @@ mod i18n_layout_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use crate::model::{dir, file};
+
+    fn sample() -> Vec<Segment> {
+        let tree = dir(
+            "root",
+            0,
+            false,
+            vec![
+                dir(
+                    "Documents",
+                    600,
+                    false,
+                    vec![file("thesis.ch", 600_000_000, false)],
+                ),
+                dir("Photos", 300, true, vec![]),
+                file("note.txt", 100, false),
+            ],
+        );
+        partition(&tree, 0.05, 4)
+    }
+
+    fn point_at(depth: usize, angle: f64, side: f64) -> (f64, f64) {
+        let (hole, ring) = sunburst_ring(side);
+        let radius = hole + ring * (depth as f64 + 0.5);
+        let cx = side / 2.0;
+        let cy = side / 2.0;
+        let a = angle - std::f64::consts::FRAC_PI_2;
+        (cx + radius * a.cos(), cy + radius * a.sin())
+    }
+
+    #[test]
+    fn sunburst_hit_matches_painted_sectors() {
+        let segs = sample();
+        let side = 400.0;
+        // First top-level segment covers the first half of the ring.
+        let first = segs
+            .iter()
+            .find(|s| s.depth == 0 && !s.consolidated)
+            .expect("depth-0 segment");
+        let mid = f64::midpoint(first.start, first.end);
+        let (x, y) = point_at(0, mid, side);
+        let hit = sunburst_hit(&segs, side, x, y).expect("hit in first sector");
+        assert_eq!(segs[hit].label, first.label);
+        // The nested file sits on ring 1 at the same angle.
+        let (x, y) = point_at(1, mid, side);
+        let hit = sunburst_hit(&segs, side, x, y).expect("hit in nested ring");
+        assert_eq!(segs[hit].depth, 1);
+        assert_eq!(segs[hit].label, "thesis.ch");
+        // Centre hole and outside the rim are not segments.
+        assert_eq!(sunburst_hit(&segs, side, side / 2.0, side / 2.0), None);
+        assert!(sunburst_center_hit(side, side / 2.0, side / 2.0));
+        assert!(!sunburst_center_hit(side, 0.0, 0.0));
+        assert_eq!(sunburst_hit(&segs, side, -20.0, -20.0), None);
+    }
+
+    #[test]
+    fn sunburst_hit_is_stable_for_zero_side() {
+        let segs = sample();
+        assert_eq!(sunburst_hit(&segs, 0.0, 0.0, 0.0), None);
+        assert!(!sunburst_center_hit(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn nearest_timeline_index_picks_within_tolerance_deterministically() {
+        let xs = [28.0, 100.0, 200.0, 280.0];
+        assert_eq!(nearest_timeline_index(&xs, 102.0, 24.0), Some(1));
+        assert_eq!(nearest_timeline_index(&xs, 0.0, 24.0), None);
+        assert_eq!(nearest_timeline_index(&xs, 150.0, 24.0), None);
+        // Exact tie between 100 and 200 resolves to the lower index.
+        let xs = [100.0, 200.0];
+        assert_eq!(nearest_timeline_index(&xs, 150.0, 50.0), Some(0));
+        assert_eq!(nearest_timeline_index(&[], 0.0, 10.0), None);
+    }
+
+    #[test]
+    fn timestamp_labels_are_deterministic() {
+        // 2026-12-13 14:02:00 UTC.
+        let ms = 1_797_170_520_000;
+        assert_eq!(fmt_timestamp(ms), "2026-12-13 14:02");
+        assert_eq!(fmt_short_timestamp(ms), "Dec 13 · 14:02");
+        assert_eq!(fmt_day_label(ms), "Dec 13");
+        assert_eq!(fmt_day_label(0), "Jan 1");
     }
 }
