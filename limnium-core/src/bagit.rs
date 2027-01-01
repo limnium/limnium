@@ -796,10 +796,10 @@ pub fn verify_bagit(dir: &Path) -> Result<BagitVerification> {
                 for (path, target) in &declared {
                     match actual_symlinks.get(path) {
                         None => {
-                            errors.push(format!("declared symlink missing from payload: {path:?}"))
+                            errors.push(format!("declared symlink missing from payload: {path:?}"));
                         }
                         Some(actual) if actual != target => {
-                            errors.push(format!("symlink target mismatch for {path:?}"))
+                            errors.push(format!("symlink target mismatch for {path:?}"));
                         }
                         Some(_) => {}
                     }
