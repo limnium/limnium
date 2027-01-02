@@ -106,6 +106,14 @@ fn collect_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
                     .expect("relative")
                     .to_string_lossy()
                     .replace('\\', "/");
+                // An open Vault holds its advisory lock file exclusively on
+                // Windows; lock files are not vault payload state.
+                if std::path::Path::new(&relative)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+                {
+                    continue;
+                }
                 out.push((relative, fs::read(&path).expect("read file")));
             }
         }
