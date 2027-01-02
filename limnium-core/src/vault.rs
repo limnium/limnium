@@ -4507,6 +4507,19 @@ impl Vault {
                 }
             }
         }
+        // Tombstoned cold slabs are intentionally kept on disk until
+        // `gc --execute` deletes them at their billable horizon; they
+        // leave the live index when pruned, so consult the tombstone
+        // manifest too and never treat them as orphans.
+        if let Ok(tombstones) = crate::tombstone::TombstoneManifest::load(&self.dir) {
+            for tombstone in &tombstones.tombstones {
+                for locator in &tombstone.locators {
+                    if let Ok(name) = limnifs_core::locator::local_sidecar_name(locator) {
+                        live.insert(name.to_string());
+                    }
+                }
+            }
+        }
         let mut report = OrphanSweepReport {
             executed: execute,
             ..OrphanSweepReport::default()
@@ -6769,6 +6782,20 @@ mod recovery_safety_tests {
         fs::write(vault_dir.join(orphan_slab), b"orphan slab").expect("orphan slab");
         fs::write(vault_dir.join(orphan_parity), b"orphan parity").expect("orphan parity");
         fs::write(vault_dir.join(temp_name), b"partial temp").expect("temp");
+        let tombstoned_slab = "slab-7777-feedface.bin";
+        fs::write(vault_dir.join(tombstoned_slab), b"tombstoned cold slab")
+            .expect("tombstoned slab");
+        let mut tombstones =
+            crate::tombstone::TombstoneManifest::load(&vault_dir).expect("tombstones");
+        tombstones.insert(crate::tombstone::Tombstone {
+            slab_id: "00".repeat(40),
+            storage_class: 2,
+            eligible_at_ms: u64::MAX,
+            size_bytes: 20,
+            created_ms: 1,
+            locators: vec![format!("file:{tombstoned_slab}")],
+        });
+        tombstones.save(&vault_dir).expect("save tombstones");
 
         let preview = vault.orphan_sweep_preview().expect("preview");
         assert!(!preview.executed);
@@ -6789,6 +6816,10 @@ mod recovery_safety_tests {
         assert!(!vault_dir.join(orphan_slab).exists());
         assert!(!vault_dir.join(orphan_parity).exists());
         assert!(!vault_dir.join(temp_name).exists());
+        assert!(
+            vault_dir.join(tombstoned_slab).exists(),
+            "tombstoned cold slab must be kept for gc"
+        );
         for slab in &live_slabs {
             assert!(vault_dir.join(slab).exists(), "live slab kept: {slab}");
         }
