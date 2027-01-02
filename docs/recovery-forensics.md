@@ -37,6 +37,16 @@ limnium --vault ~/lake backup ~/iCloud --tag icloud-now
 limnium --vault ~/lake snapshots
 ```
 
+A mounted Time Machine disk is the best path oracle. Import one or more
+of its snapshots read-only into the same vault (deduplicated against
+everything already imported):
+
+```sh
+limnium --vault ~/lake import time-machine --repo /Volumes/TimeMachine \
+  --into-vault --snapshot 2026-12-29-130000.backup --tag tm-macA
+limnium --vault ~/lake snapshots   # note its sequence number; pass it as --oracle
+```
+
 `--recovered` is stored on the catalog entry (`SnapshotEntry.recovered`),
 shown in `backup --json` / `snapshots --json`, survives `limnium copy`
 replication, and marks every analyzed member (`FileMember.recovered`).
@@ -191,7 +201,10 @@ limnium --vault ~/lake restore 2 --path f012345.pdf --to /tmp/check
 ```
 
 `analyze` and `reconstruct` materialize nothing; each source directory
-is unchanged; every snapshot still restores byte-exact. Typical checks:
+is unchanged; every snapshot still restores byte-exact. Review the
+staged tree and its decision report before applying it to a live folder;
+take a fresh `limnium backup` of the live folder first so the pre-apply
+state is another restorable snapshot. Typical checks:
 
 - `analyze`: every exact group contains the recovered duplicates and
   their `recovered` flags; fragment clusters show `relation` and
