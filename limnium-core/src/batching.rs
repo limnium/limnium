@@ -779,9 +779,7 @@ fn ensure_dir_writable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sync_dir_metadata(src_dir: &Path, dst_dir: &Path) -> Result<()> {
-    let meta = fs::metadata(src_dir)?;
-    fs::set_permissions(dst_dir, meta.permissions())?;
+fn dir_times(meta: &fs::Metadata) -> FileTimes {
     let mut times = FileTimes::new();
     if let Ok(modified) = meta.modified() {
         times = times.set_modified(modified);
@@ -789,9 +787,46 @@ fn sync_dir_metadata(src_dir: &Path, dst_dir: &Path) -> Result<()> {
     if let Ok(accessed) = meta.accessed() {
         times = times.set_accessed(accessed);
     }
+    times
+}
+
+#[cfg(unix)]
+fn restore_staged_dir_times(dst_dir: &Path, meta: &fs::Metadata) {
+    // Directory mtimes are part of snapshot metadata; File::open can
+    // open a directory read-only on unix.
     if let Ok(dir) = fs::File::open(dst_dir) {
-        let _ = dir.set_times(times);
+        let _ = dir.set_times(dir_times(meta));
     }
+}
+
+#[cfg(windows)]
+fn restore_staged_dir_times(dst_dir: &Path, meta: &fs::Metadata) {
+    use std::os::windows::fs::{FileTimesExt as _, OpenOptionsExt as _};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    };
+    let access = FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0;
+    let Ok(dir) = fs::OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(dst_dir)
+    else {
+        return;
+    };
+    let mut times = dir_times(meta);
+    if let Ok(created) = meta.created() {
+        times = times.set_created(created);
+    }
+    let _ = dir.set_times(times);
+}
+
+#[cfg(not(any(unix, windows)))]
+fn restore_staged_dir_times(_dst_dir: &Path, _meta: &fs::Metadata) {}
+
+fn sync_dir_metadata(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    let meta = fs::metadata(src_dir)?;
+    fs::set_permissions(dst_dir, meta.permissions())?;
+    restore_staged_dir_times(dst_dir, &meta);
     Ok(())
 }
 
