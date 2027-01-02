@@ -326,8 +326,10 @@ mounted).
 
 - Untrusted store data is bounded: sparsebundle band size/virtual size/
   band count, HFS+ volume size, B-tree node size/node count/record
-  count, catalog record count, fork extent count, file size (512 MiB
-  attached-read cap), and metadata plist size/object/depth limits.
+  count, catalog record count, fork extent count, file size for the
+  whole-file `cat`/`read_file` API (512 MiB attached-read cap; restore
+  and Time Machine `--into-vault` stream large files in bounded 8 MiB
+  chunks), and metadata plist size/object/depth limits.
   Catalog names and request paths are rejected if they are empty, `.`,
   `..`, or contain `/`, `\`, or NUL, and directory-hard-link chains and
   B-tree leaf chains are cycle-checked — a malicious backup cannot write
