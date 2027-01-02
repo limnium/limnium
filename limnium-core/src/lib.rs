@@ -201,11 +201,13 @@ pub use compact::{
     COMPACT_JOURNAL_FILE,
 };
 pub use consolidate::{
-    analyze, analyze_with_options, merge, merge_with_options, reconstruct,
-    reconstruct_with_options, AnalyzeOptions, AnalyzeReport, ClusterDecision, ExactGroup,
-    FileMember, MaterializedEntry, MergeOmissions, MergeOptions, MergePolicy, MergeReport,
-    NearCluster, Provenance, ReconstructEntry, ReconstructOptions, ReconstructPlan,
-    SimilarityRelation, TimelineKind, TimelineStamp, DEFAULT_MIN_CONTAINMENT, DEFAULT_MIN_JACCARD,
+    analyze, analyze_with_options, estimate_consolidation_memory_bytes, merge, merge_with_options,
+    reconstruct, reconstruct_many_with_options, reconstruct_with_options, AnalyzeOptions,
+    AnalyzeReport, ClusterDecision, ExactGroup, FileMember, MaterializedEntry, MergeOmissions,
+    MergeOptions, MergePolicy, MergeReport, NearCluster, Provenance, ReconstructBatchPlan,
+    ReconstructEntry, ReconstructOptions, ReconstructPlan, SimilarityRelation, TimelineKind,
+    TimelineStamp, DEFAULT_CONSOLIDATION_DROP_OVERHEAD_BYTES,
+    DEFAULT_CONSOLIDATION_FILE_OVERHEAD_BYTES, DEFAULT_MIN_CONTAINMENT, DEFAULT_MIN_JACCARD,
 };
 pub use continuous::{
     decide_continuous_snapshot, ContinuousDecision, ContinuousInput, ContinuousSyncConfig,

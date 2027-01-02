@@ -68,11 +68,20 @@ enum ConsolidateAction {
         /// fragments of a larger file even below the Jaccard threshold.
         #[arg(long, default_value_t = 0.80)]
         min_containment: f64,
+        /// Only include manifest paths under this source-relative prefix
+        /// (repeatable; e.g. `Documents` or `Documents/Photos`).
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+        /// Override the consolidation memory budget, e.g. `4GB` or `8GiB`.
+        #[arg(long = "memory-budget", value_name = "SIZE")]
+        memory_budget: Option<String>,
     },
-    /// Recover original paths for a recovered snapshot from oracle snapshots.
+    /// Recover original paths for one or more recovered snapshots from oracle snapshots.
     Reconstruct {
-        /// The recovered snapshot (untrusted names/mtimes).
-        recovered: u64,
+        /// The recovered snapshot(s) (untrusted names/mtimes; pass one or
+        /// more sequence numbers; repeatable via positional arguments).
+        #[arg(required = true, num_args = 1..)]
+        recovered: Vec<u64>,
         /// Oracle snapshots in priority order (e.g. Time Machine first).
         #[arg(long = "oracle")]
         oracles: Vec<u64>,
@@ -86,6 +95,13 @@ enum ConsolidateAction {
         /// used for provenance-labeled timelines.
         #[arg(long)]
         no_embedded_dates: bool,
+        /// Only include manifest paths under this source-relative prefix
+        /// (repeatable).
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+        /// Override the consolidation memory budget, e.g. `4GB` or `8GiB`.
+        #[arg(long = "memory-budget", value_name = "SIZE")]
+        memory_budget: Option<String>,
     },
     /// Merge snapshots into a clean staging tree with a decision report.
     Merge {
@@ -104,10 +120,10 @@ enum ConsolidateAction {
         /// Minimum containment for fragment matches below the Jaccard threshold.
         #[arg(long, default_value_t = 0.80)]
         min_containment: f64,
-        /// Reconstructed recovered snapshot seq: its winners materialize at
-        /// reconstructed paths (unmatched under `_unmatched/`).
+        /// Reconstructed recovered snapshot seq(seqs): winners materialize
+        /// at reconstructed paths (unmatched under `_unmatched/`). Repeatable.
         #[arg(long = "reconstruct", value_name = "RECOVERED_SEQ")]
-        reconstruct: Option<u64>,
+        reconstruct: Vec<u64>,
         /// Oracle snapshot for `--reconstruct` (repeatable, priority order;
         /// default: every other merged snapshot).
         #[arg(long = "oracle", value_name = "SEQ")]
@@ -115,6 +131,13 @@ enum ConsolidateAction {
         /// Skip embedded-date extraction while reconstructing.
         #[arg(long)]
         no_embedded_dates: bool,
+        /// Only include manifest paths under this source-relative prefix
+        /// (repeatable).
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+        /// Override the consolidation memory budget, e.g. `4GB` or `8GiB`.
+        #[arg(long = "memory-budget", value_name = "SIZE")]
+        memory_budget: Option<String>,
         /// Allow a non-empty destination (overwrites materialized targets;
         /// never deletes unrelated files).
         #[arg(long)]
@@ -9518,11 +9541,15 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     seqs,
                     min_jaccard,
                     min_containment,
+                    paths,
+                    memory_budget,
                 },
         } => Ok(Request::Analyze {
             seqs: seqs.clone(),
             min_jaccard: *min_jaccard,
             min_containment: *min_containment,
+            paths: paths.clone(),
+            memory_budget_bytes: parse_daemon_memory_budget(memory_budget.as_deref())?,
         }),
         Cmd::Consolidate {
             action:
@@ -9532,14 +9559,29 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     min_jaccard,
                     min_containment,
                     no_embedded_dates,
+                    paths,
+                    memory_budget,
                 },
-        } => Ok(Request::Reconstruct {
-            recovered: *recovered,
-            oracles: oracles.clone(),
-            min_jaccard: *min_jaccard,
-            min_containment: *min_containment,
-            embedded_dates: !*no_embedded_dates,
-        }),
+        } => {
+            let first = recovered.first().copied().ok_or_else(|| {
+                "error: reconstruct requires at least one recovered snapshot sequence".to_string()
+            })?;
+            let (single, batch) = if recovered.len() == 1 {
+                (first, Vec::new())
+            } else {
+                (first, recovered.clone())
+            };
+            Ok(Request::Reconstruct {
+                recovered: single,
+                recovered_seqs: batch,
+                oracles: oracles.clone(),
+                min_jaccard: *min_jaccard,
+                min_containment: *min_containment,
+                embedded_dates: !*no_embedded_dates,
+                paths: paths.clone(),
+                memory_budget_bytes: parse_daemon_memory_budget(memory_budget.as_deref())?,
+            })
+        }
         Cmd::Consolidate {
             action:
                 ConsolidateAction::Merge {
@@ -9551,19 +9593,31 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
                     reconstruct,
                     oracles,
                     no_embedded_dates,
+                    paths,
+                    memory_budget,
                     force,
                 },
-        } => Ok(Request::ConsolidateMerge {
-            seqs: seqs.clone(),
-            policy: policy.clone(),
-            to: to.to_string_lossy().to_string(),
-            min_jaccard: *min_jaccard,
-            min_containment: *min_containment,
-            reconstruct: *reconstruct,
-            oracles: oracles.clone(),
-            embedded_dates: !*no_embedded_dates,
-            force: *force,
-        }),
+        } => {
+            let (reconstruct_single, reconstruct_seqs) = if reconstruct.len() == 1 {
+                (Some(reconstruct[0]), Vec::new())
+            } else {
+                (None, reconstruct.clone())
+            };
+            Ok(Request::ConsolidateMerge {
+                seqs: seqs.clone(),
+                policy: policy.clone(),
+                to: to.to_string_lossy().to_string(),
+                min_jaccard: *min_jaccard,
+                min_containment: *min_containment,
+                reconstruct: reconstruct_single,
+                reconstruct_seqs,
+                oracles: oracles.clone(),
+                embedded_dates: !*no_embedded_dates,
+                paths: paths.clone(),
+                memory_budget_bytes: parse_daemon_memory_budget(memory_budget.as_deref())?,
+                force: *force,
+            })
+        }
         Cmd::Space { action } => match action {
             SpaceAction::Scan {
                 path,
@@ -17661,6 +17715,7 @@ fn diagnostics_cmd(
     Ok(value)
 }
 
+#[allow(clippy::too_many_lines)]
 fn consolidate_cmd(
     vault_dir: &Path,
     action: ConsolidateAction,
@@ -17671,37 +17726,70 @@ fn consolidate_cmd(
             seqs,
             min_jaccard,
             min_containment,
-        } => with_vault(vault_dir, |vault| -> CmdResult {
-            unlock_vault(vault, identity)?;
-            let report = limnium_core::analyze_with_options(
-                vault,
-                &seqs,
-                &limnium_core::AnalyzeOptions {
-                    min_jaccard,
-                    min_containment,
-                },
-            )?;
-            serde_json::to_value(report)
-                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+            paths,
+            memory_budget,
+        } => {
+            let memory_budget_bytes = memory_budget
+                .as_deref()
+                .map(|text| parse_size_option(text, "--memory-budget"))
+                .transpose()?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let report = limnium_core::analyze_with_options(
+                    vault,
+                    &seqs,
+                    &limnium_core::AnalyzeOptions {
+                        min_jaccard,
+                        min_containment,
+                        path_prefixes: paths,
+                        memory_budget_bytes,
+                    },
+                )?;
+                serde_json::to_value(report)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+            })
+        }
         ConsolidateAction::Reconstruct {
             recovered,
             oracles,
             min_jaccard,
             min_containment,
             no_embedded_dates,
-        } => with_vault(vault_dir, |vault| -> CmdResult {
-            unlock_vault(vault, identity)?;
-            let options = limnium_core::ReconstructOptions {
-                min_jaccard,
-                min_containment,
-                embedded_dates: !no_embedded_dates,
-                max_embedded_files: limnium_core::embedded_meta::EMBEDDED_META_MAX_FILES,
-            };
-            let plan =
-                limnium_core::reconstruct_with_options(vault, recovered, &oracles, &options)?;
-            serde_json::to_value(plan).map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
-        }),
+            paths,
+            memory_budget,
+        } => {
+            let memory_budget_bytes = memory_budget
+                .as_deref()
+                .map(|text| parse_size_option(text, "--memory-budget"))
+                .transpose()?;
+            with_vault(vault_dir, |vault| -> CmdResult {
+                unlock_vault(vault, identity)?;
+                let options = limnium_core::ReconstructOptions {
+                    min_jaccard,
+                    min_containment,
+                    embedded_dates: !no_embedded_dates,
+                    max_embedded_files: limnium_core::embedded_meta::EMBEDDED_META_MAX_FILES,
+                    path_prefixes: paths,
+                    memory_budget_bytes,
+                };
+                if recovered.len() == 1 {
+                    let plan = limnium_core::reconstruct_with_options(
+                        vault,
+                        recovered[0],
+                        &oracles,
+                        &options,
+                    )?;
+                    serde_json::to_value(plan)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+                } else {
+                    let batch = limnium_core::reconstruct_many_with_options(
+                        vault, &recovered, &oracles, &options,
+                    )?;
+                    serde_json::to_value(batch)
+                        .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+                }
+            })
+        }
         ConsolidateAction::Merge {
             seqs,
             policy,
@@ -17711,6 +17799,8 @@ fn consolidate_cmd(
             reconstruct,
             oracles,
             no_embedded_dates,
+            paths,
+            memory_budget,
             force,
         } => {
             let policy = match policy.as_str() {
@@ -17723,15 +17813,29 @@ fn consolidate_cmd(
                     )));
                 }
             };
+            let memory_budget_bytes = memory_budget
+                .as_deref()
+                .map(|text| parse_size_option(text, "--memory-budget"))
+                .transpose()?;
             with_vault(vault_dir, |vault| -> CmdResult {
                 unlock_vault(vault, identity)?;
+                let mut reconstruct_seqs: Vec<u64> = Vec::new();
+                let reconstruct_single = if reconstruct.len() == 1 {
+                    Some(reconstruct[0])
+                } else {
+                    reconstruct_seqs = reconstruct;
+                    None
+                };
                 let options = limnium_core::MergeOptions {
                     policy,
                     min_jaccard,
                     min_containment,
-                    reconstruct,
+                    reconstruct: reconstruct_single,
+                    reconstruct_seqs,
                     oracles,
                     embedded_dates: !no_embedded_dates,
+                    path_prefixes: paths,
+                    memory_budget_bytes,
                     force,
                 };
                 let report = limnium_core::merge_with_options(vault, &seqs, &to, &options)?;
@@ -17866,59 +17970,117 @@ fn print_backup_plan(value: &serde_json::Value) {
     }
 }
 
-fn print_consolidate(value: &serde_json::Value) {
-    if value["matched_exact"].is_number() {
+fn print_reconstruct_plan(value: &serde_json::Value) {
+    println!(
+        "reconstructed snapshot #{}: {} exact (known), {} near (inferred), {} unmatched (untrusted) · embedded metadata {}/{} file(s), {} hit(s), {} skipped",
+        value["recovered_seq"],
+        value["matched_exact"],
+        value["matched_near"],
+        value["unmatched"],
+        value["embedded_metadata_scanned"].as_u64().unwrap_or(0),
+        value["embedded_metadata_scanned"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(value["embedded_metadata_skipped"].as_u64().unwrap_or(0)),
+        value["embedded_metadata_hits"].as_u64().unwrap_or(0),
+        value["embedded_metadata_skipped"].as_u64().unwrap_or(0),
+    );
+    if value["estimated_memory_bytes"].as_u64().is_some() {
         println!(
-            "reconstructed snapshot #{}: {} exact (known), {} near (inferred), {} unmatched (untrusted) · embedded metadata {}/{} file(s), {} hit(s), {} skipped",
-            value["recovered_seq"],
-            value["matched_exact"],
-            value["matched_near"],
-            value["unmatched"],
-            value["embedded_metadata_scanned"].as_u64().unwrap_or(0),
-            value["embedded_metadata_scanned"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(value["embedded_metadata_skipped"].as_u64().unwrap_or(0)),
-            value["embedded_metadata_hits"].as_u64().unwrap_or(0),
-            value["embedded_metadata_skipped"].as_u64().unwrap_or(0),
+            "  scope: {} · logical {} · {} drop(s) · estimated memory {}",
+            if value["path_prefixes"]
+                .as_array()
+                .is_some_and(|paths| !paths.is_empty())
+            {
+                value["path_prefixes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                "all".to_string()
+            },
+            fmt_bytes(value["logical_bytes_scanned"].as_u64().unwrap_or(0)),
+            value["drops_scanned"].as_u64().unwrap_or(0),
+            fmt_bytes(value["estimated_memory_bytes"].as_u64().unwrap_or(0)),
         );
-    } else if value["materialized_files"].is_number() {
+    }
+}
+
+fn print_consolidate(value: &serde_json::Value) {
+    if let Some(plans) = value["plans"].as_array() {
+        println!(
+            "reconstructed {} recovered snapshot(s) against {} oracle(s)",
+            plans.len(),
+            value["oracle_seqs"].as_array().map_or(0, Vec::len),
+        );
+        for plan in plans {
+            print_reconstruct_plan(plan);
+        }
+        return;
+    }
+    if value["matched_exact"].is_number() {
+        print_reconstruct_plan(value);
+        return;
+    }
+    if value["materialized_files"].is_number() {
         let decisions = value["decisions"].as_array().map_or(0, Vec::len);
         println!(
-            "merged {} file(s) into {} · {} cluster decision(s) recorded",
+            "merged {} file(s) into {} · {} cluster decision(s) recorded · estimated memory {}",
             value["materialized_files"],
             value["dest"].as_str().unwrap_or("?"),
             decisions,
+            fmt_bytes(value["estimated_memory_bytes"].as_u64().unwrap_or(0)),
         );
-        if let Some(recon) = value["reconstruction"].as_object() {
-            println!(
-                "  reconstruction: recovered snapshot #{} against {} oracle(s) · {} exact, {} near, {} unmatched",
-                recon["recovered_seq"],
-                recon["oracle_seqs"].as_array().map_or(0, Vec::len),
-                recon["matched_exact"],
-                recon["matched_near"],
-                recon["unmatched"],
-            );
+        if value["reconstruction"].is_object() {
+            print_merge_reconstruction(&value["reconstruction"]);
         }
-    } else {
-        let exact = value["exact_groups"].as_array().map_or(0, Vec::len);
-        let near = value["near_clusters"].as_array().map_or(0, Vec::len);
-        let fragments = value["near_clusters"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|cluster| cluster["relation"].as_str().is_some_and(|r| r != "variant"))
-            .count();
-        println!(
-            "analyzed {} snapshot(s), {} files · {} exact-dup group(s) ({} reclaimable) · {} near-dup cluster(s) ({} with fragments)",
-            value["snapshots_scanned"],
-            value["files_scanned"],
-            exact,
-            fmt_bytes(value["reclaimable_exact_bytes"].as_u64().unwrap_or(0)),
-            near,
-            fragments,
-        );
+        if let Some(plans) = value["reconstructions"].as_array() {
+            for recon in plans {
+                print_merge_reconstruction(recon);
+            }
+        }
+        return;
     }
+    let exact = value["exact_groups"].as_array().map_or(0, Vec::len);
+    let near = value["near_clusters"].as_array().map_or(0, Vec::len);
+    let fragments = value["near_clusters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|cluster| cluster["relation"].as_str().is_some_and(|r| r != "variant"))
+        .count();
+    println!(
+        "analyzed {} snapshot(s), {} files · {} exact-dup group(s) ({} reclaimable) · {} near-dup cluster(s) ({} with fragments) · estimated memory {}",
+        value["snapshots_scanned"],
+        value["files_scanned"],
+        exact,
+        fmt_bytes(value["reclaimable_exact_bytes"].as_u64().unwrap_or(0)),
+        near,
+        fragments,
+        fmt_bytes(value["estimated_memory_bytes"].as_u64().unwrap_or(0)),
+    );
+}
+
+fn print_merge_reconstruction(recon: &serde_json::Value) {
+    println!(
+        "  reconstruction: recovered snapshot #{} against {} oracle(s) · {} exact, {} near, {} unmatched",
+        recon["recovered_seq"],
+        recon["oracle_seqs"].as_array().map_or(0, Vec::len),
+        recon["matched_exact"],
+        recon["matched_near"],
+        recon["unmatched"],
+    );
+}
+
+fn parse_daemon_memory_budget(text: Option<&str>) -> Result<Option<u64>, String> {
+    text.map(|text| {
+        limnium_core::parse_size(text)
+            .map_err(|error| error_line(&format!("--memory-budget: {error}")))
+    })
+    .transpose()
 }
 
 fn parse_size_option(text: &str, what: &str) -> Result<u64, limnium_core::VaultError> {

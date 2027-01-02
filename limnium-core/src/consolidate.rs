@@ -32,6 +32,10 @@ pub const DEFAULT_MIN_JACCARD: f64 = 0.25;
 /// Default containment threshold that surfaces fragments of a larger file
 /// even when their Jaccard overlap is below `DEFAULT_MIN_JACCARD`.
 pub const DEFAULT_MIN_CONTAINMENT: f64 = 0.80;
+/// Estimated per-file bookkeeping overhead for consolidation runs.
+pub const DEFAULT_CONSOLIDATION_FILE_OVERHEAD_BYTES: u64 = 1024;
+/// Estimated per-drop bookkeeping overhead for consolidation runs.
+pub const DEFAULT_CONSOLIDATION_DROP_OVERHEAD_BYTES: u64 = 128;
 
 const MERGE_REPORT_FILE: &str = ".limnium-merge-report.json";
 const MERGE_STAGING_DIR: &str = ".limnium-staging-tmp";
@@ -103,13 +107,30 @@ pub struct AnalyzeReport {
     pub exact_groups: Vec<ExactGroup>,
     pub near_clusters: Vec<NearCluster>,
     pub reclaimable_exact_bytes: u64,
+    /// Normalized path scope filters applied to this run (empty = all).
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+    /// Sum of logical file sizes scanned.
+    #[serde(default)]
+    pub logical_bytes_scanned: u64,
+    /// Sum of content-defined drops across scanned files.
+    #[serde(default)]
+    pub drops_scanned: u64,
+    /// Planning estimate for memory used by in-memory drop/path indexes.
+    #[serde(default)]
+    pub estimated_memory_bytes: u64,
 }
 
-/// Thresholds for consolidation similarity analysis (#336).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Thresholds and scope for consolidation similarity analysis (#336, #343).
+#[derive(Clone, Debug, PartialEq)]
 pub struct AnalyzeOptions {
     pub min_jaccard: f64,
     pub min_containment: f64,
+    /// Manifest-relative path prefixes to include (empty = all files).
+    pub path_prefixes: Vec<String>,
+    /// Override the consolidation memory budget in bytes; `None` uses the
+    /// host-derived safe default.
+    pub memory_budget_bytes: Option<u64>,
 }
 
 impl Default for AnalyzeOptions {
@@ -117,6 +138,8 @@ impl Default for AnalyzeOptions {
         Self {
             min_jaccard: DEFAULT_MIN_JACCARD,
             min_containment: DEFAULT_MIN_CONTAINMENT,
+            path_prefixes: Vec::new(),
+            memory_budget_bytes: None,
         }
     }
 }
@@ -149,6 +172,81 @@ fn validate_thresholds(min_jaccard: f64, min_containment: f64) -> Result<()> {
     Ok(())
 }
 
+/// Estimate memory for consolidation bookkeeping from scanned file and
+/// drop counts. This is a deterministic planning estimate (not a hard
+/// allocation counter), used to refuse obviously oversized runs early.
+#[must_use]
+pub fn estimate_consolidation_memory_bytes(files: u64, drops: u64) -> u64 {
+    files
+        .saturating_mul(DEFAULT_CONSOLIDATION_FILE_OVERHEAD_BYTES)
+        .saturating_add(drops.saturating_mul(DEFAULT_CONSOLIDATION_DROP_OVERHEAD_BYTES))
+}
+
+fn validate_path_prefixes(paths: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        let without_slashes = trimmed.trim_matches('/');
+        if without_slashes.is_empty() {
+            return Err(VaultError::InvalidInput(
+                "path filter must not be empty or `/`; pass a source-relative prefix such as `Documents`".to_string(),
+            ));
+        }
+        let normalized = without_slashes.replace('\\', "/");
+        if normalized
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(VaultError::InvalidInput(format!(
+                "path filter `{raw}` must be a clean source-relative prefix"
+            )));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn path_in_scope(path: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return true;
+    }
+    let path = path.trim_matches('/');
+    prefixes.iter().any(|prefix| {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn scanned_stats(items: &[ScannedFile]) -> (u64, u64) {
+    let mut logical = 0u64;
+    let mut drops = 0u64;
+    for item in items {
+        logical = logical.saturating_add(item.member.size);
+        drops = drops.saturating_add(u64::try_from(item.drops.len()).unwrap_or(u64::MAX));
+    }
+    (logical, drops)
+}
+
+fn check_consolidation_memory_budget(
+    files: u64,
+    drops: u64,
+    budget_bytes: Option<u64>,
+) -> Result<u64> {
+    let estimated = estimate_consolidation_memory_bytes(files, drops);
+    let budget = budget_bytes.unwrap_or_else(crate::policy::default_snapshot_memory_budget_bytes);
+    if estimated > budget {
+        return Err(VaultError::ConsolidateMemoryBudgetExceeded {
+            estimated_bytes: estimated,
+            budget_bytes: budget,
+        });
+    }
+    Ok(estimated)
+}
+
 fn select_snapshots(vault: &Vault, seqs: &[u64]) -> Vec<SnapshotEntry> {
     if seqs.is_empty() {
         vault.snapshots().to_vec()
@@ -171,7 +269,7 @@ pub fn analyze(vault: &Vault, seqs: &[u64], min_jaccard: f64) -> Result<AnalyzeR
         seqs,
         &AnalyzeOptions {
             min_jaccard,
-            min_containment: DEFAULT_MIN_CONTAINMENT,
+            ..AnalyzeOptions::default()
         },
     )
 }
@@ -185,13 +283,24 @@ pub fn analyze_with_options(
     options: &AnalyzeOptions,
 ) -> Result<AnalyzeReport> {
     validate_thresholds(options.min_jaccard, options.min_containment)?;
+    let path_prefixes = validate_path_prefixes(&options.path_prefixes)?;
     let selected = select_snapshots(vault, seqs);
     let mut scanned = Vec::new();
+    let mut logical_bytes_scanned = 0u64;
+    let mut drops_scanned = 0u64;
     for entry in &selected {
-        scanned.extend(scan_snapshot_entry(vault, entry, false)?);
+        let files = scan_snapshot_entry_scoped(vault, entry, false, &path_prefixes)?;
+        let (logical, drops) = scanned_stats(&files);
+        logical_bytes_scanned = logical_bytes_scanned.saturating_add(logical);
+        drops_scanned = drops_scanned.saturating_add(drops);
+        scanned.extend(files);
     }
-
     let files_scanned = scanned.len();
+    let estimated_memory_bytes = check_consolidation_memory_budget(
+        u64::try_from(files_scanned).unwrap_or(u64::MAX),
+        drops_scanned,
+        options.memory_budget_bytes,
+    )?;
     let (exact_groups, reclaimable_exact_bytes, reps) = group_exact(scanned);
     let near_clusters = cluster_near(&reps, options.min_jaccard, options.min_containment);
 
@@ -201,6 +310,10 @@ pub fn analyze_with_options(
         exact_groups,
         near_clusters,
         reclaimable_exact_bytes,
+        path_prefixes,
+        logical_bytes_scanned,
+        drops_scanned,
+        estimated_memory_bytes,
     })
 }
 
@@ -567,9 +680,21 @@ pub struct ReconstructPlan {
     /// Non-fatal extraction warnings (bounded, #337).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Normalized path scope filters applied to this run (empty = all).
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+    /// Sum of logical file sizes scanned for this recovery.
+    #[serde(default)]
+    pub logical_bytes_scanned: u64,
+    /// Sum of content-defined drops across scanned files.
+    #[serde(default)]
+    pub drops_scanned: u64,
+    /// Planning estimate for memory used by in-memory drop/path indexes.
+    #[serde(default)]
+    pub estimated_memory_bytes: u64,
 }
 
-/// Options for `reconstruct_with_options` (#336, #337).
+/// Options for `reconstruct_with_options` / `reconstruct_many_with_options` (#336, #337, #343).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReconstructOptions {
     pub min_jaccard: f64,
@@ -578,6 +703,10 @@ pub struct ReconstructOptions {
     pub embedded_dates: bool,
     /// Maximum distinct candidate files read for embedded dates.
     pub max_embedded_files: usize,
+    /// Manifest-relative path prefixes to include (empty = all files).
+    pub path_prefixes: Vec<String>,
+    /// Override the consolidation memory budget in bytes.
+    pub memory_budget_bytes: Option<u64>,
 }
 
 impl Default for ReconstructOptions {
@@ -587,8 +716,19 @@ impl Default for ReconstructOptions {
             min_containment: DEFAULT_MIN_CONTAINMENT,
             embedded_dates: true,
             max_embedded_files: EMBEDDED_META_MAX_FILES,
+            path_prefixes: Vec::new(),
+            memory_budget_bytes: None,
         }
     }
+}
+
+/// Batch reconstruction result for one or more recovered snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReconstructBatchPlan {
+    /// Deduplicated recovered snapshot sequences in ascending order.
+    pub recovered_seqs: Vec<u64>,
+    pub oracle_seqs: Vec<u64>,
+    pub plans: Vec<ReconstructPlan>,
 }
 
 fn snapshot_entry(vault: &Vault, seq: u64) -> Result<SnapshotEntry> {
@@ -600,15 +740,21 @@ fn snapshot_entry(vault: &Vault, seq: u64) -> Result<SnapshotEntry> {
         .ok_or(VaultError::SnapshotNotFound(seq))
 }
 
-fn scan_snapshot(vault: &Vault, seq: u64, capture_metadata: bool) -> Result<Vec<ScannedFile>> {
+fn scan_snapshot_scoped(
+    vault: &Vault,
+    seq: u64,
+    capture_metadata: bool,
+    path_prefixes: &[String],
+) -> Result<Vec<ScannedFile>> {
     let entry = snapshot_entry(vault, seq)?;
-    scan_snapshot_entry(vault, &entry, capture_metadata)
+    scan_snapshot_entry_scoped(vault, &entry, capture_metadata, path_prefixes)
 }
 
-fn scan_snapshot_entry(
+fn scan_snapshot_entry_scoped(
     vault: &Vault,
     entry: &SnapshotEntry,
     capture_metadata: bool,
+    path_prefixes: &[String],
 ) -> Result<Vec<ScannedFile>> {
     let bytes = vault.manifest_bytes(entry.seq)?;
     let (meta, root_inode) = parse_manifest_at(&bytes, vault.dir())?;
@@ -616,6 +762,10 @@ fn scan_snapshot_entry(
     let mut out = Vec::new();
     for (path, info) in pmap {
         if info.size == 0 {
+            continue;
+        }
+        let path_string = path.to_string_lossy().replace('\\', "/");
+        if !path_in_scope(&path_string, path_prefixes) {
             continue;
         }
         let Some(inode) = meta.inodes.iter().find(|i| i.number == info.inode_number) else {
@@ -629,7 +779,6 @@ fn scan_snapshot_entry(
             }
             _ => continue,
         };
-        let path_string = path.to_string_lossy().replace('\\', "/");
         let metadata_inode = if capture_metadata
             && embedded_meta::metadata_candidate(
                 &path_string,
@@ -665,19 +814,34 @@ struct ReconstructInputs {
     oracles: Vec<ScannedFile>,
 }
 
+#[derive(Clone, Copy)]
+struct ReconstructInputRefs<'a> {
+    recovered_entry: &'a SnapshotEntry,
+    recovered: &'a [ScannedFile],
+    oracle_entries: &'a BTreeMap<u64, SnapshotEntry>,
+    oracles: &'a [ScannedFile],
+}
+
 fn load_reconstruct_inputs(
     vault: &Vault,
     recovered_seq: u64,
     oracle_seqs: &[u64],
     capture_metadata: bool,
+    path_prefixes: &[String],
 ) -> Result<ReconstructInputs> {
     let recovered_entry = snapshot_entry(vault, recovered_seq)?;
-    let recovered = scan_snapshot_entry(vault, &recovered_entry, capture_metadata)?;
+    let recovered =
+        scan_snapshot_entry_scoped(vault, &recovered_entry, capture_metadata, path_prefixes)?;
     let mut oracle_entries = BTreeMap::new();
     let mut oracles = Vec::new();
     for &seq in oracle_seqs {
         let entry = snapshot_entry(vault, seq)?;
-        oracles.extend(scan_snapshot_entry(vault, &entry, capture_metadata)?);
+        oracles.extend(scan_snapshot_entry_scoped(
+            vault,
+            &entry,
+            capture_metadata,
+            path_prefixes,
+        )?);
         oracle_entries.insert(seq, entry);
     }
     Ok(ReconstructInputs {
@@ -706,39 +870,141 @@ pub fn reconstruct(
         min_containment: DEFAULT_MIN_CONTAINMENT,
         embedded_dates: false,
         max_embedded_files: 0,
+        ..ReconstructOptions::default()
     };
     validate_thresholds(options.min_jaccard, options.min_containment)?;
-    let inputs = load_reconstruct_inputs(vault, recovered_seq, oracle_seqs, false)?;
+    let inputs = load_reconstruct_inputs(vault, recovered_seq, oracle_seqs, false, &[])?;
+    let (logical, drops) = {
+        let (recovered_logical, recovered_drops) = scanned_stats(&inputs.recovered);
+        let (oracle_logical, oracle_drops) = scanned_stats(&inputs.oracles);
+        (
+            recovered_logical.saturating_add(oracle_logical),
+            recovered_drops.saturating_add(oracle_drops),
+        )
+    };
+    let files = u64::try_from(inputs.recovered.len().saturating_add(inputs.oracles.len()))
+        .unwrap_or(u64::MAX);
+    let estimated = check_consolidation_memory_budget(files, drops, options.memory_budget_bytes)?;
+    let refs = ReconstructInputRefs {
+        recovered_entry: &inputs.recovered_entry,
+        recovered: &inputs.recovered,
+        oracle_entries: &inputs.oracle_entries,
+        oracles: &inputs.oracles,
+    };
     let mut no_metadata = |_: &ScannedFile| None;
-    Ok(reconstruct_plan(
-        inputs,
-        oracle_seqs,
-        &options,
-        &mut no_metadata,
-    ))
+    let mut plan = reconstruct_plan(refs, oracle_seqs, &options, &mut no_metadata);
+    plan.logical_bytes_scanned = logical;
+    plan.drops_scanned = drops;
+    plan.estimated_memory_bytes = estimated;
+    Ok(plan)
 }
 
 /// Reconstruct original paths with fragment-aware matching and bounded
-/// embedded-date timelines (#336, #337).
+/// embedded-date timelines (#336, #337, #343).
 pub fn reconstruct_with_options(
     vault: &mut Vault,
     recovered_seq: u64,
     oracle_seqs: &[u64],
     options: &ReconstructOptions,
 ) -> Result<ReconstructPlan> {
+    let batch = reconstruct_many_with_options(vault, &[recovered_seq], oracle_seqs, options)?;
+    batch
+        .plans
+        .into_iter()
+        .next()
+        .ok_or_else(|| VaultError::InvalidInput("no reconstruction plan produced".to_string()))
+}
+
+/// Reconstruct one or more recovered snapshots against shared oracle
+/// snapshots in a single pass (#343). Oracle manifests and drop indexes
+/// are loaded once; each recovered snapshot then gets its own
+/// deterministic plan. Oracle entries are scanned with the same path
+/// scope as the recovered entries, and the memory budget applies to
+/// each per-recovery plan.
+pub fn reconstruct_many_with_options(
+    vault: &mut Vault,
+    recovered_seqs: &[u64],
+    oracle_seqs: &[u64],
+    options: &ReconstructOptions,
+) -> Result<ReconstructBatchPlan> {
     validate_thresholds(options.min_jaccard, options.min_containment)?;
-    let inputs =
-        load_reconstruct_inputs(vault, recovered_seq, oracle_seqs, options.embedded_dates)?;
-    let mut extractor = MetadataExtractor::new(options);
-    let mut plan = {
-        let mut extract = |item: &ScannedFile| extractor.dates_for(vault, item);
-        reconstruct_plan(inputs, oracle_seqs, options, &mut extract)
+    let path_prefixes = validate_path_prefixes(&options.path_prefixes)?;
+    if recovered_seqs.is_empty() {
+        return Err(VaultError::InvalidInput(
+            "at least one recovered snapshot sequence is required".to_string(),
+        ));
+    }
+    let recovered_order: Vec<u64> = {
+        let mut set = BTreeSet::new();
+        for &seq in recovered_seqs {
+            set.insert(seq);
+        }
+        set.into_iter().collect()
     };
-    plan.embedded_metadata_scanned = extractor.scanned;
-    plan.embedded_metadata_hits = extractor.hits;
-    plan.embedded_metadata_skipped = extractor.skipped;
-    plan.warnings = extractor.warnings;
-    Ok(plan)
+    let oracle_set: BTreeSet<u64> = oracle_seqs.iter().copied().collect();
+    for &seq in &recovered_order {
+        snapshot_entry(vault, seq)?;
+        if oracle_set.contains(&seq) {
+            return Err(VaultError::InvalidInput(format!(
+                "recovered snapshot #{seq} cannot also be an oracle"
+            )));
+        }
+    }
+    let mut oracle_entries = BTreeMap::new();
+    let mut oracles = Vec::new();
+    for &seq in oracle_seqs {
+        let entry = snapshot_entry(vault, seq)?;
+        oracles.extend(scan_snapshot_entry_scoped(
+            vault,
+            &entry,
+            options.embedded_dates,
+            &path_prefixes,
+        )?);
+        oracle_entries.insert(seq, entry);
+    }
+    let (oracle_logical, oracle_drops) = scanned_stats(&oracles);
+    let oracle_files = u64::try_from(oracles.len()).unwrap_or(u64::MAX);
+    let mut plans = Vec::with_capacity(recovered_order.len());
+    for &recovered_seq in &recovered_order {
+        let recovered_entry = snapshot_entry(vault, recovered_seq)?;
+        let recovered = scan_snapshot_entry_scoped(
+            vault,
+            &recovered_entry,
+            options.embedded_dates,
+            &path_prefixes,
+        )?;
+        let (recovered_logical, recovered_drops) = scanned_stats(&recovered);
+        let logical = oracle_logical.saturating_add(recovered_logical);
+        let drops = oracle_drops.saturating_add(recovered_drops);
+        let files = oracle_files.saturating_add(u64::try_from(recovered.len()).unwrap_or(u64::MAX));
+        let estimated =
+            check_consolidation_memory_budget(files, drops, options.memory_budget_bytes)?;
+        let mut extractor = MetadataExtractor::new(options);
+        let refs = ReconstructInputRefs {
+            recovered_entry: &recovered_entry,
+            recovered: &recovered,
+            oracle_entries: &oracle_entries,
+            oracles: &oracles,
+        };
+        let mut plan = {
+            let mut extract = |item: &ScannedFile| extractor.dates_for(vault, item);
+            reconstruct_plan(refs, oracle_seqs, options, &mut extract)
+        };
+        plan.embedded_metadata_scanned = extractor.scanned;
+        plan.embedded_metadata_hits = extractor.hits;
+        plan.embedded_metadata_skipped = extractor.skipped;
+        plan.warnings = extractor.warnings;
+        plan.path_prefixes.clone_from(&path_prefixes);
+        plan.logical_bytes_scanned = logical;
+        plan.drops_scanned = drops;
+        plan.estimated_memory_bytes = estimated;
+        plans.push(plan);
+    }
+    Ok(ReconstructBatchPlan {
+        recovered_seqs: recovered_order,
+        oracle_seqs: oracle_seqs.to_vec(),
+        plans,
+    })
 }
 
 struct MetadataExtractor {
@@ -934,12 +1200,12 @@ fn pick_timeline_ms(stamps: &[TimelineStamp]) -> Option<u64> {
 
 #[allow(clippy::too_many_lines)]
 fn reconstruct_plan(
-    inputs: ReconstructInputs,
+    inputs: ReconstructInputRefs<'_>,
     oracle_seqs: &[u64],
     options: &ReconstructOptions,
     extract: &mut dyn FnMut(&ScannedFile) -> Option<EmbeddedDates>,
 ) -> ReconstructPlan {
-    let ReconstructInputs {
+    let ReconstructInputRefs {
         recovered_entry,
         recovered,
         oracle_entries,
@@ -964,14 +1230,14 @@ fn reconstruct_plan(
     let mut unmatched = 0;
     let mut entries = Vec::with_capacity(recovered.len());
 
-    for item in &recovered {
+    for item in recovered {
         let recovered_dates = extract(item);
         if let Some(&o_idx) = exact_index.get(&item.key) {
             let oracle = &oracles[o_idx].member;
-            let oracle_entry = oracle_entries.get(&oracle.seq).unwrap_or(&recovered_entry);
+            let oracle_entry = oracle_entries.get(&oracle.seq).unwrap_or(recovered_entry);
             let oracle_dates = extract(&oracles[o_idx]);
             let stamps = build_timeline_stamps(
-                &recovered_entry,
+                recovered_entry,
                 &item.member,
                 recovered_dates.as_ref(),
                 Some((oracle, oracle_entry)),
@@ -1034,10 +1300,10 @@ fn reconstruct_plan(
         if let Some(candidate) = best {
             let oracle_scanned = &oracles[candidate.o_idx];
             let oracle = &oracle_scanned.member;
-            let oracle_entry = oracle_entries.get(&oracle.seq).unwrap_or(&recovered_entry);
+            let oracle_entry = oracle_entries.get(&oracle.seq).unwrap_or(recovered_entry);
             let oracle_dates = extract(oracle_scanned);
             let stamps = build_timeline_stamps(
-                &recovered_entry,
+                recovered_entry,
                 &item.member,
                 recovered_dates.as_ref(),
                 Some((oracle, oracle_entry)),
@@ -1060,7 +1326,7 @@ fn reconstruct_plan(
             });
         } else {
             let stamps = build_timeline_stamps(
-                &recovered_entry,
+                recovered_entry,
                 &item.member,
                 recovered_dates.as_ref(),
                 None,
@@ -1100,6 +1366,10 @@ fn reconstruct_plan(
         embedded_metadata_hits: 0,
         embedded_metadata_skipped: 0,
         warnings: Vec::new(),
+        path_prefixes: Vec::new(),
+        logical_bytes_scanned: 0,
+        drops_scanned: 0,
+        estimated_memory_bytes: 0,
     }
 }
 
@@ -1166,8 +1436,14 @@ pub struct MergeReport {
     #[serde(default)]
     pub materialized: Vec<MaterializedEntry>,
     /// Reconstruction plan used for recovered-winner target paths (#338).
+    /// Set when exactly one recovered snapshot was reconstructed; use
+    /// `reconstructions` when multiple recovered sequences were given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconstruction: Option<ReconstructPlan>,
+    /// Per-recovered-sequence reconstruction plans when multiple
+    /// recovered snapshots were reconstructed (#343).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconstructions: Vec<ReconstructPlan>,
     /// Aggregated metadata-fidelity preservation report for every
     /// materialized file (#341). Loss paths are rewritten to final
     /// destination-relative target paths.
@@ -1179,23 +1455,44 @@ pub struct MergeReport {
     pub tree_omissions: MergeOmissions,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Normalized path scope filters applied to this merge (empty = all).
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+    /// Sum of logical file sizes scanned across the merged snapshots.
+    #[serde(default)]
+    pub logical_bytes_scanned: u64,
+    /// Sum of content-defined drops across the merged snapshots.
+    #[serde(default)]
+    pub drops_scanned: u64,
+    /// Planning estimate for memory used by the merge analysis.
+    #[serde(default)]
+    pub estimated_memory_bytes: u64,
     pub decisions: Vec<ClusterDecision>,
 }
 
-/// Options for `merge_with_options` (#335, #336, #338).
+/// Options for `merge_with_options` (#335, #336, #338, #343).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeOptions {
     pub policy: MergePolicy,
     pub min_jaccard: f64,
     pub min_containment: f64,
     /// Mark a selected snapshot as the recovered source whose winners
-    /// materialize at reconstructed target paths (#338).
+    /// materialize at reconstructed target paths (#338). Legacy single
+    /// recovered sequence; combined with `reconstruct_seqs`.
     pub reconstruct: Option<u64>,
-    /// Oracle snapshots in priority order. Empty with `reconstruct` set
-    /// uses every other selected snapshot. Ignored without `reconstruct`.
+    /// Additional recovered snapshot sequences (#343); combined with
+    /// `reconstruct` and deduplicated in ascending order.
+    pub reconstruct_seqs: Vec<u64>,
+    /// Oracle snapshots in priority order. Empty with recovered
+    /// sequences set uses every other selected snapshot. Ignored without
+    /// recovered sequences.
     pub oracles: Vec<u64>,
     /// Extract embedded document dates during reconstruction.
     pub embedded_dates: bool,
+    /// Manifest-relative path prefixes to include (empty = all files).
+    pub path_prefixes: Vec<String>,
+    /// Override the consolidation memory budget in bytes.
+    pub memory_budget_bytes: Option<u64>,
     /// Allow a non-empty destination (materialized targets may be
     /// overwritten; unrelated files are never deleted).
     pub force: bool,
@@ -1208,11 +1505,25 @@ impl Default for MergeOptions {
             min_jaccard: DEFAULT_MIN_JACCARD,
             min_containment: DEFAULT_MIN_CONTAINMENT,
             reconstruct: None,
+            reconstruct_seqs: Vec::new(),
             oracles: Vec::new(),
             embedded_dates: true,
+            path_prefixes: Vec::new(),
+            memory_budget_bytes: None,
             force: false,
         }
     }
+}
+
+fn effective_reconstruct_seqs(options: &MergeOptions) -> Vec<u64> {
+    let mut seqs = BTreeSet::new();
+    if let Some(seq) = options.reconstruct {
+        seqs.insert(seq);
+    }
+    for &seq in &options.reconstruct_seqs {
+        seqs.insert(seq);
+    }
+    seqs.into_iter().collect()
 }
 
 /// Merge selected snapshots into a clean staging directory `dest` under
@@ -1272,26 +1583,37 @@ pub fn merge_with_options(
     let analyze_options = AnalyzeOptions {
         min_jaccard: options.min_jaccard,
         min_containment: options.min_containment,
+        path_prefixes: options.path_prefixes.clone(),
+        memory_budget_bytes: options.memory_budget_bytes,
     };
     let report = analyze_with_options(vault, &selected_seqs, &analyze_options)?;
+    let path_prefixes = report.path_prefixes.clone();
 
-    let reconstruction = if let Some(recovered_seq) = options.reconstruct {
-        if !selected_seqs.contains(&recovered_seq) {
-            return Err(VaultError::InvalidInput(format!(
-                "recovered snapshot #{recovered_seq} must be one of the merged snapshots"
-            )));
+    let recovered_seqs = effective_reconstruct_seqs(options);
+    let recovered_set: BTreeSet<u64> = recovered_seqs.iter().copied().collect();
+    let reconstruction_plans: Vec<ReconstructPlan> = if recovered_seqs.is_empty() {
+        Vec::new()
+    } else {
+        for &recovered_seq in &recovered_seqs {
+            if !selected_seqs.contains(&recovered_seq) {
+                return Err(VaultError::InvalidInput(format!(
+                    "recovered snapshot #{recovered_seq} must be one of the merged snapshots"
+                )));
+            }
         }
         let oracle_seqs: Vec<u64> = if options.oracles.is_empty() {
             selected_seqs
                 .iter()
                 .copied()
-                .filter(|seq| *seq != recovered_seq)
+                .filter(|seq| !recovered_set.contains(seq))
                 .collect()
         } else {
-            if options.oracles.contains(&recovered_seq) {
-                return Err(VaultError::InvalidInput(format!(
-                    "recovered snapshot #{recovered_seq} cannot also be an oracle"
-                )));
+            for &seq in &options.oracles {
+                if recovered_set.contains(&seq) {
+                    return Err(VaultError::InvalidInput(format!(
+                        "recovered snapshot #{seq} cannot also be an oracle"
+                    )));
+                }
             }
             options.oracles.clone()
         };
@@ -1300,41 +1622,50 @@ pub fn merge_with_options(
             min_containment: options.min_containment,
             embedded_dates: options.embedded_dates,
             max_embedded_files: EMBEDDED_META_MAX_FILES,
+            path_prefixes: path_prefixes.clone(),
+            memory_budget_bytes: options.memory_budget_bytes,
         };
-        Some(reconstruct_with_options(
-            vault,
-            recovered_seq,
-            &oracle_seqs,
-            &reconstruct_options,
-        )?)
-    } else {
-        None
+        reconstruct_many_with_options(vault, &recovered_seqs, &oracle_seqs, &reconstruct_options)?
+            .plans
     };
 
-    let recon_map: BTreeMap<String, ReconstructEntry> = reconstruction
-        .as_ref()
-        .map(|plan| {
-            plan.entries
-                .iter()
-                .map(|entry| (entry.recovered_path.clone(), entry.clone()))
-                .collect()
+    let recon_map: BTreeMap<(u64, String), ReconstructEntry> = reconstruction_plans
+        .iter()
+        .flat_map(|plan| {
+            plan.entries.iter().map(|entry| {
+                (
+                    (plan.recovered_seq, entry.recovered_path.clone()),
+                    entry.clone(),
+                )
+            })
         })
-        .unwrap_or_default();
+        .collect();
+    let (reconstruction, reconstructions) = if reconstruction_plans.len() == 1 {
+        (reconstruction_plans.into_iter().next(), Vec::new())
+    } else {
+        (None, reconstruction_plans)
+    };
 
     let (winners, decisions, covered) = decide_clusters(&report, options.policy);
     let mut planned: Vec<PlannedItem> = winners
         .into_iter()
-        .map(|member| plan_item(member, &recon_map, options.reconstruct))
+        .map(|member| plan_item(member, &recon_map, &recovered_set))
         .collect();
     for &seq in &selected_seqs {
-        for item in scan_snapshot(vault, seq, false)? {
+        for item in scan_snapshot_scoped(vault, seq, false, &path_prefixes)? {
             if !covered.contains(&(item.member.seq, item.member.path.clone())) {
-                planned.push(plan_item(item.member, &recon_map, options.reconstruct));
+                planned.push(plan_item(item.member, &recon_map, &recovered_set));
             }
         }
     }
+    planned.sort_by(|a, b| {
+        a.target_path
+            .cmp(&b.target_path)
+            .then_with(|| a.member.seq.cmp(&b.member.seq))
+            .then_with(|| a.member.path.cmp(&b.member.path))
+    });
 
-    let tree_omissions = collect_tree_omissions(vault, &selected_seqs)?;
+    let tree_omissions = collect_tree_omissions(vault, &selected_seqs, &path_prefixes)?;
     let (materialized, metadata_fidelity) = materialize_items(vault, &planned, dest)?;
     let warnings = omission_warnings(&tree_omissions);
     let merge_report = MergeReport {
@@ -1343,16 +1674,20 @@ pub fn merge_with_options(
         materialized_files: materialized.len(),
         materialized,
         reconstruction,
+        reconstructions,
         metadata_fidelity,
         tree_omissions,
         warnings,
+        path_prefixes,
+        logical_bytes_scanned: report.logical_bytes_scanned,
+        drops_scanned: report.drops_scanned,
+        estimated_memory_bytes: report.estimated_memory_bytes,
         decisions,
     };
     let report_path = dest.join(MERGE_REPORT_FILE);
     std::fs::write(&report_path, serde_json::to_string_pretty(&merge_report)?)?;
     Ok(merge_report)
 }
-
 struct PlannedItem {
     member: FileMember,
     target_path: String,
@@ -1362,12 +1697,14 @@ struct PlannedItem {
 
 fn plan_item(
     member: FileMember,
-    recon_map: &BTreeMap<String, ReconstructEntry>,
-    recovered_seq: Option<u64>,
+    recon_map: &BTreeMap<(u64, String), ReconstructEntry>,
+    recovered_set: &BTreeSet<u64>,
 ) -> PlannedItem {
-    let entry = recovered_seq
-        .filter(|seq| *seq == member.seq)
-        .and_then(|_| recon_map.get(&member.path));
+    let entry = if recovered_set.contains(&member.seq) {
+        recon_map.get(&(member.seq, member.path.clone()))
+    } else {
+        None
+    };
     match entry {
         Some(entry) => PlannedItem {
             target_path: entry.target_path.clone(),
@@ -1618,7 +1955,11 @@ fn resolve_target_path(desired: &str, seq: u64, used: &mut BTreeMap<String, Stri
     }
 }
 
-fn collect_tree_omissions(vault: &Vault, seqs: &[u64]) -> Result<MergeOmissions> {
+fn collect_tree_omissions(
+    vault: &Vault,
+    seqs: &[u64],
+    path_prefixes: &[String],
+) -> Result<MergeOmissions> {
     let mut omissions = MergeOmissions::default();
     for &seq in seqs {
         let bytes = vault.manifest_bytes(seq)?;
@@ -1626,6 +1967,10 @@ fn collect_tree_omissions(vault: &Vault, seqs: &[u64]) -> Result<MergeOmissions>
         let pmap = path_map(&meta, root_inode)?;
         for (path, info) in &pmap {
             if path.as_os_str().is_empty() {
+                continue;
+            }
+            let path_string = path.to_string_lossy().replace('\\', "/");
+            if !path_in_scope(&path_string, path_prefixes) {
                 continue;
             }
             let Some(inode) = meta.inodes.iter().find(|i| i.number == info.inode_number) else {

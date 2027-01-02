@@ -2355,6 +2355,8 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             seqs,
             min_jaccard,
             min_containment,
+            paths,
+            memory_budget_bytes,
         } => with_vault_json(shared, |vault| {
             limnium_core::analyze_with_options(
                 vault,
@@ -2362,25 +2364,45 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                 &limnium_core::AnalyzeOptions {
                     min_jaccard: *min_jaccard,
                     min_containment: *min_containment,
+                    path_prefixes: paths.clone(),
+                    memory_budget_bytes: *memory_budget_bytes,
                 },
             )
             .map_err(|e| e.to_string())
         }),
         Request::Reconstruct {
             recovered,
+            recovered_seqs,
             oracles,
             min_jaccard,
             min_containment,
             embedded_dates,
+            paths,
+            memory_budget_bytes,
         } => with_vault_json(shared, |vault| {
             let options = limnium_core::ReconstructOptions {
                 min_jaccard: *min_jaccard,
                 min_containment: *min_containment,
                 embedded_dates: *embedded_dates,
                 max_embedded_files: limnium_core::embedded_meta::EMBEDDED_META_MAX_FILES,
+                path_prefixes: paths.clone(),
+                memory_budget_bytes: *memory_budget_bytes,
             };
-            limnium_core::reconstruct_with_options(vault, *recovered, oracles, &options)
-                .map_err(|e| e.to_string())
+            if recovered_seqs.is_empty() {
+                let plan =
+                    limnium_core::reconstruct_with_options(vault, *recovered, oracles, &options)
+                        .map_err(|e| e.to_string())?;
+                serde_json::to_value(plan).map_err(|e| e.to_string())
+            } else {
+                let batch = limnium_core::reconstruct_many_with_options(
+                    vault,
+                    recovered_seqs,
+                    oracles,
+                    &options,
+                )
+                .map_err(|e| e.to_string())?;
+                serde_json::to_value(batch).map_err(|e| e.to_string())
+            }
         }),
         Request::RestoreListing { seq } => with_vault_json(shared, |vault| {
             vault.restore_listing(*seq).map_err(|e| e.to_string())
@@ -2397,8 +2419,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             min_jaccard,
             min_containment,
             reconstruct,
+            reconstruct_seqs,
             oracles,
             embedded_dates,
+            paths,
+            memory_budget_bytes,
             force,
         } => {
             let parsed = match parse_merge_policy(policy) {
@@ -2410,8 +2435,11 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
                 min_jaccard: *min_jaccard,
                 min_containment: *min_containment,
                 reconstruct: *reconstruct,
+                reconstruct_seqs: reconstruct_seqs.clone(),
                 oracles: oracles.clone(),
                 embedded_dates: *embedded_dates,
+                path_prefixes: paths.clone(),
+                memory_budget_bytes: *memory_budget_bytes,
                 force: *force,
             };
             with_vault_json(shared, |vault| {

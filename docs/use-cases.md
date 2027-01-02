@@ -56,6 +56,9 @@ limnium --vault ~/lake backup /recovered --plan --json
 #    near-duplicates cluster by drop overlap OR fragment containment
 #    (prefix/suffix/slice relations, --min-containment default 0.80).
 limnium --vault ~/lake consolidate analyze --json
+# Large vaults: scope one subtree at a time with --path PREFIX; reports
+# include memory estimates and refuse obviously oversized runs.
+limnium --vault ~/lake consolidate analyze --path Documents --json
 
 # 2. Reconstruct: recovered files regain original paths from oracle
 #    snapshots (known / inferred / untrusted provenance), with bounded
@@ -69,6 +72,7 @@ limnium --vault ~/lake consolidate reconstruct 2 --oracle 1 --json
 #    non-empty destination unless --force; never deletes unrelated files.
 limnium --vault ~/lake consolidate merge --policy newest-wins \
   --to ~/staging --reconstruct 2 --oracle 1
+# Multiple recovered batches: repeat --reconstruct (and optionally --path)
 ```
 
 Nothing is deleted without a decision report; exact duplicates resolve
