@@ -2351,15 +2351,35 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             dest,
             delete,
         } => handle_sync_request(shared, *from, *to, dest, *delete),
-        Request::Analyze { seqs, min_jaccard } => with_vault_json(shared, |vault| {
-            limnium_core::analyze(vault, seqs, *min_jaccard).map_err(|e| e.to_string())
+        Request::Analyze {
+            seqs,
+            min_jaccard,
+            min_containment,
+        } => with_vault_json(shared, |vault| {
+            limnium_core::analyze_with_options(
+                vault,
+                seqs,
+                &limnium_core::AnalyzeOptions {
+                    min_jaccard: *min_jaccard,
+                    min_containment: *min_containment,
+                },
+            )
+            .map_err(|e| e.to_string())
         }),
         Request::Reconstruct {
             recovered,
             oracles,
             min_jaccard,
+            min_containment,
+            embedded_dates,
         } => with_vault_json(shared, |vault| {
-            limnium_core::reconstruct(vault, *recovered, oracles, *min_jaccard)
+            let options = limnium_core::ReconstructOptions {
+                min_jaccard: *min_jaccard,
+                min_containment: *min_containment,
+                embedded_dates: *embedded_dates,
+                max_embedded_files: limnium_core::embedded_meta::EMBEDDED_META_MAX_FILES,
+            };
+            limnium_core::reconstruct_with_options(vault, *recovered, oracles, &options)
                 .map_err(|e| e.to_string())
         }),
         Request::RestoreListing { seq } => with_vault_json(shared, |vault| {
@@ -2370,8 +2390,36 @@ fn handle_request(request: &Request, shared: &Arc<Mutex<Shared>>) -> Reply {
             crate::health::attach_costs_audit(vault.dir(), &mut report);
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }),
-        Request::ConsolidateMerge { policy, to } => {
-            with_vault_json(shared, |vault| consolidate_merge(vault, policy, to))
+        Request::ConsolidateMerge {
+            seqs,
+            policy,
+            to,
+            min_jaccard,
+            min_containment,
+            reconstruct,
+            oracles,
+            embedded_dates,
+            force,
+        } => {
+            let parsed = match parse_merge_policy(policy) {
+                Ok(parsed) => parsed,
+                Err(error) => return Reply::err(error),
+            };
+            let options = limnium_core::MergeOptions {
+                policy: parsed,
+                min_jaccard: *min_jaccard,
+                min_containment: *min_containment,
+                reconstruct: *reconstruct,
+                oracles: oracles.clone(),
+                embedded_dates: *embedded_dates,
+                force: *force,
+            };
+            with_vault_json(shared, |vault| {
+                let dest = std::path::PathBuf::from(to);
+                let report = limnium_core::merge_with_options(vault, seqs, &dest, &options)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            })
         }
         Request::Copy {
             from_vault,
@@ -4562,24 +4610,15 @@ fn scrub_value(vault: &mut Vault, opts: &ScrubOptions) -> Result<serde_json::Val
     Ok(value)
 }
 
-fn consolidate_merge(
-    vault: &mut Vault,
-    policy: &str,
-    to: &str,
-) -> Result<serde_json::Value, String> {
-    let parsed = match policy {
-        "newest-wins" => limnium_core::MergePolicy::NewestWins,
-        "largest-wins" => limnium_core::MergePolicy::LargestWins,
-        "keep-all" => limnium_core::MergePolicy::KeepAll,
-        other => {
-            return Err(format!(
-                "unknown merge policy `{other}` (newest-wins | largest-wins | keep-all)"
-            ));
-        }
-    };
-    let dest = std::path::PathBuf::from(to);
-    let report = limnium_core::merge(vault, &[], parsed, &dest, 0.25).map_err(|e| e.to_string())?;
-    serde_json::to_value(&report).map_err(|e| e.to_string())
+fn parse_merge_policy(policy: &str) -> Result<limnium_core::MergePolicy, String> {
+    match policy {
+        "newest-wins" => Ok(limnium_core::MergePolicy::NewestWins),
+        "largest-wins" => Ok(limnium_core::MergePolicy::LargestWins),
+        "keep-all" => Ok(limnium_core::MergePolicy::KeepAll),
+        other => Err(format!(
+            "unknown merge policy `{other}` (newest-wins | largest-wins | keep-all)"
+        )),
+    }
 }
 
 /// Run one command-hook phase for `source`, emitting a `hooks` telemetry
@@ -6082,6 +6121,7 @@ mod tests {
             excluded_bytes: 0,
             snapshot_session: None,
             device: None,
+            recovered: false,
         };
 
         // Success: pre then post, never post_on_failure.

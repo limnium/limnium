@@ -244,15 +244,26 @@ pub enum Request {
     /// Exact-duplicate and near-duplicate clustering across snapshots
     /// (GUI Review screen; pure vault read).
     Analyze {
+        #[serde(default)]
         seqs: Vec<u64>,
+        #[serde(default = "default_min_jaccard")]
         min_jaccard: f64,
+        #[serde(default = "default_min_containment")]
+        min_containment: f64,
     },
     /// Recover original paths for a recovered snapshot from oracle
-    /// snapshots (GUI Review summary; pure vault read).
+    /// snapshots (GUI Review summary; pure vault read plus bounded
+    /// embedded-date extraction).
     Reconstruct {
         recovered: u64,
+        #[serde(default)]
         oracles: Vec<u64>,
+        #[serde(default = "default_min_jaccard")]
         min_jaccard: f64,
+        #[serde(default = "default_min_containment")]
+        min_containment: f64,
+        #[serde(default = "default_true")]
+        embedded_dates: bool,
     },
     /// Flat listing of a snapshot for the GUI restore browser.
     RestoreListing {
@@ -264,8 +275,22 @@ pub enum Request {
     /// Merge snapshots into a staging tree under `policy`, writing the
     /// decision report beside it. Losers stay in the vault.
     ConsolidateMerge {
+        #[serde(default)]
+        seqs: Vec<u64>,
         policy: String,
         to: String,
+        #[serde(default = "default_min_jaccard")]
+        min_jaccard: f64,
+        #[serde(default = "default_min_containment")]
+        min_containment: f64,
+        #[serde(default)]
+        reconstruct: Option<u64>,
+        #[serde(default)]
+        oracles: Vec<u64>,
+        #[serde(default = "default_true")]
+        embedded_dates: bool,
+        #[serde(default)]
+        force: bool,
     },
     /// Cross-vault snapshot copy (#245): copy selected snapshots from
     /// `from_vault` into the target vault (`to`). When the target is
@@ -919,6 +944,10 @@ fn default_true() -> bool {
 
 fn default_min_jaccard() -> f64 {
     limnium_core::duplicates::DEFAULT_MIN_JACCARD
+}
+
+fn default_min_containment() -> f64 {
+    limnium_core::DEFAULT_MIN_CONTAINMENT
 }
 
 fn default_perceptual_enabled() -> bool {

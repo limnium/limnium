@@ -12,7 +12,7 @@ that drive it; commands marked **planned** are not in the CLI yet.
 | U3 | Household / multi-machine, cross-host dedup | [multi-host dedup registry #7](https://github.com/limnium/limnium/issues/7), [incremental engine #16](https://github.com/limnium/limnium/issues/16), [flat snapshot model #17](https://github.com/limnium/limnium/issues/17) | Single-host dedup available now (`limnium backup` into one vault from multiple sources); concurrent cross-host snapshots into one shared vault available via multi-host shared mode (`Vault::open_multi_host`, `limnium backup --multi-host`, `limniumd --multi-host`; see `docs/multi-host.md`). Shared vault serve/agent ([#30](https://github.com/limnium/limnium/issues/30)) is **planned** (#30). |
 | U4 | 3-2-1 across two providers | [multi-provider redundancy #21](https://github.com/limnium/limnium/issues/21), [retention policy engine #18](https://github.com/limnium/limnium/issues/18), [tiered locator #2](https://github.com/limnium/limnium/issues/2) | Retention available now: `limnium retention --daily 30 --weekly 12 --monthly 24 --yearly 7`; `limnium prune --dry-run --daily 14 --weekly 8`; `limnium prune --keep-latest 30`. Multi-provider mirror/stripe+parity and object-lock are **planned** (#21). |
 | U5 | Cold archive tiering (Glacier Deep) at ~$1/TB | [tiered slab locator #2](https://github.com/limnium/limnium/issues/2), [cost-aware scrub/verify #6](https://github.com/limnium/limnium/issues/6), [provider guide & cost model #24](https://github.com/limnium/limnium/issues/24) | Local vault + sampled/full `limnium verify` available now. Storage-class placement, hydration cache and `vault cost` projections are **planned** (#2, #24); cost honesty is a product law. |
-| U6 | **Recovery forensics** — consolidate degraded / recovered sources (exact + near-dup), reconstruct paths and timelines | [consolidate #28](https://github.com/limnium/limnium/issues/28), [review UX #32](https://github.com/limnium/limnium/issues/32), [frame audits #58](https://github.com/limnium/limnium/issues/58) | **Available.** `limnium backup <source> --tag macA`; `limnium backup <recovered> --tag macB-recovered`; `limnium backup <icloud> --tag icloud-now`; `limnium consolidate analyze`; `limnium consolidate reconstruct 2 --oracle 1`; `limnium consolidate merge --policy largest-wins --to ~/staging` |
+| U6 | **Recovery forensics** — consolidate degraded / recovered sources (exact + near-dup + fragments), reconstruct paths and embedded-date timelines, merge to a clean tree | [consolidate #28](https://github.com/limnium/limnium/issues/28), [review UX #32](https://github.com/limnium/limnium/issues/32), [frame audits #58](https://github.com/limnium/limnium/issues/58) | **Available.** `limnium backup <source> --tag macA`; `limnium backup <recovered> --tag macB-recovered --recovered`; `limnium backup <icloud> --tag icloud-now`; `limnium consolidate analyze --min-containment 0.80`; `limnium consolidate reconstruct 2 --oracle 1`; `limnium consolidate merge --policy newest-wins --to ~/staging --reconstruct 2 --oracle 1`. See [recovery-forensics.md](recovery-forensics.md). |
 | U7 | Bare-metal restore / machine migration | [universal metadata fidelity #23](https://github.com/limnium/limnium/issues/23), [point-in-time restore UX + delta restore `sync` #19](https://github.com/limnium/limnium/issues/19) | Whole-snapshot and per-path restores available now: `limnium restore <seq> --to DIR`, `limnium restore <seq> --path sub/tree --to DIR` (mtime + mode restored). `limnium sync` delta restore is **planned** (#19). |
 | U8 | Ransomware recovery | [object-lock immutability #21](https://github.com/limnium/limnium/issues/21), [client-side encryption #5](https://github.com/limnium/limnium/issues/5), [parity repair #65](https://github.com/limnium/limnium/issues/65), [crafted/scrub verify #6](https://github.com/limnium/limnium/issues/6), [#22](https://github.com/limnium/limnium/issues/22) | Integrity tooling available now: `limnium verify`, `limnium verify --frames --sample 64`, `limnium parity create`, `limnium repair`; immutable snapshots never overwrite history. Encryption defaults and object-lock immutability are **planned** (#5, #21). |
 | U9 | Cross-platform (macOS ⇄ Windows ⇄ Linux) | [universal metadata fidelity #23](https://github.com/limnium/limnium/issues/23), [Windows IPC/service #55](https://github.com/limnium/limnium/issues/55) | **Available.** The CLI/daemon build and test on macOS, Linux and Windows (`limnium restore` restores mtimes on all three); the GPUI desktop app is macOS-first ([#26](https://github.com/limnium/limnium/issues/26)). |
@@ -39,28 +39,39 @@ imported as **provenance-tagged snapshots into one dedup domain** — the
 sources are never modified.
 
 ```sh
-limnium init lake
-limnium backup ~/macA --tag macA
-limnium backup /recovered --tag macB-recovered
-limnium backup ~/iCloud --tag icloud-now
+limnium init ~/lake
+limnium --vault ~/lake backup ~/macA --tag macA
+limnium --vault ~/lake backup /recovered --tag macB-recovered --recovered
+limnium --vault ~/lake backup ~/iCloud --tag icloud-now
 
 # 1. Analyze (pure read): exact duplicates collapse by content hash;
-#    near-duplicates cluster by content-defined drop overlap.
-limnium consolidate analyze --json
+#    near-duplicates cluster by drop overlap OR fragment containment
+#    (prefix/suffix/slice relations, --min-containment default 0.80).
+limnium --vault ~/lake consolidate analyze --json
 
 # 2. Reconstruct: recovered files regain original paths from oracle
-#    snapshots (known / inferred / untrusted provenance + timeline).
-limnium consolidate reconstruct 2 --oracle 1
+#    snapshots (known / inferred / untrusted provenance), with bounded
+#    embedded-date timelines (PDF/Office/EXIF/MP4, --no-embedded-dates
+#    to disable). --recovered marks untrusted names/mtimes.
+limnium --vault ~/lake consolidate reconstruct 2 --oracle 1 --json
 
-# 3. Merge: clean staging tree + .limnium-merge-report.json; losers
-#    stay restorable in the vault (the vault is the undo).
-limnium consolidate merge --policy newest-wins --to ~/staging
+# 3. Merge: clean staging tree + .limnium-merge-report.json; recovered
+#    winners use reconstructed paths (_unmatched/ for orphans), losers
+#    stay restorable in the vault (the vault is the undo). Refuses a
+#    non-empty destination unless --force; never deletes unrelated files.
+limnium --vault ~/lake consolidate merge --policy newest-wins \
+  --to ~/staging --reconstruct 2 --oracle 1
 ```
 
 Nothing is deleted without a decision report; exact duplicates resolve
 automatically, similar files go to review ([#32](https://github.com/limnium/limnium/issues/32)).
+Trusted snapshots always outrank `--recovered` snapshots on timestamp
+comparisons, and `--recovered` provenance survives cross-vault `copy`.
 The deterministic two-Mac acceptance corpus lives in
-`limnium-core/tests/consolidate_acceptance.rs`.
+`limnium-core/tests/consolidate_acceptance.rs`; recovery-forensics
+coverage lives in `limnium-core/tests/recovery_forensics.rs` and
+`limnium-cli/tests/recovery_forensics_cli.rs`. Full workflow, timeline
+evidence rules, and limits: [recovery-forensics.md](recovery-forensics.md).
 
 ## Where to go next
 

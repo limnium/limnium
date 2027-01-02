@@ -1040,6 +1040,7 @@ mod tests {
                 excluded_bytes: 0,
                 snapshot_session: None,
                 device: None,
+                recovered: false,
             },
             SnapshotEntry {
                 seq: 2,
@@ -1058,6 +1059,7 @@ mod tests {
                 excluded_bytes: 0,
                 snapshot_session: None,
                 device: None,
+                recovered: false,
             },
         ];
         assert_eq!(
@@ -1116,6 +1118,7 @@ mod tests {
             excluded_bytes: 0,
             snapshot_session: None,
             device: None,
+            recovered: false,
         };
         let entries = vec![entry];
         let selected = select_snapshots(&entries, &["93481274".to_string()]).expect("prefix");

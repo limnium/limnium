@@ -1782,6 +1782,7 @@ impl Policy {
                     excluded_bytes: 0,
                     snapshot_session: None,
                     device: None,
+                    recovered: false,
                 });
             }
         }

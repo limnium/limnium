@@ -123,6 +123,12 @@ pub struct SnapshotEntry {
     /// Omitted for ordinary tree snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<crate::device::DeviceMetadata>,
+    /// True when this snapshot holds disk-recovery output whose names
+    /// and mtimes are untrusted (#335). Winner selection in
+    /// `consolidate merge` never lets a recovered mtime outrank a
+    /// trusted snapshot. Omitted for ordinary snapshots.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -210,6 +216,10 @@ pub struct SnapshotOptions {
     /// this API layer (the CLI and daemon default to `preferred` on
     /// Windows).
     pub windows_vss: Option<String>,
+    /// Mark the snapshot as disk-recovery output whose names and mtimes
+    /// are untrusted (#335). Recorded on the catalog entry and surfaced
+    /// in consolidate reports.
+    pub recovered: bool,
 }
 
 impl Default for SnapshotOptions {
@@ -226,6 +236,7 @@ impl Default for SnapshotOptions {
             exclusions: crate::exclusions::ExclusionRules::default(),
             snapshot_policy: None,
             windows_vss: None,
+            recovered: false,
         }
     }
 }
@@ -1870,6 +1881,7 @@ impl Vault {
             excluded_bytes: excluded.bytes,
             snapshot_session: session_record,
             device,
+            recovered: opts.recovered,
         };
         catalog.snapshots.push(entry.clone());
         catalog
@@ -2030,6 +2042,7 @@ impl Vault {
             excluded_bytes: source.excluded_bytes,
             snapshot_session: source.snapshot_session.clone(),
             device: source.device.clone(),
+            recovered: source.recovered,
         };
         catalog.snapshots.push(entry.clone());
         catalog
