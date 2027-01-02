@@ -754,6 +754,7 @@ fn materialize_file(src: &Path, dst: &Path, len: u64) -> Result<bool> {
     Ok(true)
 }
 
+#[allow(clippy::permissions_set_readonly_false)] // Windows-only branch clearing the readonly attribute
 fn ensure_dir_writable(dir: &Path) -> Result<()> {
     let meta = fs::metadata(dir)?;
     #[cfg(unix)]
