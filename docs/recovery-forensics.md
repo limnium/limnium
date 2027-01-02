@@ -82,6 +82,22 @@ into smaller snapshots. `suggested_batches` uses a 4 GiB target further
 clamped to the safe logical size for the active budget. The refusal
 error names both the worst case and the budget.
 
+When a single source exceeds the budget, split it into disjoint snapshots
+that preserve the original paths by excluding the other top-level entries
+with anchored patterns (see the exclusion rules; a leading `/` anchors at
+the source root). For a source containing top-level `A`, `B`, and `C`:
+
+```sh
+limnium --vault ~/lake backup ~/Movies --tag movies-a --exclude '/B' --exclude '/C'
+limnium --vault ~/lake backup ~/Movies --tag movies-b --exclude '/A' --exclude '/C'
+limnium --vault ~/lake backup ~/Movies --tag movies-c --exclude '/A' --exclude '/B'
+```
+
+Each snapshot keeps the `~/Movies` root and its exact relative paths, so
+restoring all of them (or merging them with `consolidate merge`) yields
+the full tree without losing path context. Each excluded set is never
+read, so every snapshot stays within the memory budget.
+
 An interrupted or failed backup can leave unregistered content-addressed
 slab sidecars (`slab-*.bin`, optional `.ec` parity) and atomic-write
 temp files (`.*.tmp`) in the vault even though no snapshot was
