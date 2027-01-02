@@ -46,6 +46,14 @@ limnium --vault ~/lake backup ~/macA --tag macA
 limnium --vault ~/lake backup /recovered --tag macB-recovered --recovered
 limnium --vault ~/lake backup ~/iCloud --tag icloud-now
 
+# 0. Preflight large sources (read-only): sizes, iCloud placeholders/
+#    dataless files, special files, memory risk and safe top-level batches.
+#    Backup refuses sources whose worst-case memory exceeds the host-safe
+#    budget (override deliberately with --memory-budget); if a backup is
+#    interrupted, `limnium --vault ~/lake gc --orphans --execute` removes
+#    unregistered slabs/temp files left behind.
+limnium --vault ~/lake backup /recovered --plan --json
+
 # 1. Analyze (pure read): exact duplicates collapse by content hash;
 #    near-duplicates cluster by drop overlap OR fragment containment
 #    (prefix/suffix/slice relations, --min-containment default 0.80).

@@ -47,6 +47,73 @@ limnium --vault ~/lake import time-machine --repo /Volumes/TimeMachine \
 limnium --vault ~/lake snapshots   # note its sequence number; pass it as --oracle
 ```
 
+### Preflight before large backups
+
+Run a read-only preflight before snapshotting a large or iCloud-backed
+source:
+
+```sh
+limnium --vault ~/lake backup /Volumes/Recovered --plan --json
+```
+
+`--plan` creates no snapshot and writes nothing. It reports regular-file,
+directory, symlink and empty-file counts plus logical/allocated bytes;
+flags `.icloud` placeholder files, macOS `SF_DATALESS` files and dataless
+directory bundles (`EDEADLK` from `read_dir`) that have no local bytes;
+samples unreadable entries and special files (sockets, FIFOs, devices)
+that can make a snapshot fail; flags a vault directory
+inside the source tree; reports vault-volume free space; and classifies
+single-snapshot worst-case memory risk (`low`, `moderate`, `high`,
+`extreme`) because the current engine write path retains newly stored
+compressed slabs in memory until the snapshot artifact is assembled.
+
+The worst-case working set is estimated as `1.25 × logical bytes + 256
+MiB` (incompressible output can exceed input size slightly, plus engine
+buffers and metadata). The default safe budget is a quarter of physical
+RAM clamped to 512 MiB–8 GiB (4 GiB when host RAM is unknown), reported as
+`memory_budget_bytes` alongside `system_memory_bytes` and
+`memory_budget_exceeded`. **`limnium backup` refuses a source whose
+worst-case working set exceeds the budget before any engine write
+starts**, so an oversized source cannot drive the machine into swap or
+leave partial slabs behind. Raise the budget deliberately with
+`--memory-budget SIZE` (for example `limnium backup … --memory-budget
+8GB`) only when the host has enough free RAM; otherwise split the source
+into smaller snapshots. `suggested_batches` uses a 4 GiB target further
+clamped to the safe logical size for the active budget. The refusal
+error names both the worst case and the budget.
+
+When a single source exceeds the budget, split it into disjoint snapshots
+that preserve the original paths by excluding the other top-level entries
+with anchored patterns (see the exclusion rules; a leading `/` anchors at
+the source root). For a source containing top-level `A`, `B`, and `C`:
+
+```sh
+limnium --vault ~/lake backup ~/Movies --tag movies-a --exclude '/B' --exclude '/C'
+limnium --vault ~/lake backup ~/Movies --tag movies-b --exclude '/A' --exclude '/C'
+limnium --vault ~/lake backup ~/Movies --tag movies-c --exclude '/A' --exclude '/B'
+```
+
+Each snapshot keeps the `~/Movies` root and its exact relative paths, so
+restoring all of them (or merging them with `consolidate merge`) yields
+the full tree without losing path context. Each excluded set is never
+read, so every snapshot stays within the memory budget.
+
+An interrupted or failed backup can leave unregistered content-addressed
+slab sidecars (`slab-*.bin`, optional `.ec` parity) and atomic-write
+temp files (`.*.tmp`) in the vault even though no snapshot was
+committed. Sweep them explicitly (preview first, then execute):
+
+```sh
+limnium --vault ~/lake gc --orphans            # preview: counts + bytes
+limnium --vault ~/lake gc --orphans --execute  # delete only unreferenced files
+```
+
+`gc --orphans` consults the vault index and never removes a slab or
+parity sidecar registered to a live slab. Run it while no backup is in
+flight (multi-host vaults expect quiescent writers, like `prune`).
+
+`limnium backup` refuses a source that contains the vault directory.
+
 `--recovered` is stored on the catalog entry (`SnapshotEntry.recovered`),
 shown in `backup --json` / `snapshots --json`, survives `limnium copy`
 replication, and marks every analyzed member (`FileMember.recovered`).
@@ -167,7 +234,10 @@ limnium --vault ~/lake consolidate merge \
   oracle path under `keep-all`, even from the same snapshot) are
   deterministically disambiguated as `name__s<seq>.ext` then
   `name__s<seq>-2.ext`, `name__s<seq>-3.ext`, … — nothing is overwritten
-  silently and same-sequence collisions are handled.
+  silently and same-sequence collisions are handled. Collision detection
+  folds Unicode NFKC + lowercase so case- or normalization-variant paths
+  (`Docs/Report.pdf` / `docs/report.pdf`, NFC/NFD names) cannot overwrite
+  each other on default macOS APFS.
 - A non-empty destination is **refused** unless `--force` is passed.
   With `--force`, only materialized target paths are overwritten;
   unrelated files in the destination are never deleted. Target paths are
@@ -187,6 +257,14 @@ same report:
   `fragment_pairs` on the analysis cluster).
 - `reconstruction` — the full reconstruct plan (entries, timelines,
   metrics, warnings) when `--reconstruct` was used.
+- `metadata_fidelity` — aggregated preserve/unsupported/loss report from
+  restoring every materialized file with fidelity reporting enabled;
+  loss paths are rewritten to final destination-relative target paths.
+- `tree_omissions` and `warnings` — merge writes regular content files
+  only: zero-byte files, symlinks, empty directories and special entries
+  present in the merged snapshots are counted (directories are created
+  only as parents of materialized files). Use `limnium restore <seq>`
+  for full-tree restores; `warnings` notes omissions when present.
 
 Losers are never deleted: they remain restorable from the vault
 (`limnium restore <seq> --path <path> --to DIR`), which is the undo.

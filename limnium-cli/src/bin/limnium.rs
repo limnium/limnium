@@ -4092,6 +4092,18 @@ enum Cmd {
         /// against trusted snapshots.
         #[arg(long)]
         recovered: bool,
+        /// Read-only preflight (#340): estimate sizes, memory risk and
+        /// safe batches, and detect iCloud placeholders/dataless files,
+        /// special files, unreadable entries and vault-in-source hazards
+        /// without creating a snapshot.
+        #[arg(long)]
+        plan: bool,
+        /// Override the safe single-snapshot memory budget, e.g. `4GB`
+        /// or `8GiB` (default: a quarter of physical RAM, clamped to
+        /// 512 MiB–8 GiB). Snapshots whose worst-case working set
+        /// exceeds the budget are refused before writing begins.
+        #[arg(long = "memory-budget", value_name = "SIZE")]
+        memory_budget: Option<String>,
     },
     /// Vault encryption keys: recipients, envelopes, rotation, custody.
     #[command(visible_alias = "keys")]
@@ -4521,6 +4533,10 @@ enum Cmd {
         /// Actually delete due tombstones (default: preview only).
         #[arg(long)]
         execute: bool,
+        /// Sweep unreferenced slab/parity/temp files left by an
+        /// interrupted snapshot write (dry-run unless `--execute`).
+        #[arg(long)]
+        orphans: bool,
     },
     /// Inspect or purge the disk hydration cache.
     Cache {
@@ -8040,8 +8056,12 @@ fn backup_cmd(
     linux_snapshot: Option<String>,
     windows_vss: Option<String>,
     recovered: bool,
+    memory_budget_bytes: Option<u64>,
 ) -> CmdResult {
     use limnium_cli::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookPhase};
+
+    // Safety (#340): never ingest a source tree that contains the vault.
+    limnium_core::preflight::ensure_vault_outside_source(source, vault_dir)?;
 
     // Guardrail (#114): a `policy.json` free-space floor is a pre-snapshot
     // volume check — refuse before snapshotting when the vault volume is
@@ -8175,6 +8195,7 @@ fn backup_cmd(
         snapshot_policy,
         windows_vss,
         recovered,
+        memory_budget_bytes,
         ..SnapshotOptions::default()
     };
     let result = with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
@@ -8263,6 +8284,8 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         exclude_min_size,
         exclude_max_size,
         recovered,
+        plan,
+        memory_budget,
         linux_snapshot,
         windows_vss,
     } = cmd
@@ -8271,6 +8294,22 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
             "internal: backup_dispatch called with a non-backup command".to_string(),
         ));
     };
+    let memory_budget_bytes = memory_budget
+        .as_deref()
+        .map(|text| parse_size_option(text, "--memory-budget"))
+        .transpose()?;
+    if plan {
+        let report = limnium_core::preflight::backup_preflight(
+            &source,
+            &limnium_core::PreflightOptions {
+                vault_dir: Some(vault_dir.to_path_buf()),
+                memory_budget_bytes,
+                ..limnium_core::PreflightOptions::default()
+            },
+        )?;
+        return serde_json::to_value(report)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
+    }
     let exclusions = parse_exclusion_flags(
         &exclude,
         exclude_file.as_deref(),
@@ -8295,6 +8334,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         linux_snapshot,
         windows_vss,
         recovered,
+        memory_budget_bytes,
     )
 }
 
@@ -8794,7 +8834,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Prune { policy, dry_run } => {
             prune_cmd(vault_dir, policy.into_policy(), dry_run, identity)
         }
-        Cmd::Gc { execute } => gc_cmd(vault_dir, execute),
+        Cmd::Gc { execute, orphans } => gc_cmd(vault_dir, execute, orphans),
         Cmd::Cache { action } => cache_cmd(vault_dir, action),
         Cmd::Compact { dry_run } => compact_cmd(vault_dir, dry_run, identity),
         Cmd::Placement { args } => placement_cmd(vault_dir, &args),
@@ -9187,8 +9227,22 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             exclude_file,
             exclude_min_size,
             exclude_max_size,
+            plan,
+            memory_budget,
             ..
         } => {
+            if *plan {
+                return Err(
+                    "error: backup --plan is a local read-only preflight; omit --daemon"
+                        .to_string(),
+                );
+            }
+            if memory_budget.is_some() {
+                return Err(
+                    "error: backup --memory-budget is only supported for local backups; omit --daemon"
+                        .to_string(),
+                );
+            }
             let exclusions = parse_exclusion_flags(
                 exclude,
                 exclude_file.as_deref(),
@@ -15660,8 +15714,17 @@ fn placement_cmd(vault_dir: &Path, args: &PlacementArgs) -> CmdResult {
     Ok(value)
 }
 
-fn gc_cmd(vault_dir: &Path, execute: bool) -> CmdResult {
+fn gc_cmd(vault_dir: &Path, execute: bool, orphans: bool) -> CmdResult {
     with_vault(vault_dir, |vault| -> CmdResult {
+        if orphans {
+            let report = if execute {
+                vault.orphan_sweep()?
+            } else {
+                vault.orphan_sweep_preview()?
+            };
+            return serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
+        }
         if execute {
             let report = vault.gc_execute()?;
             serde_json::to_value(report)
@@ -17902,6 +17965,75 @@ fn print_migrate(cmd: &str, value: &serde_json::Value) {
     }
 }
 
+fn print_backup_plan(value: &serde_json::Value) {
+    println!(
+        "backup preflight: {} · {} files · {} logical · {} allocated · {} dirs · {} symlinks · {} empty",
+        value["source"].as_str().unwrap_or("?"),
+        value["files"].as_u64().unwrap_or(0),
+        fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["allocated_bytes"].as_u64().unwrap_or(0)),
+        value["directories"].as_u64().unwrap_or(0),
+        value["symlinks"].as_u64().unwrap_or(0),
+        value["empty_files"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "  memory risk: {} · worst-case single-snapshot RAM {} · safe budget {}{} · batch target {}",
+        value["memory_risk"].as_str().unwrap_or("?"),
+        fmt_bytes(value["worst_case_memory_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["memory_budget_bytes"].as_u64().unwrap_or(0)),
+        if value["memory_budget_exceeded"].as_bool().unwrap_or(false) {
+            " · EXCEEDS BUDGET (backup refused)"
+        } else {
+            ""
+        },
+        fmt_bytes(value["target_batch_bytes"].as_u64().unwrap_or(0)),
+    );
+    if let Some(vault) = value["vault_path"].as_str() {
+        println!(
+            "  vault: {} · free {} · inside source: {}",
+            vault,
+            value["vault_free_bytes"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_string(), fmt_bytes),
+            value["vault_inside_source"].as_bool().unwrap_or(false)
+        );
+    }
+    println!(
+        "  iCloud placeholders {} · dataless files {} · dataless dirs {} · special files {} · unreadable {} · truncated {}",
+        value["icloud_placeholders"].as_u64().unwrap_or(0),
+        value["dataless_files"].as_u64().unwrap_or(0),
+        value["dataless_directories"].as_u64().unwrap_or(0),
+        value["special_files"].as_u64().unwrap_or(0),
+        value["unreadable_entries"].as_u64().unwrap_or(0),
+        value["truncated"].as_bool().unwrap_or(false),
+    );
+    if let Some(batches) = value["suggested_batches"].as_array() {
+        if !batches.is_empty() {
+            println!("  suggested top-level batches:");
+            for batch in batches {
+                println!(
+                    "    {} · {} files · {}{}",
+                    batch["path"].as_str().unwrap_or("?"),
+                    batch["files"].as_u64().unwrap_or(0),
+                    fmt_bytes(batch["logical_bytes"].as_u64().unwrap_or(0)),
+                    if batch["split_suggested"].as_bool().unwrap_or(false) {
+                        " · split further"
+                    } else {
+                        ""
+                    },
+                );
+            }
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("  warning: {text}");
+            }
+        }
+    }
+}
+
 fn print_consolidate(value: &serde_json::Value) {
     if value["matched_exact"].is_number() {
         println!(
@@ -19399,6 +19531,10 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "crypto-migrate" => print_crypto_migrate(value),
         "crypto-profile-show" | "crypto-profile-set" => print_crypto_profile(value),
         "backup" => {
+            if value.get("memory_risk").is_some() {
+                print_backup_plan(value);
+                return;
+            }
             println!(
                 "snapshot #{} · tag {} · {} files · +{} new drops · {} logical · {} ms",
                 value["seq"],
@@ -21070,6 +21206,43 @@ fn print_prune_report(value: &serde_json::Value) {
 }
 
 fn print_gc_report(value: &serde_json::Value) {
+    if value["orphan_slabs"].is_u64() {
+        let executed = value["executed"].as_bool() == Some(true);
+        let candidates = value["orphan_slabs"].as_u64().unwrap_or(0)
+            + value["orphan_parity_files"].as_u64().unwrap_or(0)
+            + value["temp_files"].as_u64().unwrap_or(0);
+        let candidate_bytes = value["orphan_slab_bytes"].as_u64().unwrap_or(0)
+            + value["orphan_parity_bytes"].as_u64().unwrap_or(0)
+            + value["temp_bytes"].as_u64().unwrap_or(0);
+        if executed {
+            println!(
+                "gc orphans: swept {} orphan slab(s), {} parity file(s), {} temp file(s) ({} candidates, {}) — reclaimed {} file(s) ({}){}",
+                value["orphan_slabs"],
+                value["orphan_parity_files"],
+                value["temp_files"],
+                candidates,
+                fmt_bytes(candidate_bytes),
+                value["reclaimed_files"].as_u64().unwrap_or(0),
+                fmt_bytes(value["reclaimed_bytes"].as_u64().unwrap_or(0)),
+                if value["failed"].as_array().is_some_and(|f| !f.is_empty()) {
+                    " with failures"
+                } else {
+                    ""
+                },
+            );
+        } else {
+            println!(
+                "gc orphans dry-run: {} orphan slab(s) ({}), {} parity file(s) ({}), {} temp file(s) ({}) — pass --execute to delete",
+                value["orphan_slabs"],
+                fmt_bytes(value["orphan_slab_bytes"].as_u64().unwrap_or(0)),
+                value["orphan_parity_files"],
+                fmt_bytes(value["orphan_parity_bytes"].as_u64().unwrap_or(0)),
+                value["temp_files"],
+                fmt_bytes(value["temp_bytes"].as_u64().unwrap_or(0)),
+            );
+        }
+        return;
+    }
     if value["executed"].as_bool() == Some(true) {
         let failed = value["failed"].as_array().map_or(0, Vec::len);
         println!(

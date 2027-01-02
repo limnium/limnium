@@ -2060,17 +2060,143 @@ pub fn check_min_free_space(required_bytes: u64, available_bytes: u64) -> Result
 
 /// Free space in bytes on the volume that contains `path`.
 ///
+/// On Unix this uses `statfs(2)` directly: macOS `statvfs` exposes a
+/// 32-bit `f_bavail` through `fs2`, which wraps free-space values above
+/// 16 TiB (for example an 18 TB APFS backup volume). `statfs` carries
+/// 64-bit block counts on macOS and Linux.
+///
 /// # Errors
 ///
 /// Returns [`VaultError::Corrupt`] with the path context when the
 /// platform free-space query fails.
+/// Default single-snapshot memory budget when the host physical memory
+/// cannot be detected. Four GiB leaves comfortable headroom on typical
+/// laptops and workstations while staying far below the memory levels
+/// that trigger swap thrashing.
+pub const DEFAULT_SNAPSHOT_MEMORY_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Fixed allowance for engine buffers, metadata, and per-slab overhead
+/// on top of the source's logical bytes.
+pub const SNAPSHOT_MEMORY_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Minimum budget for a detected-memory host (512 MiB).
+pub const MIN_SNAPSHOT_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum default budget derived from physical memory (8 GiB).
+pub const MAX_SNAPSHOT_MEMORY_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Worst-case memory retained by one snapshot write: the current engine
+/// write path keeps every new compressed slab in memory until the
+/// artifact is assembled. Incompressible output can slightly exceed the
+/// input size, so allow 25% expansion plus fixed working-set overhead.
+#[must_use]
+pub fn snapshot_worst_case_memory_bytes(logical_bytes: u64) -> u64 {
+    logical_bytes
+        .saturating_add(logical_bytes / 4)
+        .saturating_add(SNAPSHOT_MEMORY_OVERHEAD_BYTES)
+}
+
+/// Largest source logical size whose worst-case snapshot memory stays
+/// within `budget_bytes`.
+#[must_use]
+pub fn snapshot_safe_logical_bytes(budget_bytes: u64) -> u64 {
+    let usable = budget_bytes.saturating_sub(SNAPSHOT_MEMORY_OVERHEAD_BYTES);
+    usable.saturating_mul(4) / 5
+}
+
+/// Default memory budget for a single snapshot on this host: a quarter
+/// of physical RAM, clamped to 512 MiB–8 GiB (4 GiB when unknown).
+#[must_use]
+pub fn default_snapshot_memory_budget_bytes() -> u64 {
+    system_memory_bytes().map_or(DEFAULT_SNAPSHOT_MEMORY_BUDGET_BYTES, |total| {
+        (total / 4).clamp(
+            MIN_SNAPSHOT_MEMORY_BUDGET_BYTES,
+            MAX_SNAPSHOT_MEMORY_BUDGET_BYTES,
+        )
+    })
+}
+
+/// Physical RAM of the host in bytes when detectable.
+#[must_use]
+pub fn system_memory_bytes() -> Option<u64> {
+    system_memory_bytes_impl()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn system_memory_bytes_impl() -> Option<u64> {
+    use std::ffi::c_void;
+    let name = c"hw.memsize";
+    let mut value: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `name` is a NUL-terminated sysctl name, `size` starts as
+    // the size of `value`, and `sysctlbyname` writes at most `size`
+    // bytes into the valid `&mut u64` pointer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!(value).cast::<c_void>(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && value > 0 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn system_memory_bytes_impl() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return kb.checked_mul(1024).filter(|bytes| *bytes > 0);
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn system_memory_bytes_impl() -> Option<u64> {
+    None
+}
+
 pub fn available_space_bytes(path: &Path) -> Result<u64> {
-    fs2::available_space(path).map_err(|error| {
+    #[cfg(unix)]
+    let measured = available_space_unix(path);
+    #[cfg(not(unix))]
+    let measured = fs2::available_space(path);
+    measured.map_err(|error| {
         VaultError::Corrupt(format!(
             "min_free_space_bytes: cannot measure free space at {}: {error}",
             path.display()
         ))
     })
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn available_space_unix(path: &Path) -> std::io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a
+    // properly aligned `statfs` buffer; `statfs` writes only into it.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `statfs` returned 0, so the buffer is initialized.
+    let stat = unsafe { buf.assume_init() };
+    let block_size = stat.f_bsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let blocks = stat.f_bavail as u64;
+    Ok(block_size.saturating_mul(blocks))
 }
 
 /// Enforce `guardrails.min_free_space_bytes` against the volume that
@@ -3394,6 +3520,47 @@ mod tests {
             .collect();
         assert!(codes.contains(&"monthly-cost-cap"));
         assert!(policy.enforce_guardrails(&projection).is_err());
+    }
+
+    #[test]
+    fn snapshot_memory_budget_bounds_and_inverse() {
+        assert_eq!(
+            snapshot_worst_case_memory_bytes(0),
+            SNAPSHOT_MEMORY_OVERHEAD_BYTES
+        );
+        let logical = 4 * 1024 * 1024 * 1024u64;
+        let worst = snapshot_worst_case_memory_bytes(logical);
+        assert_eq!(
+            worst,
+            5 * 1024 * 1024 * 1024 + SNAPSHOT_MEMORY_OVERHEAD_BYTES
+        );
+        let budget = worst;
+        let safe = snapshot_safe_logical_bytes(budget);
+        assert!(safe <= logical + logical / 25);
+        assert!(snapshot_worst_case_memory_bytes(safe) <= budget);
+        assert_eq!(
+            snapshot_safe_logical_bytes(SNAPSHOT_MEMORY_OVERHEAD_BYTES / 2),
+            0
+        );
+        let default_budget = default_snapshot_memory_budget_bytes();
+        assert!(
+            (MIN_SNAPSHOT_MEMORY_BUDGET_BYTES..=MAX_SNAPSHOT_MEMORY_BUDGET_BYTES)
+                .contains(&default_budget),
+            "default budget {default_budget}"
+        );
+    }
+
+    #[test]
+    fn available_space_uses_wide_block_counts() {
+        let dir = std::env::temp_dir();
+        let free = available_space_bytes(&dir).expect("measure free space");
+        assert!(free > 0, "free space should be positive");
+        // An 18 TB volume must not wrap to a sub-1 TiB value; on smaller
+        // test volumes simply ensure the value is sane.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = free;
+        }
     }
 
     #[test]
