@@ -47,6 +47,28 @@ limnium --vault ~/lake import time-machine --repo /Volumes/TimeMachine \
 limnium --vault ~/lake snapshots   # note its sequence number; pass it as --oracle
 ```
 
+### Preflight before large backups
+
+Run a read-only preflight before snapshotting a large or iCloud-backed
+source:
+
+```sh
+limnium --vault ~/lake backup /Volumes/Recovered --plan --json
+```
+
+`--plan` creates no snapshot and writes nothing. It reports regular-file,
+directory, symlink and empty-file counts plus logical/allocated bytes;
+flags `.icloud` placeholder files and macOS `SF_DATALESS` files that have
+no local bytes; samples unreadable entries and special files (sockets,
+FIFOs, devices) that can make a snapshot fail; flags a vault directory
+inside the source tree; reports vault-volume free space; and classifies
+single-snapshot worst-case memory risk (`low`, `moderate`, `high`,
+`extreme`) because the current engine write path retains newly stored
+compressed bytes in memory until the snapshot artifact is assembled. It
+also lists top-level `suggested_batches` sized against the 64 GiB batch
+target so multi-terabyte sources can be split into verified snapshots.
+`limnium backup` refuses a source that contains the vault directory.
+
 `--recovered` is stored on the catalog entry (`SnapshotEntry.recovered`),
 shown in `backup --json` / `snapshots --json`, survives `limnium copy`
 replication, and marks every analyzed member (`FileMember.recovered`).
@@ -167,7 +189,10 @@ limnium --vault ~/lake consolidate merge \
   oracle path under `keep-all`, even from the same snapshot) are
   deterministically disambiguated as `name__s<seq>.ext` then
   `name__s<seq>-2.ext`, `name__s<seq>-3.ext`, … — nothing is overwritten
-  silently and same-sequence collisions are handled.
+  silently and same-sequence collisions are handled. Collision detection
+  folds Unicode NFKC + lowercase so case- or normalization-variant paths
+  (`Docs/Report.pdf` / `docs/report.pdf`, NFC/NFD names) cannot overwrite
+  each other on default macOS APFS.
 - A non-empty destination is **refused** unless `--force` is passed.
   With `--force`, only materialized target paths are overwritten;
   unrelated files in the destination are never deleted. Target paths are
@@ -187,6 +212,14 @@ same report:
   `fragment_pairs` on the analysis cluster).
 - `reconstruction` — the full reconstruct plan (entries, timelines,
   metrics, warnings) when `--reconstruct` was used.
+- `metadata_fidelity` — aggregated preserve/unsupported/loss report from
+  restoring every materialized file with fidelity reporting enabled;
+  loss paths are rewritten to final destination-relative target paths.
+- `tree_omissions` and `warnings` — merge writes regular content files
+  only: zero-byte files, symlinks, empty directories and special entries
+  present in the merged snapshots are counted (directories are created
+  only as parents of materialized files). Use `limnium restore <seq>`
+  for full-tree restores; `warnings` notes omissions when present.
 
 Losers are never deleted: they remain restorable from the vault
 (`limnium restore <seq> --path <path> --to DIR`), which is the undo.

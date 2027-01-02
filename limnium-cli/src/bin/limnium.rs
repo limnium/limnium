@@ -4055,6 +4055,12 @@ enum Cmd {
         /// against trusted snapshots.
         #[arg(long)]
         recovered: bool,
+        /// Read-only preflight (#340): estimate sizes, memory risk and
+        /// safe batches, and detect iCloud placeholders/dataless files,
+        /// special files, unreadable entries and vault-in-source hazards
+        /// without creating a snapshot.
+        #[arg(long)]
+        plan: bool,
     },
     /// Vault encryption keys: recipients, envelopes, rotation, custody.
     #[command(visible_alias = "keys")]
@@ -7999,6 +8005,9 @@ fn backup_cmd(
 ) -> CmdResult {
     use limnium_cli::hooks::{pre_allows_snapshot, run_phase, HookEnv, HookPhase};
 
+    // Safety (#340): never ingest a source tree that contains the vault.
+    limnium_core::preflight::ensure_vault_outside_source(source, vault_dir)?;
+
     // Guardrail (#114): a `policy.json` free-space floor is a pre-snapshot
     // volume check — refuse before snapshotting when the vault volume is
     // below it. Legacy-migrated policies never set the floor.
@@ -8219,6 +8228,7 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
         exclude_min_size,
         exclude_max_size,
         recovered,
+        plan,
         linux_snapshot,
         windows_vss,
     } = cmd
@@ -8227,6 +8237,17 @@ fn backup_dispatch(vault_dir: &Path, cmd: Cmd, identity: Option<&Path>) -> CmdRe
             "internal: backup_dispatch called with a non-backup command".to_string(),
         ));
     };
+    if plan {
+        let report = limnium_core::preflight::backup_preflight(
+            &source,
+            &limnium_core::PreflightOptions {
+                vault_dir: Some(vault_dir.to_path_buf()),
+                ..limnium_core::PreflightOptions::default()
+            },
+        )?;
+        return serde_json::to_value(report)
+            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()));
+    }
     let exclusions = parse_exclusion_flags(
         &exclude,
         exclude_file.as_deref(),
@@ -9142,8 +9163,15 @@ fn daemon_request(cmd: &Cmd) -> Result<Request, String> {
             exclude_file,
             exclude_min_size,
             exclude_max_size,
+            plan,
             ..
         } => {
+            if *plan {
+                return Err(
+                    "error: backup --plan is a local read-only preflight; omit --daemon"
+                        .to_string(),
+                );
+            }
             let exclusions = parse_exclusion_flags(
                 exclude,
                 exclude_file.as_deref(),
@@ -17734,6 +17762,68 @@ fn print_copy(value: &serde_json::Value) {
     }
 }
 
+fn print_backup_plan(value: &serde_json::Value) {
+    println!(
+        "backup preflight: {} · {} files · {} logical · {} allocated · {} dirs · {} symlinks · {} empty",
+        value["source"].as_str().unwrap_or("?"),
+        value["files"].as_u64().unwrap_or(0),
+        fmt_bytes(value["logical_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["allocated_bytes"].as_u64().unwrap_or(0)),
+        value["directories"].as_u64().unwrap_or(0),
+        value["symlinks"].as_u64().unwrap_or(0),
+        value["empty_files"].as_u64().unwrap_or(0),
+    );
+    println!(
+        "  memory risk: {} · worst-case single-snapshot RAM {} · batch target {}",
+        value["memory_risk"].as_str().unwrap_or("?"),
+        fmt_bytes(value["worst_case_memory_bytes"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["target_batch_bytes"].as_u64().unwrap_or(0)),
+    );
+    if let Some(vault) = value["vault_path"].as_str() {
+        println!(
+            "  vault: {} · free {} · inside source: {}",
+            vault,
+            value["vault_free_bytes"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_string(), fmt_bytes),
+            value["vault_inside_source"].as_bool().unwrap_or(false)
+        );
+    }
+    println!(
+        "  iCloud placeholders {} · dataless {} · special files {} · unreadable {} · truncated {}",
+        value["icloud_placeholders"].as_u64().unwrap_or(0),
+        value["dataless_files"].as_u64().unwrap_or(0),
+        value["special_files"].as_u64().unwrap_or(0),
+        value["unreadable_entries"].as_u64().unwrap_or(0),
+        value["truncated"].as_bool().unwrap_or(false),
+    );
+    if let Some(batches) = value["suggested_batches"].as_array() {
+        if !batches.is_empty() {
+            println!("  suggested top-level batches:");
+            for batch in batches {
+                println!(
+                    "    {} · {} files · {}{}",
+                    batch["path"].as_str().unwrap_or("?"),
+                    batch["files"].as_u64().unwrap_or(0),
+                    fmt_bytes(batch["logical_bytes"].as_u64().unwrap_or(0)),
+                    if batch["split_suggested"].as_bool().unwrap_or(false) {
+                        " · split further"
+                    } else {
+                        ""
+                    },
+                );
+            }
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("  warning: {text}");
+            }
+        }
+    }
+}
+
 fn print_consolidate(value: &serde_json::Value) {
     if value["matched_exact"].is_number() {
         println!(
@@ -19231,6 +19321,10 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "crypto-migrate" => print_crypto_migrate(value),
         "crypto-profile-show" | "crypto-profile-set" => print_crypto_profile(value),
         "backup" => {
+            if value.get("memory_risk").is_some() {
+                print_backup_plan(value);
+                return;
+            }
             println!(
                 "snapshot #{} · tag {} · {} files · +{} new drops · {} logical · {} ms",
                 value["seq"],

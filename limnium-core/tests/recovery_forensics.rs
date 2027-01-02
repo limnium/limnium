@@ -650,3 +650,136 @@ fn keep_all_disambiguates_same_sequence_reconstruction_collisions() {
         assert_eq!(entry.relation, Some(SimilarityRelation::PrefixFragment));
     }
 }
+
+#[test]
+fn merge_folds_case_unicode_collisions_and_reports_fidelity_and_omissions() {
+    let work = workdir("merge-safety");
+    let snapshot_a = work.join("a");
+    let snapshot_b = work.join("b");
+    let content_a = doc_bytes(11_001, 80_000);
+    let content_b = doc_bytes(11_002, 80_000);
+    let composed_name = "Docs/Caf\u{e9}.txt";
+    let decomposed_name = "Docs/Cafe\u{301}.txt";
+
+    write_with_mtime(
+        &snapshot_a.join("Docs/Report.txt"),
+        &content_a,
+        MTIME_TRUSTED,
+    );
+    write_with_mtime(&snapshot_a.join("Docs/empty.txt"), b"", MTIME_TRUSTED);
+    write_with_mtime(
+        &snapshot_a.join(composed_name),
+        b"nfc contents",
+        MTIME_TRUSTED,
+    );
+    fs::create_dir_all(snapshot_a.join("EmptyDir")).expect("empty dir");
+    write_with_mtime(
+        &snapshot_b.join("docs/report.txt"),
+        &content_b,
+        MTIME_TRUSTED + 1,
+    );
+    write_with_mtime(
+        &snapshot_b.join(decomposed_name),
+        b"nfd contents",
+        MTIME_TRUSTED + 1,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("Report.txt", snapshot_a.join("Docs/link.txt")).expect("symlink");
+
+    let mut vault = Vault::open(&work.join("vault")).expect("open vault");
+    vault
+        .snapshot(&snapshot_a, "trusted-a", &chunk_opts())
+        .expect("snapshot a");
+    vault
+        .snapshot(&snapshot_b, "trusted-b", &chunk_opts())
+        .expect("snapshot b");
+
+    let dest = work.join("merged");
+    let options = MergeOptions {
+        policy: MergePolicy::KeepAll,
+        embedded_dates: false,
+        ..MergeOptions::default()
+    };
+    let report =
+        merge_with_options(&mut vault, &[], &dest, &options).expect("merge with safety report");
+    assert_eq!(report.materialized_files, 4);
+    assert_eq!(report.materialized.len(), 4);
+
+    let report_entry = report
+        .materialized
+        .iter()
+        .find(|entry| entry.source_path == "Docs/Report.txt")
+        .expect("Report entry");
+    assert_eq!(report_entry.target_path, "Docs/Report.txt");
+    let lower_entry = report
+        .materialized
+        .iter()
+        .find(|entry| entry.source_path == "docs/report.txt")
+        .expect("lowercase report entry");
+    assert_ne!(
+        lower_entry.target_path, report_entry.target_path,
+        "case-colliding paths must disambiguate"
+    );
+    assert_eq!(
+        fs::read(dest.join(&report_entry.target_path)).expect("upper content"),
+        content_a
+    );
+    assert_eq!(
+        fs::read(dest.join(&lower_entry.target_path)).expect("lower content"),
+        content_b
+    );
+
+    let cafe_entries: Vec<_> = report
+        .materialized
+        .iter()
+        .filter(|entry| entry.source_path.contains("Caf"))
+        .collect();
+    assert_eq!(cafe_entries.len(), 2, "both café entries materialize");
+    assert_ne!(
+        cafe_entries[0].target_path, cafe_entries[1].target_path,
+        "NFC/NFD-colliding paths must disambiguate: {cafe_entries:?}"
+    );
+    let mut cafe_contents: Vec<Vec<u8>> = cafe_entries
+        .iter()
+        .map(|entry| fs::read(dest.join(&entry.target_path)).expect("café content"))
+        .collect();
+    cafe_contents.sort();
+    assert_eq!(
+        cafe_contents,
+        vec![b"nfc contents".to_vec(), b"nfd contents".to_vec()]
+    );
+
+    assert!(report.tree_omissions.zero_byte_files >= 1);
+    assert!(report.tree_omissions.directories >= 1);
+    #[cfg(unix)]
+    assert!(report.tree_omissions.symlinks >= 1);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("full-tree restore")));
+
+    let fidelity = report.metadata_fidelity.as_ref().expect("fidelity report");
+    assert_eq!(fidelity.entries, report.materialized_files as u64);
+    let targets: Vec<&str> = report
+        .materialized
+        .iter()
+        .map(|entry| entry.target_path.as_str())
+        .collect();
+    for loss in &fidelity.losses {
+        assert!(
+            targets.iter().any(|target| {
+                loss.path == *target
+                    || loss.path.starts_with(&format!("{target}/"))
+                    || loss.path.starts_with(&format!("{target}:"))
+            }),
+            "loss path {} must map to a final target path",
+            loss.path
+        );
+    }
+
+    let written: limnium_core::MergeReport = serde_json::from_str(
+        &fs::read_to_string(dest.join(".limnium-merge-report.json")).expect("report file"),
+    )
+    .expect("report JSON");
+    assert_eq!(written, report);
+}

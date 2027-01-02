@@ -17,11 +17,14 @@ use limnifs_core::inode::{ContentHandle, Inode};
 use limnifs_core::query::{drop_overlap, file_drops, path_map};
 use limnifs_format::DropId;
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::embedded_meta::{
     self, EmbeddedDates, EMBEDDED_META_MAX_FILES, EMBEDDED_META_MAX_FILE_BYTES,
 };
 use crate::error::{Result, VaultError};
+use crate::fidelity::{FidelityLossEntry, FidelityReport};
+use crate::restore::{FidelityMode, RestoreOptions};
 use crate::vault::{parse_manifest_at, SnapshotEntry, Vault};
 
 /// Default Jaccard drop-overlap threshold for near-duplicate matches.
@@ -1138,6 +1141,19 @@ pub struct MaterializedEntry {
     pub relation: Option<SimilarityRelation>,
 }
 
+/// Source-tree entries present in merged snapshots that `merge` does
+/// not materialize: it writes regular content files only (directories
+/// are created as parents as needed).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeOmissions {
+    pub zero_byte_files: u64,
+    pub symlinks: u64,
+    /// Non-root directory entries across the merged snapshots; parent
+    /// directories of materialized files are created, empty ones are not.
+    pub directories: u64,
+    pub special_files: u64,
+}
+
 /// Full decision report produced by `merge` (written to
 /// `<dest>/.limnium-merge-report.json` as well as returned).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1152,6 +1168,17 @@ pub struct MergeReport {
     /// Reconstruction plan used for recovered-winner target paths (#338).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconstruction: Option<ReconstructPlan>,
+    /// Aggregated metadata-fidelity preservation report for every
+    /// materialized file (#341). Loss paths are rewritten to final
+    /// destination-relative target paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_fidelity: Option<FidelityReport>,
+    /// Source-tree entry kinds not represented in the staging tree
+    /// (use `limnium restore` for a full-tree restore) (#341).
+    #[serde(default)]
+    pub tree_omissions: MergeOmissions,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub decisions: Vec<ClusterDecision>,
 }
 
@@ -1307,13 +1334,18 @@ pub fn merge_with_options(
         }
     }
 
-    let materialized = materialize_items(vault, &planned, dest)?;
+    let tree_omissions = collect_tree_omissions(vault, &selected_seqs)?;
+    let (materialized, metadata_fidelity) = materialize_items(vault, &planned, dest)?;
+    let warnings = omission_warnings(&tree_omissions);
     let merge_report = MergeReport {
         policy: options.policy,
         dest: dest.display().to_string(),
         materialized_files: materialized.len(),
         materialized,
         reconstruction,
+        metadata_fidelity,
+        tree_omissions,
+        warnings,
         decisions,
     };
     let report_path = dest.join(MERGE_REPORT_FILE);
@@ -1557,17 +1589,150 @@ fn disambiguate_path(path: &str, seq: u64, attempt: u64) -> String {
     }
 }
 
-fn resolve_target_path(desired: &str, seq: u64, used: &mut BTreeSet<String>) -> String {
-    if used.insert(desired.to_string()) {
+/// Fold a destination-relative path for collision detection: NFKC
+/// normalization + lowercase approximates default macOS APFS's
+/// case-insensitive, normalization-insensitive lookups.
+fn collision_key(path: &str) -> String {
+    path.nfkc().flat_map(char::to_lowercase).collect()
+}
+
+fn reserve_target_path(path: &str, used: &mut BTreeMap<String, String>) {
+    used.insert(collision_key(path), path.to_string());
+}
+
+fn resolve_target_path(desired: &str, seq: u64, used: &mut BTreeMap<String, String>) -> String {
+    if let std::collections::btree_map::Entry::Vacant(slot) = used.entry(collision_key(desired)) {
+        slot.insert(desired.to_string());
         return desired.to_string();
     }
     let mut attempt = 1u64;
     loop {
         let candidate = disambiguate_path(desired, seq, attempt);
-        if used.insert(candidate.clone()) {
+        if let std::collections::btree_map::Entry::Vacant(slot) =
+            used.entry(collision_key(&candidate))
+        {
+            slot.insert(candidate.clone());
             return candidate;
         }
         attempt = attempt.saturating_add(1);
+    }
+}
+
+fn collect_tree_omissions(vault: &Vault, seqs: &[u64]) -> Result<MergeOmissions> {
+    let mut omissions = MergeOmissions::default();
+    for &seq in seqs {
+        let bytes = vault.manifest_bytes(seq)?;
+        let (meta, root_inode) = parse_manifest_at(&bytes, vault.dir())?;
+        let pmap = path_map(&meta, root_inode)?;
+        for (path, info) in &pmap {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let Some(inode) = meta.inodes.iter().find(|i| i.number == info.inode_number) else {
+                continue;
+            };
+            match &inode.content_handle {
+                ContentHandle::Directory(_) => {
+                    omissions.directories = omissions.directories.saturating_add(1);
+                }
+                ContentHandle::Symlink(_) => {
+                    omissions.symlinks = omissions.symlinks.saturating_add(1);
+                }
+                ContentHandle::Device(_) | ContentHandle::Pipe(_) => {
+                    omissions.special_files = omissions.special_files.saturating_add(1);
+                }
+                ContentHandle::InlineData(_)
+                | ContentHandle::SharedInline(_)
+                | ContentHandle::SliceMap(_) => {
+                    if info.size == 0 {
+                        omissions.zero_byte_files = omissions.zero_byte_files.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    Ok(omissions)
+}
+
+fn omission_warnings(omissions: &MergeOmissions) -> Vec<String> {
+    let total = omissions
+        .zero_byte_files
+        .saturating_add(omissions.symlinks)
+        .saturating_add(omissions.directories)
+        .saturating_add(omissions.special_files);
+    if total == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "merge materializes regular content files only; selected snapshots also contain {} directory entries, {} zero-byte file(s), {} symlink(s) and {} special entry(ies) not represented in the staging tree — use `limnium restore <seq>` for a full-tree restore",
+        omissions.directories,
+        omissions.zero_byte_files,
+        omissions.symlinks,
+        omissions.special_files,
+    )]
+}
+
+fn rewrite_fidelity_loss_path(path: &str, source_path: &str, target_path: &str) -> String {
+    if path.is_empty() || path == source_path {
+        return target_path.to_string();
+    }
+    if let Some(rest) = path
+        .strip_prefix(source_path)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        return format!("{target_path}/{rest}");
+    }
+    format!("{target_path}:{path}")
+}
+
+fn merge_fidelity_report(
+    total: &mut Option<FidelityReport>,
+    incoming: Option<FidelityReport>,
+    source_path: &str,
+    target_path: &str,
+) {
+    let Some(incoming) = incoming else {
+        return;
+    };
+    let mut rewritten: Vec<FidelityLossEntry> = incoming
+        .losses
+        .into_iter()
+        .map(|mut loss| {
+            loss.path = rewrite_fidelity_loss_path(&loss.path, source_path, target_path);
+            loss
+        })
+        .collect();
+    match total {
+        None => {
+            let mut report = FidelityReport {
+                target: incoming.target,
+                entries: incoming.entries,
+                lossless_entries: incoming.lossless_entries,
+                preserved: incoming.preserved,
+                unsupported: incoming.unsupported,
+                losses: rewritten,
+                lossless: false,
+            };
+            report.lossless = report.losses.is_empty();
+            *total = Some(report);
+        }
+        Some(report) => {
+            report.entries = report.entries.saturating_add(incoming.entries);
+            report.lossless_entries = report
+                .lossless_entries
+                .saturating_add(incoming.lossless_entries);
+            for (field, count) in incoming.preserved {
+                *report.preserved.entry(field).or_insert(0) += count;
+            }
+            for (field, count) in incoming.unsupported {
+                *report.unsupported.entry(field).or_insert(0) += count;
+            }
+            report.losses.append(&mut rewritten);
+            report
+                .losses
+                .sort_by(|a, b| (&a.path, &a.attribute).cmp(&(&b.path, &b.attribute)));
+            report.lossless = report.losses.is_empty();
+        }
     }
 }
 
@@ -1620,13 +1785,14 @@ fn materialize_items(
     vault: &mut Vault,
     items: &[PlannedItem],
     dest: &Path,
-) -> Result<Vec<MaterializedEntry>> {
+) -> Result<(Vec<MaterializedEntry>, Option<FidelityReport>)> {
     std::fs::create_dir_all(dest)?;
-    let mut used_paths: BTreeSet<String> = BTreeSet::new();
-    used_paths.insert(MERGE_REPORT_FILE.to_string());
-    used_paths.insert(MERGE_STAGING_DIR.to_string());
+    let mut used_paths: BTreeMap<String, String> = BTreeMap::new();
+    reserve_target_path(MERGE_REPORT_FILE, &mut used_paths);
+    reserve_target_path(MERGE_STAGING_DIR, &mut used_paths);
     let staging = dest.join(MERGE_STAGING_DIR);
     let mut audit = Vec::with_capacity(items.len());
+    let mut metadata_fidelity: Option<FidelityReport> = None;
 
     for item in items {
         let normalized = validate_target_path(&item.target_path)?;
@@ -1635,7 +1801,21 @@ fn materialize_items(
         let dst_file = dest.join(Path::new(&target));
 
         remove_staging(&staging)?;
-        vault.restore(item.member.seq, Some(&item.member.path), &staging, true)?;
+        let restore_report = vault.restore_with(
+            item.member.seq,
+            Some(&item.member.path),
+            &staging,
+            &RestoreOptions {
+                overwrite: true,
+                fidelity: FidelityMode::Report,
+            },
+        )?;
+        merge_fidelity_report(
+            &mut metadata_fidelity,
+            restore_report.fidelity,
+            &item.member.path,
+            &target,
+        );
         let fname = Path::new(&item.member.path)
             .file_name()
             .ok_or_else(|| VaultError::Corrupt(format!("empty path: {}", item.member.path)))?;
@@ -1666,7 +1846,7 @@ fn materialize_items(
         });
     }
     remove_staging(&staging)?;
-    Ok(audit)
+    Ok((audit, metadata_fidelity))
 }
 
 #[cfg(test)]
@@ -1751,10 +1931,58 @@ mod tests {
 
     #[test]
     fn target_collisions_disambiguate_per_sequence() {
-        let mut used = BTreeSet::new();
+        let mut used = BTreeMap::new();
         assert_eq!(resolve_target_path("a.bin", 2, &mut used), "a.bin");
         assert_eq!(resolve_target_path("a.bin", 2, &mut used), "a__s2.bin");
         assert_eq!(resolve_target_path("a.bin", 2, &mut used), "a__s2-2.bin");
         assert_eq!(resolve_target_path("a.bin", 3, &mut used), "a__s3.bin");
+    }
+
+    #[test]
+    fn fidelity_loss_paths_rewrite_to_final_target_paths() {
+        assert_eq!(
+            rewrite_fidelity_loss_path(
+                "docs/report.pdf",
+                "docs/report.pdf",
+                "Documents/report__s2.pdf"
+            ),
+            "Documents/report__s2.pdf"
+        );
+        assert_eq!(
+            rewrite_fidelity_loss_path(
+                "Users/me/Documents/report.pdf",
+                "Users/me/Documents/report.pdf",
+                "_unmatched/f123.pdf"
+            ),
+            "_unmatched/f123.pdf"
+        );
+        assert_eq!(
+            rewrite_fidelity_loss_path("Users/me/Documents", "Users/me/Documents", "_unmatched/x"),
+            "_unmatched/x"
+        );
+        assert_eq!(rewrite_fidelity_loss_path("", "a.txt", "b.txt"), "b.txt");
+        assert_eq!(
+            rewrite_fidelity_loss_path("other", "a.txt", "b.txt"),
+            "b.txt:other"
+        );
+    }
+
+    #[test]
+    fn target_collisions_fold_case_and_unicode_normalization() {
+        let mut used = BTreeMap::new();
+        assert_eq!(
+            resolve_target_path("Docs/Report.pdf", 1, &mut used),
+            "Docs/Report.pdf"
+        );
+        assert_eq!(
+            resolve_target_path("docs/report.PDF", 2, &mut used),
+            "docs/report__s2.PDF"
+        );
+        let nfc = "Docs/Caf\u{e9}.txt";
+        let nfd = "Docs/Cafe\u{301}.txt";
+        assert_eq!(resolve_target_path(nfc, 1, &mut used), nfc);
+        let disambiguated = resolve_target_path(nfd, 3, &mut used);
+        assert_ne!(disambiguated, nfd);
+        assert_ne!(collision_key(&disambiguated), collision_key(nfc));
     }
 }

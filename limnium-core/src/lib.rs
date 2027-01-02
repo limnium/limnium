@@ -83,6 +83,7 @@ pub mod policy;
 pub mod por;
 pub mod por_protocol;
 pub mod portable;
+pub mod preflight;
 pub mod profile;
 pub mod provider_route;
 pub mod ratelimit;
@@ -202,9 +203,9 @@ pub use compact::{
 pub use consolidate::{
     analyze, analyze_with_options, merge, merge_with_options, reconstruct,
     reconstruct_with_options, AnalyzeOptions, AnalyzeReport, ClusterDecision, ExactGroup,
-    FileMember, MaterializedEntry, MergeOptions, MergePolicy, MergeReport, NearCluster, Provenance,
-    ReconstructEntry, ReconstructOptions, ReconstructPlan, SimilarityRelation, TimelineKind,
-    TimelineStamp, DEFAULT_MIN_CONTAINMENT, DEFAULT_MIN_JACCARD,
+    FileMember, MaterializedEntry, MergeOmissions, MergeOptions, MergePolicy, MergeReport,
+    NearCluster, Provenance, ReconstructEntry, ReconstructOptions, ReconstructPlan,
+    SimilarityRelation, TimelineKind, TimelineStamp, DEFAULT_MIN_CONTAINMENT, DEFAULT_MIN_JACCARD,
 };
 pub use continuous::{
     decide_continuous_snapshot, ContinuousDecision, ContinuousInput, ContinuousSyncConfig,
@@ -319,6 +320,10 @@ pub use por_protocol::{
     respond as por_respond, sampled as por_sampled, verify as por_verify, PorChallengeOutcome,
     PorDropResponse, PorResponseSet, PorSampledOutcome, PorVerifyDrop, PorVerifyReport,
     DEFAULT_FRAMES_PER_DROP, POR_RESPONSE_VERSION,
+};
+pub use preflight::{
+    backup_preflight, ensure_vault_outside_source, BackupPreflightReport, PreflightBatch,
+    PreflightOptions, DEFAULT_PREFLIGHT_MAX_ENTRIES, DEFAULT_PREFLIGHT_TARGET_BATCH_BYTES,
 };
 pub use provider_route::{
     parse_provider_locator, provider_locator, ProviderConfig, ProviderEndpoint, ProviderFetch,
