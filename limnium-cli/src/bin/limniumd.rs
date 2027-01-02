@@ -4,6 +4,11 @@
 
 use std::process::ExitCode;
 
+/// Return large snapshot buffers to the OS immediately so bounded batch
+/// backups keep process RSS near the live batch working set.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: limnium_core::MmapLargeAllocator = limnium_core::MmapLargeAllocator;
+
 use clap::Parser;
 use limnium_cli::config;
 use limnium_cli::daemon::{self, CliArgs, Options};

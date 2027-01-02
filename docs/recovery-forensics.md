@@ -61,31 +61,79 @@ directory, symlink and empty-file counts plus logical/allocated bytes;
 flags `.icloud` placeholder files, macOS `SF_DATALESS` files and dataless
 directory bundles (`EDEADLK` from `read_dir`) that have no local bytes;
 samples unreadable entries and special files (sockets, FIFOs, devices)
-that can make a snapshot fail; flags a vault directory
-inside the source tree; reports vault-volume free space; and classifies
-single-snapshot worst-case memory risk (`low`, `moderate`, `high`,
-`extreme`) because the current engine write path retains newly stored
-compressed slabs in memory until the snapshot artifact is assembled.
+that can make a snapshot fail; flags a vault directory inside the source
+tree; reports vault-volume free space; and classifies single-snapshot
+worst-case memory risk (`low`, `moderate`, `high`, `extreme`).
 
-The worst-case working set is estimated as `1.25 × logical bytes + 256
-MiB` (incompressible output can exceed input size slightly, plus engine
-buffers and metadata). The default safe budget is a quarter of physical
-RAM clamped to 512 MiB–8 GiB (4 GiB when host RAM is unknown), reported as
-`memory_budget_bytes` alongside `system_memory_bytes` and
-`memory_budget_exceeded`. **`limnium backup` refuses a source whose
-worst-case working set exceeds the budget before any engine write
-starts**, so an oversized source cannot drive the machine into swap or
-leave partial slabs behind. Raise the budget deliberately with
-`--memory-budget SIZE` (for example `limnium backup … --memory-budget
-8GB`) only when the host has enough free RAM; otherwise split the source
-into smaller snapshots. `suggested_batches` uses a 4 GiB target further
-clamped to the safe logical size for the active budget. The refusal
-error names both the worst case and the budget.
+The engine write path keeps a snapshot's new chunk plaintexts,
+compressed drops and packed slab bytes in memory until the snapshot
+artifact is assembled. The calibrated worst-case model is:
 
-When a single source exceeds the budget, split it into disjoint snapshots
-that preserve the original paths by excluding the other top-level entries
-with anchored patterns (see the exclusion rules; a leading `/` anchors at
-the source root). For a source containing top-level `A`, `B`, and `C`:
+```text
+worst_case_memory_bytes = 2 × logical_bytes + 8 KiB × regular_files + 256 MiB
+```
+
+The factor of two reflects the real peak: compressed drops and packed
+slabs are live together during assembly (the earlier `1.25 × logical +
+256 MiB` model underestimated a 27 GiB source whose observed RSS
+exceeded 30 GiB). The default safe budget is a quarter of physical RAM
+clamped to 512 MiB–8 GiB (4 GiB when host RAM is unknown), reported as
+`memory_budget_bytes` alongside `system_memory_bytes`. Risk is `low` at
+≤ budget/2, `moderate` at ≤ budget, `high` at ≤ 2× budget and `extreme`
+above that; `memory_budget_exceeded` marks a source that does not fit one
+snapshot under the active budget. Raise the budget deliberately with
+`--memory-budget SIZE` (for example `--memory-budget 8GiB`) when the host
+really has that headroom.
+
+**Automatic bounded-memory backup.** `limnium backup` accepts sources of
+any size. When the whole-source worst case exceeds the budget it plans
+deterministic, memory-bounded batches automatically and executes them
+against a persistent staging mirror beside the source: APFS `clonefile`
+on macOS (copy-on-write, source untouched), zero-space hard links
+elsewhere, and a free-space-checked copy only if neither is available.
+Each batch is snapshotted from the growing mirror with the engine's
+stat-tuple carry-forward: earlier batches are referenced by previous
+snapshots without reading or recompressing their bytes, so only the
+current batch's new data stays in memory. The product binaries install a
+large-block allocator that returns freed snapshot buffers to the OS, so
+RSS tracks the live batch working set instead of the total source size.
+
+Intermediate snapshots are tagged `<tag>-partN`; the last snapshot is
+tagged with your `--tag`, contains every file at its exact source path,
+and its sequence number is reported as `final_seq`. The default batch
+logical target is 4 GiB clamped to `(budget − 256 MiB) / 2`; packing also
+enforces per-file metadata overhead and the calibrated budget, so no
+batch exceeds the budget. A single file whose worst case cannot fit the
+budget is refused before any write starts, with guidance to raise
+`--memory-budget` or exclude the file. User `--exclude*` patterns and
+size bounds are applied while planning and staging; special files are
+refused with actionable guidance.
+
+Each run persists a crash-safe manifest at
+`<vault>/batches/<batch_id>.json` with `status`, `staging_root`,
+per-batch `roots`/`seq`/`status`/`error`, `final_seq` and `warnings`.
+Rerunning the same command after a handled failure or SIGKILL resumes
+from the manifest: committed batches are skipped, the staging mirror is
+reused, unregistered slab/temp leftovers from the killed write are swept
+automatically before writing continues, and the remaining batches
+complete the final snapshot. The staging mirror is removed when the final
+snapshot commits; if the mirror has vanished, the next run ignores the
+stale manifest and starts a fresh batch run rather than risk a
+carry-forward miss. Auto-batched snapshots disable platform
+extended-metadata capture (birthtime/BSD flags) because staged directory
+inodes are fresh; file contents, paths, mtimes, permissions and user
+xattrs are preserved. Multi-batch runs print per-batch progress and
+`backup --json` adds `batched: true`, `resumed`, `manifest_path`,
+`batches`, `snapshots` and `final_seq`; restore the `final_seq` snapshot
+to recover the complete tree (intermediate checkpoints are partial
+prefixes). `limniumd` scheduled snapshots use the same bounded path, and
+a completed run's staging mirror is swept automatically if a crash left
+it behind. Large sources are captured batch by batch, so avoid modifying
+the source during a long backup if you need a single point-in-time tree.
+
+Manual disjoint exclusion-partition backups remain available when you
+want independent archives. Split the source with anchored patterns (a
+leading `/` anchors at the source root); for top-level `A`, `B`, `C`:
 
 ```sh
 limnium --vault ~/lake backup ~/Movies --tag movies-a --exclude '/B' --exclude '/C'
@@ -95,13 +143,14 @@ limnium --vault ~/lake backup ~/Movies --tag movies-c --exclude '/A' --exclude '
 
 Each snapshot keeps the `~/Movies` root and its exact relative paths, so
 restoring all of them (or merging them with `consolidate merge`) yields
-the full tree without losing path context. Each excluded set is never
-read, so every snapshot stays within the memory budget.
+the full tree without losing path context.
 
 An interrupted or failed backup can leave unregistered content-addressed
 slab sidecars (`slab-*.bin`, optional `.ec` parity) and atomic-write
 temp files (`.*.tmp`) in the vault even though no snapshot was
-committed. Sweep them explicitly (preview first, then execute):
+committed. Handled snapshot failures and resumed batch runs sweep them
+automatically; a killed single snapshot can still be cleaned explicitly
+(preview first, then execute):
 
 ```sh
 limnium --vault ~/lake gc --orphans            # preview: counts + bytes
@@ -109,8 +158,9 @@ limnium --vault ~/lake gc --orphans --execute  # delete only unreferenced files
 ```
 
 `gc --orphans` consults the vault index and never removes a slab or
-parity sidecar registered to a live slab. Run it while no backup is in
-flight (multi-host vaults expect quiescent writers, like `prune`).
+parity sidecar registered to a live slab or tombstoned cold slab. Run
+it while no backup is in flight (multi-host vaults expect quiescent
+writers, like `prune`).
 
 `limnium backup` refuses a source that contains the vault directory.
 

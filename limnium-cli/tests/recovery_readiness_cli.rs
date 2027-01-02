@@ -261,7 +261,9 @@ fn backup_refuses_over_memory_budget_and_plan_reports_it() {
     assert!(!refused.status.success(), "over-budget backup must fail");
     let message = format!("{}{}", stdout(&refused), stderr(&refused));
     assert!(
-        message.contains("snapshot memory budget exceeded"),
+        message.contains("memory budget")
+            && (message.contains("too small")
+                || message.contains("snapshot memory budget exceeded")),
         "refusal names memory budget: {message}"
     );
     let listed = run_in(&vault, &["--json", "snapshots"]);
