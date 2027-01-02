@@ -220,6 +220,13 @@ pub struct SnapshotOptions {
     /// are untrusted (#335). Recorded on the catalog entry and surfaced
     /// in consolidate reports.
     pub recovered: bool,
+    /// Override the single-snapshot memory budget in bytes. `None`
+    /// uses the host-derived safe default (a quarter of physical RAM,
+    /// clamped to 512 MiB–8 GiB). The engine retains new compressed
+    /// slabs in memory until assembly, so snapshots whose worst-case
+    /// working set exceeds this budget are refused before any engine
+    /// write starts.
+    pub memory_budget_bytes: Option<u64>,
 }
 
 impl Default for SnapshotOptions {
@@ -237,6 +244,7 @@ impl Default for SnapshotOptions {
             snapshot_policy: None,
             windows_vss: None,
             recovered: false,
+            memory_budget_bytes: None,
         }
     }
 }
@@ -1355,7 +1363,19 @@ impl Vault {
             let write_root = staged
                 .as_ref()
                 .map_or(read_source.as_path(), crate::exclusions::StagedTree::root);
-            let (files_total, bytes_total) = scan_pending_totals(write_root, inline_threshold);
+            let (files_total, bytes_total, logical_bytes) =
+                scan_snapshot_totals(write_root, inline_threshold);
+            let memory_budget_bytes = opts
+                .memory_budget_bytes
+                .unwrap_or_else(crate::policy::default_snapshot_memory_budget_bytes);
+            let worst_case_bytes = crate::policy::snapshot_worst_case_memory_bytes(logical_bytes);
+            if worst_case_bytes > memory_budget_bytes {
+                return Err(VaultError::MemoryBudgetExceeded {
+                    source_path: source.display().to_string(),
+                    worst_case_bytes,
+                    budget_bytes: memory_budget_bytes,
+                });
+            }
             if !on_progress(SnapshotProgress {
                 files_done: 0,
                 files_total,
@@ -4459,6 +4479,106 @@ impl Vault {
         })
     }
 
+    /// Preview unreferenced local slab/parity/temp files left behind by
+    /// an interrupted snapshot write (no files are deleted).
+    pub fn orphan_sweep_preview(&self) -> Result<OrphanSweepReport> {
+        self.orphan_sweep_inner(false)
+    }
+
+    /// Delete unreferenced local slab/parity/temp files left behind by
+    /// an interrupted snapshot write. A file is considered live only
+    /// when its sidecar name is registered in the vault index; files
+    /// referenced by live slabs (including their `.ec` parity) are
+    /// never touched.
+    pub fn orphan_sweep(&mut self) -> Result<OrphanSweepReport> {
+        self.orphan_sweep_inner(true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn orphan_sweep_inner(&self, execute: bool) -> Result<OrphanSweepReport> {
+        let mut live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for slab_id in self.store.index.slab_ids() {
+            let Some(record) = self.store.index.slab_record(&slab_id) else {
+                continue;
+            };
+            for locator in &record.locators {
+                if let Ok(name) = limnifs_core::locator::local_sidecar_name(locator) {
+                    live.insert(name.to_string());
+                }
+            }
+        }
+        // Tombstoned cold slabs are intentionally kept on disk until
+        // `gc --execute` deletes them at their billable horizon; they
+        // leave the live index when pruned, so consult the tombstone
+        // manifest too and never treat them as orphans.
+        if let Ok(tombstones) = crate::tombstone::TombstoneManifest::load(&self.dir) {
+            for tombstone in &tombstones.tombstones {
+                for locator in &tombstone.locators {
+                    if let Ok(name) = limnifs_core::locator::local_sidecar_name(locator) {
+                        live.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        let mut report = OrphanSweepReport {
+            executed: execute,
+            ..OrphanSweepReport::default()
+        };
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let bytes = entry.metadata().map_or(0, |meta| meta.len());
+            let kind = if is_atomic_temp_file_name(&name) {
+                Some(OrphanKind::Temp)
+            } else if let Some((base, parity)) = slab_sidecar_base(&name) {
+                if live.contains(base) {
+                    None
+                } else if parity {
+                    Some(OrphanKind::Parity)
+                } else {
+                    Some(OrphanKind::Slab)
+                }
+            } else {
+                None
+            };
+            let Some(kind) = kind else {
+                continue;
+            };
+            match kind {
+                OrphanKind::Slab => {
+                    report.orphan_slabs = report.orphan_slabs.saturating_add(1);
+                    report.orphan_slab_bytes = report.orphan_slab_bytes.saturating_add(bytes);
+                }
+                OrphanKind::Parity => {
+                    report.orphan_parity_files = report.orphan_parity_files.saturating_add(1);
+                    report.orphan_parity_bytes = report.orphan_parity_bytes.saturating_add(bytes);
+                }
+                OrphanKind::Temp => {
+                    report.temp_files = report.temp_files.saturating_add(1);
+                    report.temp_bytes = report.temp_bytes.saturating_add(bytes);
+                }
+            }
+            if report.samples.len() < 32 {
+                report.samples.push(name.clone());
+            }
+            if execute {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {
+                        report.reclaimed_files = report.reclaimed_files.saturating_add(1);
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                    }
+                    Err(error) => report.failed.push(format!("{name}: {error}")),
+                }
+            }
+        }
+        report.samples.sort();
+        Ok(report)
+    }
+
     /// Dry-run slab compaction (#247): report partially-live slabs,
     /// projected reclaimed bytes, and the tier/retrieval cost of
     /// hydrating them, without mutating the vault.
@@ -5076,6 +5196,30 @@ pub struct GcReport {
     pub failed: Vec<String>,
 }
 
+/// Outcome of an orphan sweep: unreferenced local slab sidecars and
+/// leftover atomic-write temp files from interrupted snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OrphanSweepReport {
+    /// Whether the sweep deleted files (`false` = preview only).
+    pub executed: bool,
+    /// Unreferenced `slab-*.bin` sidecars found.
+    pub orphan_slabs: u64,
+    pub orphan_slab_bytes: u64,
+    /// Unreferenced parity sidecars (`slab-*.bin.ec`) found.
+    pub orphan_parity_files: u64,
+    pub orphan_parity_bytes: u64,
+    /// Leftover atomic-write temp files (`.*.tmp`) found.
+    pub temp_files: u64,
+    pub temp_bytes: u64,
+    /// Files actually deleted (`0` on preview).
+    pub reclaimed_files: u64,
+    pub reclaimed_bytes: u64,
+    /// Bounded sample of the candidate file names.
+    pub samples: Vec<String>,
+    /// Files that could not be removed.
+    pub failed: Vec<String>,
+}
+
 /// Parse a thin (or standalone) manifest with inline metadata into its
 /// metadata blob and root inode number.
 pub fn parse_manifest(bytes: &[u8]) -> Result<(MetadataBlob, u64)> {
@@ -5119,31 +5263,34 @@ fn parse_manifest_inner(bytes: &[u8], vault_dir: Option<&Path>) -> Result<(Metad
 /// Approximate the engine progress totals for `source`: regular files
 /// larger than the inline threshold, and their byte sum (the files the
 /// parallel compression pass reports on).
-fn scan_pending_totals(path: &Path, inline_threshold: u64) -> (u64, u64) {
+fn scan_snapshot_totals(path: &Path, inline_threshold: u64) -> (u64, u64, u64) {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     if meta.file_type().is_file() {
         let len = meta.len();
         return if len > inline_threshold {
-            (1, len)
+            (1, len, len)
         } else {
-            (0, 0)
+            (0, 0, len)
         };
     }
     if !meta.file_type().is_dir() {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let mut logical = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            let (child_files, child_bytes) = scan_pending_totals(&entry.path(), inline_threshold);
+            let (child_files, child_bytes, child_logical) =
+                scan_snapshot_totals(&entry.path(), inline_threshold);
             files += child_files;
             bytes += child_bytes;
+            logical += child_logical;
         }
     }
-    (files, bytes)
+    (files, bytes, logical)
 }
 
 /// Unix milliseconds.
@@ -5160,6 +5307,39 @@ fn canonical_key(path: &Path) -> String {
         |_| path.to_string_lossy().to_string(),
         |p| p.to_string_lossy().to_string(),
     )
+}
+
+enum OrphanKind {
+    Slab,
+    Parity,
+    Temp,
+}
+
+fn has_file_extension(name: &str, expected: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+}
+
+fn is_atomic_temp_file_name(name: &str) -> bool {
+    name.starts_with('.') && has_file_extension(name, "tmp")
+}
+
+fn slab_sidecar_base(name: &str) -> Option<(&str, bool)> {
+    let parity = has_file_extension(name, "ec");
+    let base = if parity {
+        name.strip_suffix(".ec").unwrap_or(name)
+    } else {
+        name
+    };
+    if base.starts_with("slab-")
+        && has_file_extension(base, "bin")
+        && base.len() > "slab-.bin".len()
+    {
+        Some((base, parity))
+    } else {
+        None
+    }
 }
 
 /// Engine-owned and Limnium-owned files that are not content slabs.
@@ -6514,5 +6694,141 @@ mod sealed_metadata_tests {
         let manifest = vault.manifest_bytes(1).expect("manifest 1");
         let (blob, root) = parse_manifest_at(&manifest, vault.dir()).expect("parse manifest 1");
         assert!(query::size_summary(&blob, root).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod recovery_safety_tests {
+    use super::*;
+
+    fn workdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "limnium-vault-safety-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("workdir");
+        dir
+    }
+
+    #[test]
+    fn snapshot_refuses_when_worst_case_exceeds_memory_budget() {
+        let work = workdir("memory-budget");
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        fs::write(src.join("big.bin"), vec![7u8; 8192]).expect("write");
+        let mut vault = Vault::open(&vault_dir).expect("open");
+        let opts = SnapshotOptions {
+            memory_budget_bytes: Some(1024),
+            ..SnapshotOptions::default()
+        };
+        let error = vault
+            .snapshot(&src, "too-big", &opts)
+            .expect_err("memory guard refuses");
+        assert!(
+            matches!(
+                error,
+                VaultError::MemoryBudgetExceeded {
+                    budget_bytes: 1024,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(vault.snapshots().is_empty(), "refusal writes no snapshot");
+        let opts = SnapshotOptions {
+            memory_budget_bytes: Some(1024 * 1024 * 1024),
+            ..SnapshotOptions::default()
+        };
+        let entry = vault
+            .snapshot(&src, "ok", &opts)
+            .expect("explicit override allows the snapshot");
+        assert_eq!(entry.seq, 1);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn orphan_sweep_reclaims_unregistered_slab_parity_and_temp_only() {
+        let work = workdir("orphan-sweep");
+        let vault_dir = work.join("vault");
+        let src = work.join("src");
+        fs::create_dir_all(&src).expect("src");
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        fs::write(src.join("data.bin"), &payload).expect("write");
+        let mut vault = Vault::open(&vault_dir).expect("open");
+        let opts = SnapshotOptions {
+            memory_budget_bytes: Some(1024 * 1024 * 1024),
+            ..SnapshotOptions::default()
+        };
+        vault.snapshot(&src, "s1", &opts).expect("snapshot");
+        let live_slabs: Vec<String> = fs::read_dir(&vault_dir)
+            .expect("read vault")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| {
+                name.starts_with("slab-")
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            })
+            .collect();
+        assert!(!live_slabs.is_empty(), "snapshot wrote a slab");
+        let orphan_slab = "slab-9999-deadbeef.bin";
+        let orphan_parity = "slab-9999-deadbeef.bin.ec";
+        let temp_name = ".slab-9999-deadbeef.bin.123-0-456.tmp";
+        fs::write(vault_dir.join(orphan_slab), b"orphan slab").expect("orphan slab");
+        fs::write(vault_dir.join(orphan_parity), b"orphan parity").expect("orphan parity");
+        fs::write(vault_dir.join(temp_name), b"partial temp").expect("temp");
+        let tombstoned_slab = "slab-7777-feedface.bin";
+        fs::write(vault_dir.join(tombstoned_slab), b"tombstoned cold slab")
+            .expect("tombstoned slab");
+        let mut tombstones =
+            crate::tombstone::TombstoneManifest::load(&vault_dir).expect("tombstones");
+        tombstones.insert(crate::tombstone::Tombstone {
+            slab_id: "00".repeat(40),
+            storage_class: 2,
+            eligible_at_ms: u64::MAX,
+            size_bytes: 20,
+            created_ms: 1,
+            locators: vec![format!("file:{tombstoned_slab}")],
+        });
+        tombstones.save(&vault_dir).expect("save tombstones");
+
+        let preview = vault.orphan_sweep_preview().expect("preview");
+        assert!(!preview.executed);
+        assert_eq!(preview.orphan_slabs, 1);
+        assert_eq!(preview.orphan_parity_files, 1);
+        assert_eq!(preview.temp_files, 1);
+        assert_eq!(preview.reclaimed_files, 0);
+        assert!(vault_dir.join(orphan_slab).exists());
+        assert!(vault_dir.join(temp_name).exists());
+
+        let report = vault.orphan_sweep().expect("sweep");
+        assert!(report.executed);
+        assert_eq!(report.reclaimed_files, 3);
+        assert_eq!(
+            report.reclaimed_bytes,
+            report.temp_bytes + report.orphan_slab_bytes + report.orphan_parity_bytes
+        );
+        assert!(!vault_dir.join(orphan_slab).exists());
+        assert!(!vault_dir.join(orphan_parity).exists());
+        assert!(!vault_dir.join(temp_name).exists());
+        assert!(
+            vault_dir.join(tombstoned_slab).exists(),
+            "tombstoned cold slab must be kept for gc"
+        );
+        for slab in &live_slabs {
+            assert!(vault_dir.join(slab).exists(), "live slab kept: {slab}");
+        }
+        let restored = work.join("restored");
+        vault.restore(1, None, &restored, false).expect("restore");
+        assert_eq!(
+            fs::read(restored.join("data.bin")).expect("restored"),
+            payload
+        );
+        let _ = fs::remove_dir_all(&work);
     }
 }
