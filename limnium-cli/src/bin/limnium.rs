@@ -5,6 +5,11 @@ use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// Return large snapshot buffers to the OS immediately so bounded batch
+/// backups keep process RSS near the live batch working set.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: limnium_core::MmapLargeAllocator = limnium_core::MmapLargeAllocator;
+
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use limnium_cli::config::{self, DaemonConfig};
 use limnium_cli::fmtutil::fmt_bytes;
@@ -4063,8 +4068,10 @@ enum Cmd {
         plan: bool,
         /// Override the safe single-snapshot memory budget, e.g. `4GB`
         /// or `8GiB` (default: a quarter of physical RAM, clamped to
-        /// 512 MiB–8 GiB). Snapshots whose worst-case working set
-        /// exceeds the budget are refused before writing begins.
+        /// 512 MiB–8 GiB). Sources whose worst-case working set
+        /// exceeds the budget are split automatically into memory-
+        /// bounded batches; a single file that cannot fit is refused
+        /// before writing begins.
         #[arg(long = "memory-budget", value_name = "SIZE")]
         memory_budget: Option<String>,
     },
@@ -8154,6 +8161,12 @@ fn backup_cmd(
         memory_budget_bytes,
         ..SnapshotOptions::default()
     };
+    let batch_options = limnium_core::BatchBackupOptions {
+        memory_budget_bytes,
+        target_batch_bytes: None,
+        exclusions: opts.exclusions.clone(),
+        max_entries: limnium_core::DEFAULT_PREFLIGHT_MAX_ENTRIES,
+    };
     let result = with_vault_mode(vault_dir, multi_host, |vault| -> CmdResult {
         unlock_vault(vault, identity)?;
         let apfs = if apfs_snapshot {
@@ -8165,9 +8178,52 @@ fn backup_cmd(
         } else {
             None
         };
-        let entry = vault.snapshot(source, tag, &opts)?;
-        let mut value = serde_json::to_value(&entry)
-            .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+        let mut progress = |event: &limnium_core::BatchProgressEvent| {
+            if event.skipped_resume {
+                eprintln!(
+                    "batch {}/{}: snapshot #{} already committed, resuming",
+                    event.batch_index,
+                    event.batch_total,
+                    event.seq.unwrap_or(0)
+                );
+            } else {
+                eprintln!(
+                    "batch {}/{}: {} · {} file(s) · {} logical",
+                    event.batch_index,
+                    event.batch_total,
+                    event.tag,
+                    event.files,
+                    limnium_cli::fmtutil::fmt_bytes(event.logical_bytes),
+                );
+            }
+        };
+        let outcome = limnium_core::run_backup_with_bounds(
+            vault,
+            source,
+            tag,
+            &opts,
+            &batch_options,
+            &mut |_| true,
+            &mut progress,
+        )?;
+        let mut value = if outcome.batched {
+            let manifest = outcome.manifest.as_ref().ok_or_else(|| {
+                limnium_core::VaultError::Corrupt("batched backup returned no manifest".to_string())
+            })?;
+            let mut value = serde_json::to_value(manifest)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            value["batched"] = serde_json::json!(true);
+            value["resumed"] = serde_json::json!(outcome.resumed);
+            if let Some(path) = &outcome.manifest_path {
+                value["manifest_path"] = serde_json::json!(path.to_string_lossy());
+            }
+            value["snapshots"] = serde_json::to_value(&outcome.snapshots)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            value
+        } else {
+            serde_json::to_value(&outcome.entry)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?
+        };
         if let Some(outcome) = apfs {
             value["apfs_snapshot"] = serde_json::to_value(&outcome)
                 .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
@@ -8175,10 +8231,19 @@ fn backup_cmd(
         Ok(value)
     });
     let post_env = HookEnv {
-        snapshot_seq: result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("seq").and_then(serde_json::Value::as_u64)),
+        snapshot_seq: result.as_ref().ok().and_then(|value| {
+            value
+                .get("seq")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    value
+                        .get("snapshots")
+                        .and_then(serde_json::Value::as_array)
+                        .and_then(|snapshots| snapshots.last())
+                        .and_then(|entry| entry.get("seq"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+        }),
         ..hook_env
     };
     let post_on_failure = if result.is_err() {
@@ -17814,7 +17879,7 @@ fn print_backup_plan(value: &serde_json::Value) {
         fmt_bytes(value["worst_case_memory_bytes"].as_u64().unwrap_or(0)),
         fmt_bytes(value["memory_budget_bytes"].as_u64().unwrap_or(0)),
         if value["memory_budget_exceeded"].as_bool().unwrap_or(false) {
-            " · EXCEEDS BUDGET (backup refused)"
+            " · EXCEEDS BUDGET (auto-batched by backup)"
         } else {
             ""
         },
@@ -19365,6 +19430,53 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "backup" => {
             if value.get("memory_risk").is_some() {
                 print_backup_plan(value);
+                return;
+            }
+            if value["batched"].as_bool() == Some(true) {
+                println!(
+                    "batch backup {} · {} · {} snapshot(s) · {} files · {} logical{} · final snapshot #{}",
+                    value["batch_id"].as_str().unwrap_or("?"),
+                    value["status"].as_str().unwrap_or("?"),
+                    value["snapshots"].as_array().map_or(0, Vec::len),
+                    value["total_files"].as_u64().unwrap_or(0),
+                    fmt_bytes(value["total_logical_bytes"].as_u64().unwrap_or(0)),
+                    if value["resumed"].as_bool().unwrap_or(false) {
+                        " · resumed"
+                    } else {
+                        ""
+                    },
+                    value["final_seq"]
+                        .as_u64()
+                        .map_or_else(|| "?".to_string(), |seq| seq.to_string()),
+                );
+                if let Some(path) = value["manifest_path"].as_str() {
+                    println!("  manifest: {path}");
+                }
+                if let Some(batches) = value["batches"].as_array() {
+                    for batch in batches {
+                        println!(
+                            "  batch {}: snapshot #{} · tag {} · {} file(s) · {}{}",
+                            batch["index"],
+                            batch["seq"]
+                                .as_u64()
+                                .map_or_else(|| "?".to_string(), |seq| format!("#{seq}"),),
+                            batch["tag"].as_str().unwrap_or("?"),
+                            batch["files"],
+                            fmt_bytes(batch["logical_bytes"].as_u64().unwrap_or(0)),
+                            batch["error"]
+                                .as_str()
+                                .map_or_else(String::new, |error| format!(" · {error}")),
+                        );
+                    }
+                }
+                for warning in value["warnings"].as_array().into_iter().flatten() {
+                    if let Some(text) = warning.as_str() {
+                        println!("  warning: {text}");
+                    }
+                }
+                if let Some(name) = value["apfs_snapshot"]["snapshot"].as_str() {
+                    println!("apfs local snapshot: {name}");
+                }
                 return;
             }
             println!(

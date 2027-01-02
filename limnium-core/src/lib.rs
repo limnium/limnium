@@ -9,11 +9,13 @@ pub mod agent;
 pub mod agentgov;
 pub mod ai;
 pub mod airgap;
+pub mod allocator;
 pub mod anomaly;
 pub mod apfs;
 pub mod attachments;
 pub mod azure;
 pub mod bagit;
+pub mod batching;
 pub mod borg;
 pub mod catalog_anchor;
 pub mod civil_time;
@@ -166,6 +168,7 @@ pub use ai::{
     AskContext, AskPrompt, AskSpaceContext, AskVaultContext, DuplicateReviewPrompt, SentCluster,
     SentMember, AI_CONFIG_FILE, AI_REPORT_SCHEMA,
 };
+pub use allocator::MmapLargeAllocator;
 pub use anomaly::{
     analyze_vault as analyze_anomalies, AnomalyKind, AnomalyReport, AnomalyThresholds,
     DeltaAssessment, Evidence as AnomalyEvidence, Severity as AnomalySeverity,
@@ -173,6 +176,12 @@ pub use anomaly::{
 pub use azure::{
     AzureAuth, AzureBlobInfo, AzureBlobProperties, AzureClient, AzureCredentialRef, AzureError,
     AzureImmutabilityPolicy, AzurePutOptions, AzureTransport,
+};
+pub use batching::{
+    batch_manifest_path, execute_batch_backup, find_resumable_batch_manifest, plan_batch_backup,
+    run_backup_with_bounds, save_batch_manifest, BatchBackupManifest, BatchBackupOptions,
+    BatchManifestEntry, BatchProgressEvent, BatchRunStatus, BatchStatus, BoundedBackupOutcome,
+    BATCH_MANIFEST_DIR, BATCH_MANIFEST_VERSION, STAGING_DIR_PREFIX,
 };
 pub use catalog_anchor::{
     load_catalog_anchor, parse_catalog_anchor, read_catalog_head, read_catalog_head_with_key,
@@ -316,7 +325,8 @@ pub use policy::{
     GuardrailEvaluation, PlanOptions, Policy, PolicyExplanation, PolicyOrigin, PolicyProjection,
     ResolvedPolicy, TierBytes, DEFAULT_SNAPSHOT_MEMORY_BUDGET_BYTES,
     MAX_SNAPSHOT_MEMORY_BUDGET_BYTES, MIN_SNAPSHOT_MEMORY_BUDGET_BYTES,
-    SNAPSHOT_MEMORY_OVERHEAD_BYTES,
+    SNAPSHOT_MEMORY_OVERHEAD_BYTES, SNAPSHOT_MEMORY_PER_FILE_BYTES,
+    SNAPSHOT_MEMORY_WORST_CASE_FACTOR,
 };
 pub use por::{audit, AuditHistory, AuditParams, AuditReport, CommitmentManifest, RangedLocator};
 pub use por_protocol::{

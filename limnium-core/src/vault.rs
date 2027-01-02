@@ -227,6 +227,18 @@ pub struct SnapshotOptions {
     /// working set exceeds this budget are refused before any engine
     /// write starts.
     pub memory_budget_bytes: Option<u64>,
+    /// Catalog source identity override for staged batch snapshots:
+    /// the walked tree lives in a staging mirror while catalog entries
+    /// and carry-forward lookup must belong to the original source.
+    /// `None` records the canonical path of `source`.
+    pub source_override: Option<PathBuf>,
+    /// Internal bounded-batch hint: `(files, logical_bytes)` of the new
+    /// content in an incremental staged snapshot. Carry-forward
+    /// references the rest of the tree without reading or compressing
+    /// it, so the memory guard checks this new-content working set
+    /// instead of the whole accumulated tree. `None` checks the whole
+    /// walked tree.
+    pub memory_guard_new_content: Option<(u64, u64)>,
 }
 
 impl Default for SnapshotOptions {
@@ -245,6 +257,8 @@ impl Default for SnapshotOptions {
             windows_vss: None,
             recovered: false,
             memory_budget_bytes: None,
+            source_override: None,
+            memory_guard_new_content: None,
         }
     }
 }
@@ -1314,7 +1328,10 @@ impl Vault {
         if self.multi_host {
             self.refresh()?;
         }
-        let source_key = canonical_key(source);
+        let source_key = opts
+            .source_override
+            .as_deref()
+            .map_or_else(|| canonical_key(source), canonical_key);
         let policy = crate::snapshot_session::resolve_policy(opts.snapshot_policy.as_deref())?;
         let windows_policy =
             crate::snapshot_session::resolve_windows_policy(opts.windows_vss.as_deref())?;
@@ -1363,15 +1380,20 @@ impl Vault {
             let write_root = staged
                 .as_ref()
                 .map_or(read_source.as_path(), crate::exclusions::StagedTree::root);
-            let (files_total, bytes_total, logical_bytes) =
+            let (files_total, bytes_total, logical_bytes, regular_files) =
                 scan_snapshot_totals(write_root, inline_threshold);
             let memory_budget_bytes = opts
                 .memory_budget_bytes
                 .unwrap_or_else(crate::policy::default_snapshot_memory_budget_bytes);
-            let worst_case_bytes = crate::policy::snapshot_worst_case_memory_bytes(logical_bytes);
+            let (guard_files, guard_logical) = opts
+                .memory_guard_new_content
+                .unwrap_or((regular_files, logical_bytes));
+            let worst_case_bytes =
+                crate::policy::snapshot_worst_case_memory_bytes(guard_logical, guard_files);
             if worst_case_bytes > memory_budget_bytes {
+                let display_source = opts.source_override.as_deref().unwrap_or(source);
                 return Err(VaultError::MemoryBudgetExceeded {
-                    source_path: source.display().to_string(),
+                    source_path: display_source.display().to_string(),
                     worst_case_bytes,
                     budget_bytes: memory_budget_bytes,
                 });
@@ -5263,34 +5285,36 @@ fn parse_manifest_inner(bytes: &[u8], vault_dir: Option<&Path>) -> Result<(Metad
 /// Approximate the engine progress totals for `source`: regular files
 /// larger than the inline threshold, and their byte sum (the files the
 /// parallel compression pass reports on).
-fn scan_snapshot_totals(path: &Path, inline_threshold: u64) -> (u64, u64, u64) {
+fn scan_snapshot_totals(path: &Path, inline_threshold: u64) -> (u64, u64, u64, u64) {
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     };
     if meta.file_type().is_file() {
         let len = meta.len();
         return if len > inline_threshold {
-            (1, len, len)
+            (1, len, len, 1)
         } else {
-            (0, 0, len)
+            (0, 0, len, 1)
         };
     }
     if !meta.file_type().is_dir() {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut logical = 0u64;
+    let mut regular = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            let (child_files, child_bytes, child_logical) =
+            let (child_files, child_bytes, child_logical, child_regular) =
                 scan_snapshot_totals(&entry.path(), inline_threshold);
             files += child_files;
             bytes += child_bytes;
             logical += child_logical;
+            regular += child_regular;
         }
     }
-    (files, bytes, logical)
+    (files, bytes, logical, regular)
 }
 
 /// Unix milliseconds.

@@ -271,7 +271,7 @@ impl<'a> PreflightScanner<'a> {
             self.report.vault_free_bytes = available_free_space(vault_dir);
         }
         self.report.worst_case_memory_bytes =
-            snapshot_worst_case_memory_bytes(self.report.logical_bytes);
+            snapshot_worst_case_memory_bytes(self.report.logical_bytes, self.report.files);
         let budget = self.report.memory_budget_bytes;
         self.report.memory_budget_exceeded = self.report.worst_case_memory_bytes > budget;
         let (risk, memory_warning) = memory_risk(self.report.worst_case_memory_bytes, budget);
@@ -431,7 +431,7 @@ fn memory_risk(worst_case_bytes: u64, budget_bytes: u64) -> (&'static str, Optio
         (
             "high",
             Some(format!(
-                "worst-case snapshot memory {} exceeds the {} safe memory budget; backup will refuse this source — split into batches of at most {} logical bytes or raise --memory-budget",
+                "worst-case snapshot memory {} exceeds the {} safe memory budget for one snapshot; `limnium backup` will split this source into memory-bounded batches automatically (target {} logical bytes per batch) — raise --memory-budget to allow a larger single snapshot",
                 human_bytes(worst_case_bytes),
                 human_bytes(budget_bytes),
                 human_bytes(snapshot_safe_logical_bytes(budget_bytes)),
@@ -441,7 +441,7 @@ fn memory_risk(worst_case_bytes: u64, budget_bytes: u64) -> (&'static str, Optio
         (
             "extreme",
             Some(format!(
-                "worst-case snapshot memory {} far exceeds the {} safe memory budget; backup will refuse this source — split into batches of at most {} logical bytes or raise --memory-budget",
+                "worst-case snapshot memory {} far exceeds the {} safe memory budget for one snapshot; `limnium backup` will split this source into memory-bounded batches automatically (target {} logical bytes per batch) — raise --memory-budget to allow a larger single snapshot",
                 human_bytes(worst_case_bytes),
                 human_bytes(budget_bytes),
                 human_bytes(snapshot_safe_logical_bytes(budget_bytes)),
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(report.memory_risk, "high");
         assert_eq!(
             report.worst_case_memory_bytes,
-            1024 + 256 + 256 * 1024 * 1024
+            2 * 1024 + 8192 + crate::policy::SNAPSHOT_MEMORY_OVERHEAD_BYTES
         );
         assert_eq!(
             report.target_batch_bytes,
@@ -650,7 +650,7 @@ mod tests {
         assert!(report
             .warnings
             .iter()
-            .any(|warning| warning.contains("memory budget") && warning.contains("refuse")));
+            .any(|warning| warning.contains("memory budget") && warning.contains("automatically")));
         // A later explicit override shows up in the report too.
         let generous = PreflightOptions {
             memory_budget_bytes: Some(crate::policy::MAX_SNAPSHOT_MEMORY_BUDGET_BYTES),

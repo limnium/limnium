@@ -2082,23 +2082,37 @@ pub const MIN_SNAPSHOT_MEMORY_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum default budget derived from physical memory (8 GiB).
 pub const MAX_SNAPSHOT_MEMORY_BUDGET_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Worst-case memory retained by one snapshot write: the current engine
-/// write path keeps every new compressed slab in memory until the
-/// artifact is assembled. Incompressible output can slightly exceed the
-/// input size, so allow 25% expansion plus fixed working-set overhead.
+/// Worst-case memory retained by one engine snapshot write, measured
+/// from the engine's write path: chunk results and their compressed
+/// copies stay resident while the parallel walk finishes, then the
+/// complete set of compressed drops stays resident while the slabs are
+/// packed and the snapshot artifact is assembled. During assembly both
+/// the drops and the packed slab bytes are live at once, so the
+/// calibrated peak is twice the source logical bytes (incompressible
+/// media is stored nearly at size) plus per-file metadata overhead and
+/// a fixed working-set allowance. The pre-0.4 model used 1.25x and
+/// underestimated a 27 GiB source whose observed RSS exceeded 30 GiB.
+pub const SNAPSHOT_MEMORY_WORST_CASE_FACTOR: u64 = 2;
+/// Per-regular-file metadata allowance (pending file, inode, result,
+/// manifest bookkeeping) included in the worst-case model.
+pub const SNAPSHOT_MEMORY_PER_FILE_BYTES: u64 = 8 * 1024;
+
+/// Worst-case memory retained by one snapshot write of `logical_bytes`
+/// across `files` regular files: twice the logical size, plus per-file
+/// bookkeeping, plus fixed working-set overhead.
 #[must_use]
-pub fn snapshot_worst_case_memory_bytes(logical_bytes: u64) -> u64 {
+pub fn snapshot_worst_case_memory_bytes(logical_bytes: u64, files: u64) -> u64 {
     logical_bytes
-        .saturating_add(logical_bytes / 4)
+        .saturating_mul(SNAPSHOT_MEMORY_WORST_CASE_FACTOR)
+        .saturating_add(files.saturating_mul(SNAPSHOT_MEMORY_PER_FILE_BYTES))
         .saturating_add(SNAPSHOT_MEMORY_OVERHEAD_BYTES)
 }
 
-/// Largest source logical size whose worst-case snapshot memory stays
-/// within `budget_bytes`.
+/// Largest source logical size (with zero files) whose worst-case
+/// snapshot memory stays within `budget_bytes`.
 #[must_use]
 pub fn snapshot_safe_logical_bytes(budget_bytes: u64) -> u64 {
-    let usable = budget_bytes.saturating_sub(SNAPSHOT_MEMORY_OVERHEAD_BYTES);
-    usable.saturating_mul(4) / 5
+    budget_bytes.saturating_sub(SNAPSHOT_MEMORY_OVERHEAD_BYTES) / SNAPSHOT_MEMORY_WORST_CASE_FACTOR
 }
 
 /// Default memory budget for a single snapshot on this host: a quarter
@@ -3525,19 +3539,24 @@ mod tests {
     #[test]
     fn snapshot_memory_budget_bounds_and_inverse() {
         assert_eq!(
-            snapshot_worst_case_memory_bytes(0),
+            snapshot_worst_case_memory_bytes(0, 0),
             SNAPSHOT_MEMORY_OVERHEAD_BYTES
         );
         let logical = 4 * 1024 * 1024 * 1024u64;
-        let worst = snapshot_worst_case_memory_bytes(logical);
+        let files = 1_000u64;
+        let worst = snapshot_worst_case_memory_bytes(logical, files);
         assert_eq!(
             worst,
-            5 * 1024 * 1024 * 1024 + SNAPSHOT_MEMORY_OVERHEAD_BYTES
+            8 * 1024 * 1024 * 1024
+                + files * SNAPSHOT_MEMORY_PER_FILE_BYTES
+                + SNAPSHOT_MEMORY_OVERHEAD_BYTES
         );
         let budget = worst;
         let safe = snapshot_safe_logical_bytes(budget);
-        assert!(safe <= logical + logical / 25);
-        assert!(snapshot_worst_case_memory_bytes(safe) <= budget);
+        assert_eq!(safe, logical + files * SNAPSHOT_MEMORY_PER_FILE_BYTES / 2);
+        assert_eq!(snapshot_worst_case_memory_bytes(safe, 0), budget);
+        // Per-file metadata is additive and cannot be ignored.
+        assert!(snapshot_worst_case_memory_bytes(0, 1024) > snapshot_worst_case_memory_bytes(0, 0));
         assert_eq!(
             snapshot_safe_logical_bytes(SNAPSHOT_MEMORY_OVERHEAD_BYTES / 2),
             0

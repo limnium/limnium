@@ -4720,7 +4720,20 @@ fn run_source_snapshot_extra(
             windows_vss: windows_vss.clone(),
             ..SnapshotOptions::default()
         };
-        vault.snapshot_with_progress(&source.path, &source.tag, &opts, on_progress)
+        let batch_options = limnium_core::BatchBackupOptions {
+            exclusions: exclusions.clone(),
+            ..limnium_core::BatchBackupOptions::default()
+        };
+        let outcome = limnium_core::run_backup_with_bounds(
+            vault,
+            &source.path,
+            &source.tag,
+            &opts,
+            &batch_options,
+            on_progress,
+            &mut |_| {},
+        )?;
+        Ok(outcome.entry)
     })
 }
 
