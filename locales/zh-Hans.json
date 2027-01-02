@@ -273,6 +273,7 @@
     "cli.cmd.plugin.about": "插件/钩子 SDK：校验清单、列出插件并通过 JSON-RPC 调用插件 (#305)",
     "cli.cmd.admin.about": "企业管理和 MSP 多租户控制平面 (#303)：SSO/SCIM、RBAC、审计、审批/紧急访问、SIEM/ITSM、租户、计量计费、OpenAPI 和管理 REST API 服务器",
     "cli.cmd.authz.about": "权限检查与模拟（`authz check` / `authz simulate`）",
-    "cli.cmd.classify.about": "在设备上运行的 DSPM 敏感数据分类（#299）：将快照/来源扫描到加密且已脱敏的清单中，查看状态，生成可复现的报告，或对文本进行脱敏"
+    "cli.cmd.classify.about": "在设备上运行的 DSPM 敏感数据分类（#299）：将快照/来源扫描到加密且已脱敏的清单中，查看状态，生成可复现的报告，或对文本进行脱敏",
+    "cli.cmd.migrate.about": "新 Mac 迁移规划与验证器：无冗余恢复清单和机密文件检查表 (#342)"
   }
 }

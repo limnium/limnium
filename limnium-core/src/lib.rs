@@ -64,6 +64,7 @@ pub mod libraries;
 pub mod locator;
 mod lock;
 mod matroska;
+pub mod migrate;
 pub mod mobile_backup;
 mod multihost;
 pub mod nbd;
@@ -273,6 +274,12 @@ pub use locator::{
     HttpRangeLocator, LocalFileLocator, LocateError, LocatorRegistry, LocatorSlabSource,
     LocatorStatsSnapshot, MockDeepArchiveLocator, MockDeepArchiveStats, RestoreJobState,
     RestoreJournal, RestoreJournalEntry, TieredLocator,
+};
+pub use migrate::{
+    plan_migration, verify_migration_plan, MigrationChecklists, MigrationExclusions, MigrationPlan,
+    MigrationPlanEntry, MigrationPlanOptions, MigrationSource, MigrationVerifyMismatch,
+    MigrationVerifyOptions, MigrationVerifyReport, DEFAULT_MIGRATION_MAX_ENTRIES,
+    MIGRATION_PLAN_VERSION,
 };
 pub use mobile_backup::{
     import_ios_backup, inspect_ios_backup, IosBackupInfo, IosImportOptions, IosImportReport,

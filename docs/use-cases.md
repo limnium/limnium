@@ -30,6 +30,8 @@ that drive it; commands marked **planned** are not in the CLI yet.
 
 | U16 | Portable vault-on-stick kit — restore on any machine | [portable kit #332](https://github.com/limnium/limnium/issues/332) | **Available.** `limnium --vault ~/.limnium/vault portable create --out /Volumes/STICK` (or `--airgap-ref <EXPORT_SET>` and repeatable `--platform LABEL=DIR`); `limnium portable verify --dir /Volumes/STICK`. Includes restore scripts, static `index.html`, `SHA256SUMS`, and loopback-only read-only server launchers; no keys or secrets. See [portable.md](portable.md). |
 
+| U17 | Fresh-machine migration without cruft — reviewable restore plan, secret checklist, verifiable target | [migration planner #342](https://github.com/limnium/limnium/issues/342) | **Available.** `limnium --vault ~/.limnium/vault migrate plan --snapshot 1 --out plan.json --json`; `limnium migrate verify --plan plan.json --target /Users/<new> --hash-sample 16 --json`. Separates restore data, secret files, cache/library exclusions, native app-managed data and checklists. See [fresh-machine-migration.md](fresh-machine-migration.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):

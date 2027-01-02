@@ -885,6 +885,7 @@ pub mod keys {
         "db",
         "costs",
         "consolidate",
+        "migrate",
         "copy",
         "space",
         "reclaim",

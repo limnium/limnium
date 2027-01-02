@@ -273,6 +273,7 @@
     "cli.cmd.plugin.about": "外掛/鉤子 SDK：驗證清單、列出外掛並透過 JSON-RPC 呼叫外掛 (#305)",
     "cli.cmd.admin.about": "企業管理與 MSP 多租戶控制平面 (#303)：SSO/SCIM、RBAC、稽核、審批/緊急存取、SIEM/ITSM、租戶、計量計費、OpenAPI 與管理 REST API 伺服器",
     "cli.cmd.authz.about": "權限檢查與模擬（`authz check` / `authz simulate`）",
-    "cli.cmd.classify.about": "在裝置上執行的 DSPM 敏感資料分類（#299）：將快照/來源掃描到加密且已遮蔽的清單中，檢視狀態，產生可重現的報告，或對文字進行遮蔽"
+    "cli.cmd.classify.about": "在裝置上執行的 DSPM 敏感資料分類（#299）：將快照/來源掃描到加密且已遮蔽的清單中，檢視狀態，產生可重現的報告，或對文字進行遮蔽",
+    "cli.cmd.migrate.about": "新 Mac 遷移規劃與驗證器：無冗餘復原清單與機密檔案檢查表 (#342)"
   }
 }

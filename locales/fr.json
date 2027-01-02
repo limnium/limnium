@@ -273,6 +273,7 @@
     "cli.cmd.plugin.about": "SDK de plugins et hooks : valider les manifestes, lister les plugins et les invoquer en JSON-RPC (#305)",
     "cli.cmd.admin.about": "Administration d'entreprise et plan de contrôle multi-tenant MSP (#303) : SSO/SCIM, RBAC, audit, approbations/break-glass, SIEM/ITSM, locataires, facturation et serveur d'API REST d'administration",
     "cli.cmd.authz.about": "Vérification et simulation des permissions (`authz check` / `authz simulate`)",
-    "cli.cmd.classify.about": "Classification DSPM sur l'appareil des données sensibles (#299) : analyser les instantanés/sources dans un inventaire chiffré et expurgé, consulter l'état, produire un rapport reproductible ou expurger du texte"
+    "cli.cmd.classify.about": "Classification DSPM sur l'appareil des données sensibles (#299) : analyser les instantanés/sources dans un inventaire chiffré et expurgé, consulter l'état, produire un rapport reproductible ou expurger du texte",
+    "cli.cmd.migrate.about": "Planificateur et vérificateur de migration vers un nouveau Mac : manifeste de restauration sans déchet et liste des fichiers secrets (#342)"
   }
 }

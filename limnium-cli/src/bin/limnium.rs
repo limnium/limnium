@@ -123,6 +123,43 @@ enum ConsolidateAction {
 }
 
 #[derive(Clone, Subcommand)]
+enum MigrateAction {
+    /// Write a reviewable fresh-machine migration plan: restore allowlist,
+    /// excluded cruft, separate secrets list, native-data warnings and checklists.
+    Plan {
+        /// Snapshot sequence(s) to plan from (repeatable; default: all snapshots).
+        #[arg(long = "snapshot")]
+        snapshots: Vec<u64>,
+        /// Extra path prefix to restore even if it matches a default
+        /// cache/build/library exclusion (repeatable).
+        #[arg(long = "include")]
+        include: Vec<String>,
+        /// Explicit path prefix to exclude before defaults (repeatable).
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Write the plan JSON (pretty) to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify a target directory against a saved migration plan (kind, size,
+    /// symlink target, and sampled/full SHA-256 of regular files).
+    Verify {
+        /// Path to a migration plan JSON file written by `migrate plan`.
+        #[arg(long)]
+        plan: PathBuf,
+        /// Target directory to verify (usually the new home or a staging folder).
+        #[arg(long)]
+        target: PathBuf,
+        /// Number of regular files to SHA-256 spot-check evenly across the plan.
+        #[arg(long = "hash-sample", default_value_t = 8)]
+        hash_sample: usize,
+        /// SHA-256 every regular file in the plan (slow for large trees).
+        #[arg(long = "full-hash")]
+        full_hash: bool,
+    },
+}
+
+#[derive(Clone, Subcommand)]
 enum ParityAction {
     /// Create Reed-Solomon `.ec` parity sidecars for every slab.
     Create {
@@ -4639,6 +4676,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ConsolidateAction,
     },
+    /// Fresh-machine migration planner and verifier: no-cruft restore manifest and secret-file checklist (#342).
+    Migrate {
+        #[command(subcommand)]
+        action: MigrateAction,
+    },
     /// Copy selected snapshots from one vault into another (cross-vault replication, #245).
     Copy {
         /// Source vault directory.
@@ -5840,6 +5882,8 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("status").and_then(serde_json::Value::as_str) == Some("failed"))
         || (cmd_kind == "ai-organize-undo"
             && value.get("status").and_then(serde_json::Value::as_str) == Some("conflict"))
+        || (cmd_kind == "migrate-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "sync"
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "workload-verify"
@@ -8826,6 +8870,7 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Db { action } => db_cmd(vault_dir, action, identity),
         Cmd::Costs => costs_cmd(vault_dir, identity),
         Cmd::Consolidate { action } => consolidate_cmd(vault_dir, action, identity),
+        Cmd::Migrate { action } => migrate_cmd(vault_dir, action, identity),
         Cmd::Copy {
             from_vault,
             to,
@@ -17661,6 +17706,64 @@ fn diagnostics_cmd(
     Ok(value)
 }
 
+fn migrate_cmd(vault_dir: &Path, action: MigrateAction, identity: Option<&Path>) -> CmdResult {
+    match action {
+        MigrateAction::Plan {
+            snapshots,
+            include,
+            exclude,
+            out,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let options = limnium_core::MigrationPlanOptions {
+                snapshot_seqs: snapshots,
+                include_paths: include,
+                exclude_paths: exclude,
+                ..limnium_core::MigrationPlanOptions::default()
+            };
+            let plan = limnium_core::plan_migration(vault, &options)?;
+            let mut value = serde_json::to_value(&plan)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+            if let Some(path) = &out {
+                let text = serde_json::to_string_pretty(&plan)
+                    .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))?;
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(path, text)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "plan_path".to_string(),
+                        serde_json::json!(path.to_string_lossy()),
+                    );
+                }
+            }
+            Ok(value)
+        }),
+        MigrateAction::Verify {
+            plan,
+            target,
+            hash_sample,
+            full_hash,
+        } => with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let text = std::fs::read_to_string(&plan)?;
+            let parsed: limnium_core::MigrationPlan = serde_json::from_str(&text).map_err(|e| {
+                limnium_core::VaultError::InvalidInput(format!("migration plan: {e}"))
+            })?;
+            let options = limnium_core::MigrationVerifyOptions {
+                hash_sample,
+                full_hash,
+            };
+            let report = limnium_core::verify_migration_plan(vault, &parsed, &target, &options)?;
+            serde_json::to_value(report)
+                .map_err(|e| limnium_core::VaultError::Corrupt(e.to_string()))
+        }),
+    }
+}
+
 fn consolidate_cmd(
     vault_dir: &Path,
     action: ConsolidateAction,
@@ -17794,6 +17897,71 @@ fn print_copy(value: &serde_json::Value) {
             conflict["subject"].as_str().unwrap_or("?"),
             conflict["message"].as_str().unwrap_or("?"),
         );
+    }
+}
+
+fn print_migrate(cmd: &str, value: &serde_json::Value) {
+    if cmd == "migrate-verify" {
+        let ok = value["ok"].as_bool().unwrap_or(false);
+        println!(
+            "migration verify: {} · {} entries checked · {} file(s), {} dir(s), {} symlink(s) ok · {} hashed",
+            if ok { "OK" } else { "FAILED" },
+            value["entries_checked"].as_u64().unwrap_or(0),
+            value["files_ok"].as_u64().unwrap_or(0),
+            value["directories_ok"].as_u64().unwrap_or(0),
+            value["symlinks_ok"].as_u64().unwrap_or(0),
+            value["hashed_files"].as_u64().unwrap_or(0),
+        );
+        if let Some(missing) = value["missing"].as_array() {
+            for path in missing {
+                println!("  missing: {}", path.as_str().unwrap_or("?"));
+            }
+        }
+        if let Some(mismatches) = value["mismatches"].as_array() {
+            for mismatch in mismatches {
+                println!(
+                    "  mismatch: {} · expected {} · actual {}",
+                    mismatch["path"].as_str().unwrap_or("?"),
+                    mismatch["expected"].as_str().unwrap_or("?"),
+                    mismatch["actual"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+        let secrets = value["secrets_present"].as_array().map_or(0, Vec::len);
+        if secrets > 0 {
+            println!("  secrets present in target: {secrets} (review manually)");
+        }
+        return;
+    }
+    println!(
+        "migration plan: {} snapshot(s) · {} restore entries · {} secret file(s) · {} excluded entries",
+        value["sources"].as_array().map_or(0, Vec::len),
+        value["restore"].as_array().map_or(0, Vec::len),
+        value["secrets"].as_array().map_or(0, Vec::len),
+        value["exclusions"]["entries"].as_u64().unwrap_or(0),
+    );
+    if let Some(path) = value["plan_path"].as_str() {
+        println!("  written: {path}");
+    }
+    if let Some(native) = value["exclusions"]["native_data"].as_array() {
+        for path in native {
+            println!("  native data: {}", path.as_str().unwrap_or("?"));
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            println!("  warning: {}", warning.as_str().unwrap_or("?"));
+        }
+    }
+    if let Some(checklists) = value["checklists"].as_object() {
+        for (name, items) in checklists {
+            if let Some(items) = items.as_array() {
+                println!("  {name} checklist:");
+                for item in items {
+                    println!("    - {}", item.as_str().unwrap_or("?"));
+                }
+            }
+        }
     }
 }
 
@@ -19412,6 +19580,7 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
         "copy" => print_copy(value),
+        "migrate-plan" | "migrate-verify" => print_migrate(cmd, value),
         "recovery" => print_recovery(value),
         "target" => print_target(value),
         "setup" => print_setup(value),
@@ -26399,6 +26568,10 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Db { .. } => "db",
         Cmd::Costs => "costs",
         Cmd::Consolidate { .. } => "consolidate",
+        Cmd::Migrate { action } => match action {
+            MigrateAction::Plan { .. } => "migrate-plan",
+            MigrateAction::Verify { .. } => "migrate-verify",
+        },
         Cmd::Copy { .. } => "copy",
         Cmd::Space { action } => match action {
             SpaceAction::Scan { .. } => "space-scan",

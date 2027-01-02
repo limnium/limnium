@@ -273,6 +273,7 @@
     "cli.cmd.plugin.about": "플러그인/훅 SDK: 매니페스트 검증, 플러그인 목록, JSON-RPC로 플러그인 호출 (#305)",
     "cli.cmd.admin.about": "엔터프라이즈 관리 및 MSP 멀티테넌트 제어 플레인 (#303): SSO/SCIM, RBAC, 감사, 승인/브레이크 글래스, SIEM/ITSM, 테넌트, 과금, 관리 REST API 서버",
     "cli.cmd.authz.about": "권한 확인 및 시뮬레이션 (`authz check` / `authz simulate`)",
-    "cli.cmd.classify.about": "온디바이스 DSPM 민감 데이터 분류(#299): 스냅샷/소스를 암호화되고 수정된 인벤토리로 스캔하고, 상태를 확인하고, 재현 가능한 보고서를 생성하거나 텍스트를 수정합니다"
+    "cli.cmd.classify.about": "온디바이스 DSPM 민감 데이터 분류(#299): 스냅샷/소스를 암호화되고 수정된 인벤토리로 스캔하고, 상태를 확인하고, 재현 가능한 보고서를 생성하거나 텍스트를 수정합니다",
+    "cli.cmd.migrate.about": "새 Mac 마이그레이션 계획 및 검증기: 불필요한 데이터를 제외한 복원 매니페스트와 비밀 파일 체크리스트 (#342)"
   }
 }
