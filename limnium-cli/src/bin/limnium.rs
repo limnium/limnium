@@ -19980,7 +19980,7 @@ fn print_ingest(value: &serde_json::Value) {
         println!(
             "  some files failed: keep the card unchanged and review the report before ejecting"
         );
-    } else if value["files_copied"].as_u64().unwrap_or(0) > 0 {
+    } else if value["files_scanned"].as_u64().unwrap_or(0) > 0 {
         println!("  safe to eject the card using your operating system's eject control once you no longer need it");
     }
 }

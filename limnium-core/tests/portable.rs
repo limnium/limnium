@@ -604,7 +604,7 @@ fn portable_tamper_detection_and_non_empty_safety() {
     let refreshed = create_portable(&PortableOptions {
         out: non_empty.clone(),
         force: true,
-        ..options
+        ..options.clone()
     })
     .expect("refresh kit");
     assert_eq!(
@@ -619,6 +619,26 @@ fn portable_tamper_detection_and_non_empty_safety() {
         refreshed.manifest.vault.as_ref().map(|v| v.files),
         Some(original_vault_files(&non_empty))
     );
+    // A non-kit directory that happens to contain SHA256SUMS must never
+    // have its files deleted by --force cleanup.
+    let sums_dir = work.path.join("sums-dir");
+    write(&sums_dir.join("important.txt"), b"do not delete");
+    write(
+        &sums_dir.join(PORTABLE_CHECKSUMS_FILE),
+        format!("{}  important.txt\n", "0".repeat(64)).as_bytes(),
+    );
+    create_portable(&PortableOptions {
+        out: sums_dir.clone(),
+        force: true,
+        ..options.clone()
+    })
+    .expect("forced create into sum-dir");
+    assert_eq!(
+        fs::read(sums_dir.join("important.txt")).expect("important preserved"),
+        b"do not delete",
+        "unrelated file listed in a foreign SHA256SUMS must not be deleted"
+    );
+
     // A kit nested inside the vault or air-gap set is rejected.
     let overlap = create_portable(&PortableOptions {
         out: vault_dir.join("nested-kit"),

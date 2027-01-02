@@ -948,8 +948,15 @@ scripts/serve-readonly.ps1 -Port 7878</pre>
 }
 
 fn remove_previous_kit(out: &Path) -> Result<()> {
+    // Only a recognizable previous portable kit is cleaned up; a random
+    // SHA256SUMS in an unrelated directory must never drive deletions.
+    let manifest_path = out.join(PORTABLE_MANIFEST_FILE);
+    let previous_is_kit = fs::read(&manifest_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<PortableManifest>(&bytes).ok())
+        .is_some_and(|manifest| manifest.version == PORTABLE_VERSION);
     let sums_path = out.join(PORTABLE_CHECKSUMS_FILE);
-    if !sums_path.is_file() {
+    if !previous_is_kit || !sums_path.is_file() {
         // Not an obvious previous kit: never delete unrelated files.
         return Ok(());
     }
@@ -1117,6 +1124,16 @@ pub fn create_portable(options: &PortableOptions) -> Result<PortableCreateReport
     }
     if let Some(set_dir) = &options.airgap_set {
         load_airgap_manifest(set_dir)?;
+    }
+    if let Some(vault_dir) = &options.vault_dir {
+        if !vault_dir.join("catalog.json").is_file() {
+            return Err(VaultError::NotAVault(format!(
+                "{} (portable kits need a vault with catalog.json)",
+                path_display(vault_dir)
+            )));
+        }
+        // Fail fast if the vault is locked/unreadable before touching `out`.
+        drop(Vault::open(vault_dir)?);
     }
 
     if let Ok(meta) = options.out.symlink_metadata() {
