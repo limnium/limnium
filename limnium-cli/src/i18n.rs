@@ -920,6 +920,8 @@ pub mod keys {
         "compliance",
         "custody",
         "legacy",
+        "ingest",
+        "portable",
         "residency",
         "dsr",
         "device",

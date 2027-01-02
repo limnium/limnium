@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "Подписанный якорь каталога: показать, подписать или проверить заголовок каталога (обнаружение отката для `catalog.json`)",
     "cli.cmd.compliance.about": "Подписанный отчёт о соответствии: собирает свидетельства хранения, целостности, удержаний и RPO, подписывает и проверяет его, отмечая отклонения (#210)",
     "cli.cmd.custody.about": "Материалы дела с цепочкой хранения (#328): создавать, подписывать и проверять отчёты о снимках и выдавать привязанные к делу доказательства выборочного раскрытия",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "Пороговые наборы для наследования и экстренного доступа (#329): собрать пакет восстановления с M-из-N долями ключа и защитными мерами и проверить набор. Доли никогда не выводятся в отчётах",
     "cli.cmd.device.about": "Резервное копирование устройств iPhone/iPad: проверка или импорт локальной копии; проверка снимков устройства (#94)",
     "cli.cmd.disk.about": "Резервное копирование блочных устройств и образов дисков виртуальных машин: снимки образов raw или qcow2, восстановление и экспорт (#251)",

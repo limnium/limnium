@@ -1761,6 +1761,7 @@ fn handle_ai_test_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Rep
 struct PreparedAiAsk {
     config: limnium_core::ai::AiConfig,
     context: limnium_core::ai::AskContext,
+    policy: limnium_core::ai::AskVaultToolPolicy,
 }
 
 fn prepare_ai_ask(
@@ -1791,7 +1792,22 @@ fn prepare_ai_ask(
             .map_err(|error| Reply::err(error.to_string()))?;
         context.space = Some(limnium_core::ai::ask_space_context(&scan));
     }
-    Ok(PreparedAiAsk { config, context })
+    let policy = shared.lock().map_or_else(
+        |_| limnium_core::ai::AskVaultToolPolicy::default(),
+        |state| {
+            let rules = &state.config.exclusions;
+            limnium_core::ai::AskVaultToolPolicy {
+                exclude: rules.patterns.clone(),
+                min_size: rules.min_size,
+                max_size: rules.max_size,
+            }
+        },
+    );
+    Ok(PreparedAiAsk {
+        config,
+        context,
+        policy,
+    })
 }
 
 fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Reply {
@@ -1807,22 +1823,36 @@ fn handle_ai_ask_request(shared: &Arc<Mutex<Shared>>, request: &Request) -> Repl
     else {
         return Reply::err("internal: not an ai ask request");
     };
-    let PreparedAiAsk { config, context } =
-        match prepare_ai_ask(shared, *include_vault, path.as_deref()) {
-            Ok(prepared) => prepared,
-            Err(reply) => return reply,
-        };
+    let PreparedAiAsk {
+        config,
+        context,
+        policy,
+    } = match prepare_ai_ask(shared, *include_vault, path.as_deref()) {
+        Ok(prepared) => prepared,
+        Err(reply) => return reply,
+    };
     let options = limnium_core::ai::AskOptions {
         history: history.clone(),
         tools: *tools,
         stream: *stream,
     };
-    match limnium_core::ai::answer_question_with_options(
+    let mut backend = |name: &str, raw_args: &str| -> std::result::Result<String, String> {
+        with_vault(shared, |vault| {
+            limnium_core::ai::execute_ask_vault_tool_with_policy(vault, name, raw_args, &policy)
+        })
+        .map_err(|reply| {
+            reply
+                .error
+                .unwrap_or_else(|| "vault unavailable".to_string())
+        })
+    };
+    match limnium_core::ai::answer_question_with_options_and_backend(
         &config,
         question,
         &context,
         &options,
         *dry_run,
+        Some(&mut backend),
         &mut |_| {},
     ) {
         Ok(report) => match serde_json::to_value(&report) {
@@ -1880,13 +1910,25 @@ fn handle_ai_ask_streaming<S: std::io::Write>(
         tools,
         stream: true,
     };
+    let policy = prepared.policy.clone();
+    let mut backend = |name: &str, raw_args: &str| -> std::result::Result<String, String> {
+        with_vault(shared, |vault| {
+            limnium_core::ai::execute_ask_vault_tool_with_policy(vault, name, raw_args, &policy)
+        })
+        .map_err(|reply| {
+            reply
+                .error
+                .unwrap_or_else(|| "vault unavailable".to_string())
+        })
+    };
     let mut write_error: Option<std::io::Error> = None;
-    let outcome = limnium_core::ai::answer_question_with_options(
+    let outcome = limnium_core::ai::answer_question_with_options_and_backend(
         &prepared.config,
         question,
         &prepared.context,
         &options,
         dry_run,
+        Some(&mut backend),
         &mut |delta| {
             if write_error.is_some() || delta.is_empty() {
                 return;
@@ -7276,6 +7318,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ai_ask_over_ipc_passes_history_and_tools_to_the_model() {
         let dir = temp_dir("ai-ask-history-tools-ipc");
         let vault_dir = dir.join("vault");
@@ -7349,7 +7392,25 @@ mod tests {
         assert_eq!(value["answer"], "tools answer");
         let bodies = mock.bodies();
         let last = bodies.last().expect("last request");
-        assert_eq!(last["tools"].as_array().map(Vec::len), Some(4));
+        let tool_names: Vec<&str> = last["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(tool_names.len(), 8, "{tool_names:?}");
+        for expected in [
+            "find_snapshots",
+            "search_files",
+            "file_versions",
+            "snapshot_diff",
+            "restore_preview",
+        ] {
+            assert!(
+                tool_names.contains(&expected),
+                "{expected} in {tool_names:?}"
+            );
+        }
 
         // Dry run with tools previews the schema and sends nothing.
         let before = mock.request_count();
@@ -7558,7 +7619,7 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         for body in &bodies {
             assert_eq!(body["stream"], true);
-            assert_eq!(body["tools"].as_array().map(Vec::len), Some(4));
+            assert_eq!(body["tools"].as_array().map(Vec::len), Some(8));
         }
 
         drop(shared);

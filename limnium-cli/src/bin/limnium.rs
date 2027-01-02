@@ -3900,6 +3900,40 @@ enum ConfigAction {
     VerifyAudit,
 }
 
+#[derive(Clone, Debug, Subcommand)]
+enum PortableAction {
+    /// Create a portable kit directory (refuses a non-empty destination
+    /// without --force; never deletes unrelated files)
+    Create {
+        /// Destination USB mount or kit directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Directory holding limnium/limniumd for the current platform
+        /// (default: the running executable's directory).
+        #[arg(long = "bin-dir")]
+        bin_dir: Option<PathBuf>,
+        /// Target platform as LABEL=DIR (repeatable; default: current
+        /// platform). Use limnium.exe/limniumd.exe names for Windows targets.
+        #[arg(long = "platform")]
+        platforms: Vec<String>,
+        /// Reference an air-gap export set directory instead of copying
+        /// the vault (embeds airgap-reference.json).
+        #[arg(long = "airgap-ref")]
+        airgap_ref: Option<PathBuf>,
+        /// Refresh a previous kit or allow a non-empty destination (never
+        /// deletes unrelated files).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify a portable kit (checksums, layout, scripts, binaries,
+    /// vault/export consistency)
+    Verify {
+        /// Kit directory (USB mount root).
+        #[arg(long)]
+        dir: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
@@ -5038,6 +5072,46 @@ enum Cmd {
         #[command(subcommand)]
         action: LegacyAction,
     },
+    /// Verified camera-card and removable-media ingest (#331): copy
+    /// files into a dated library layout with hashing and read-back
+    /// verification, skip symlinks and special files, record exact and
+    /// optional near duplicates, and optionally snapshot the library
+    /// into the vault. Never modifies the source or ejects media
+    Ingest {
+        /// Source camera-card mount or directory to ingest.
+        #[arg(long)]
+        source: PathBuf,
+        /// Destination library directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// Fixed date folder (YYYY-MM-DD); default: each file's mtime UTC date.
+        #[arg(long)]
+        date: Option<String>,
+        /// Run the bounded duplicates engine over the destination to summarize
+        /// near/perceptual clusters touching ingested files.
+        #[arg(long = "near-duplicates")]
+        near_duplicates: bool,
+        /// Skip indexing existing destination files for exact-duplicate detection.
+        #[arg(long = "no-dedupe")]
+        no_dedupe: bool,
+        /// Snapshot the destination library into the vault after ingest (also
+        /// implied when `--vault` is passed explicitly).
+        #[arg(long)]
+        snapshot: bool,
+        /// Skip the vault snapshot even when `--vault` was passed explicitly.
+        #[arg(long = "no-snapshot", conflicts_with = "snapshot")]
+        no_snapshot: bool,
+        /// Snapshot tag when snapshotting into the vault (default: ingest).
+        #[arg(long, default_value = "ingest")]
+        tag: String,
+    },
+    /// Self-contained portable vault-on-stick kit (#332): package
+    /// binaries, a vault copy or air-gap export reference, restore
+    /// scripts, SHA256SUMS and a static index.html, and verify a kit
+    Portable {
+        #[command(subcommand)]
+        action: PortableAction,
+    },
     /// Data residency and sovereignty policy: apply, show, check,
     /// report, verify (#295).
     Residency {
@@ -5751,6 +5825,14 @@ fn value_failed(cmd_kind: &str, value: &serde_json::Value) -> bool {
             && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
         || (cmd_kind == "agent-rewind"
             && value.get("verified").and_then(serde_json::Value::as_bool) == Some(false))
+        || (cmd_kind == "ingest"
+            && value
+                .get("files_failed")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0)
+        || (cmd_kind == "portable-verify"
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
 }
 
 fn error_text_for(key: &'static str, args: &[(&str, &str)]) -> String {
@@ -5822,6 +5904,40 @@ fn run_cli() -> ExitCode {
     let vault_dir = cli.vault.clone().unwrap_or_else(default_vault_dir);
     let json = cli.json;
     let identity = cli.identity.clone();
+
+    // `ingest` copies into a plain library directory and only touches the
+    // vault when snapshotting is requested (`--snapshot` or an explicit
+    // `--vault`/`$LIMNIUM_VAULT`). Check the explicit flag before clap's
+    // default vault path hides the distinction.
+    if let Cmd::Ingest {
+        source,
+        to,
+        date,
+        near_duplicates,
+        no_dedupe,
+        snapshot,
+        no_snapshot,
+        tag,
+    } = &cli.cmd
+    {
+        let vault_given = cli.vault.is_some() || std::env::var_os("LIMNIUM_VAULT").is_some();
+        let into_vault = *snapshot || (vault_given && !*no_snapshot);
+        return finish_cmd_result(
+            ingest_cmd(
+                &vault_dir,
+                identity.as_deref(),
+                source,
+                to,
+                date.as_deref(),
+                *near_duplicates,
+                *no_dedupe,
+                into_vault,
+                tag,
+            ),
+            json,
+            "ingest",
+        );
+    }
 
     // `cat` writes raw bytes to stdout: bypass the JSON/human printers.
     if let Cmd::Cat { snapshot, path } = &cli.cmd {
@@ -8916,6 +9032,27 @@ fn run_direct(vault_dir: &Path, json: bool, identity: Option<&Path>, cmd: Cmd) -
         Cmd::Compliance { action } => compliance_cmd(vault_dir, &action),
         Cmd::Custody { action } => custody_cmd(vault_dir, identity, &action),
         Cmd::Legacy { action } => legacy_cmd(vault_dir, identity, &action),
+        Cmd::Ingest {
+            source,
+            to,
+            date,
+            near_duplicates,
+            no_dedupe,
+            snapshot,
+            tag,
+            ..
+        } => ingest_cmd(
+            vault_dir,
+            identity,
+            &source,
+            &to,
+            date.as_deref(),
+            near_duplicates,
+            no_dedupe,
+            snapshot,
+            &tag,
+        ),
+        Cmd::Portable { action } => portable_cmd(vault_dir, &action),
         Cmd::Residency { action } => residency_cmd(vault_dir, &action),
         Cmd::Dsr { action } => dsr_cmd(vault_dir, identity, &action),
         Cmd::Device { action } => device_cmd(vault_dir, identity, &action),
@@ -18431,6 +18568,20 @@ fn build_ask_context(
     Ok(context)
 }
 
+/// Daemon-configured exclusions applied to the read-only vault-backed
+/// AI tools (`search_files`) so assistant searches honor the same policy
+/// as the governed MCP server.
+fn ai_vault_tool_policy(vault_dir: &Path) -> limnium_core::ai::AskVaultToolPolicy {
+    match DaemonConfig::load(vault_dir) {
+        Ok(config) => limnium_core::ai::AskVaultToolPolicy {
+            exclude: config.exclusions.patterns.clone(),
+            min_size: config.exclusions.min_size,
+            max_size: config.exclusions.max_size,
+        },
+        Err(_) => limnium_core::ai::AskVaultToolPolicy::default(),
+    }
+}
+
 fn load_ai_history_file(path: &Path) -> Result<Vec<limnium_core::ai::AskHistoryTurn>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read --history-file {}: {error}", path.display()))?;
@@ -18554,12 +18705,19 @@ fn ai_ask_cmd(
         stream: options.stream,
     };
     let mut printer = StreamPrinter::new(json, options.stream && !options.dry_run);
-    let result = limnium_core::ai::answer_question_with_options(
+    let policy = ai_vault_tool_policy(vault_dir);
+    let mut vault_backend = |name: &str, raw_args: &str| -> Result<String, String> {
+        let mut vault = Vault::open(vault_dir).map_err(|error| error.to_string())?;
+        unlock_vault(&mut vault, identity).map_err(|error| error.to_string())?;
+        limnium_core::ai::execute_ask_vault_tool_with_policy(&mut vault, name, raw_args, &policy)
+    };
+    let result = limnium_core::ai::answer_question_with_options_and_backend(
         &config,
         &options.question,
         &context,
         &ask_options,
         options.dry_run,
+        Some(&mut vault_backend),
         &mut |delta| printer.emit(delta),
     );
     printer.finish();
@@ -18646,12 +18804,21 @@ fn run_ai_chat(
         };
         let outcome: Result<serde_json::Value, String> = if let Some((config, context)) = &direct {
             let mut printer = StreamPrinter::new(json, chat.stream && !chat.dry_run);
-            let result = limnium_core::ai::answer_question_with_options(
+            let policy = ai_vault_tool_policy(vault_dir);
+            let mut vault_backend = |name: &str, raw_args: &str| -> Result<String, String> {
+                let mut vault = Vault::open(vault_dir).map_err(|error| error.to_string())?;
+                unlock_vault(&mut vault, identity).map_err(|error| error.to_string())?;
+                limnium_core::ai::execute_ask_vault_tool_with_policy(
+                    &mut vault, name, raw_args, &policy,
+                )
+            };
+            let result = limnium_core::ai::answer_question_with_options_and_backend(
                 config,
                 question,
                 context,
                 &ask_options,
                 chat.dry_run,
+                Some(&mut vault_backend),
                 &mut |delta| printer.emit(delta),
             );
             printer.finish();
@@ -18915,6 +19082,7 @@ fn default_vault_dir() -> PathBuf {
     config::default_vault_dir()
 }
 
+#[allow(clippy::too_many_lines)]
 fn print_human(cmd: &str, value: &serde_json::Value) {
     match cmd {
         "init" => {
@@ -18971,6 +19139,8 @@ fn print_human(cmd: &str, value: &serde_json::Value) {
             print_custody(cmd, value);
         }
         "legacy-create" | "legacy-verify" => print_legacy(cmd, value),
+        "ingest" => print_ingest(value),
+        "portable-create" | "portable-verify" => print_portable(cmd, value),
         "status" => print_status(value),
         "providers" => print_providers(value),
         "costs" => print_vault_costs(value),
@@ -19691,6 +19861,128 @@ fn print_setup(value: &serde_json::Value) {
         "  health notifications: {} webhook(s)",
         value["notifications"]["webhooks"]
     );
+}
+
+fn print_portable(cmd: &str, value: &serde_json::Value) {
+    if cmd == "portable-verify" {
+        println!(
+            "portable verify: {} · {} file(s) checked · {} · {} platform(s) · binaries {} · scripts {} · vault {} · airgap {}",
+            if value["ok"].as_bool().unwrap_or(false) {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            value["files_checked"].as_u64().unwrap_or(0),
+            fmt_bytes(value["bytes_checked"].as_u64().unwrap_or(0)),
+            value["platforms"].as_u64().unwrap_or(0),
+            if value["binaries_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["scripts_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["vault_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+            if value["airgap_ok"].as_bool().unwrap_or(false) { "ok" } else { "FAIL" },
+        );
+        for warning in value["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            println!("  warning: {warning}");
+        }
+        for error in value["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+        {
+            println!("  error: {error}");
+        }
+    } else {
+        let manifest = &value["manifest"];
+        let vault = if manifest["vault"].is_object() {
+            "vault copy"
+        } else if manifest["airgap_reference"].is_object() {
+            "air-gap reference"
+        } else {
+            "no vault"
+        };
+        println!(
+            "portable kit: {} · {} platform(s) · {} · {} file(s) · {}",
+            value["out"].as_str().unwrap_or("?"),
+            manifest["platforms"].as_array().map_or(0, Vec::len),
+            vault,
+            value["files_listed"].as_u64().unwrap_or(0),
+            fmt_bytes(value["bytes_listed"].as_u64().unwrap_or(0)),
+        );
+        for platform in manifest["platforms"].as_array().into_iter().flatten() {
+            println!(
+                "  platform {}: {}",
+                platform["label"].as_str().unwrap_or("?"),
+                platform["binaries"].as_array().map_or(0, Vec::len),
+            );
+        }
+        println!(
+            "  verify with: limnium portable verify --dir {}",
+            value["out"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn print_ingest(value: &serde_json::Value) {
+    println!(
+        "ingest {} -> {} · {} copied · {} duplicate(s) · {} skipped · {} failed · {} copied · {} verified",
+        value["source"].as_str().unwrap_or("?"),
+        value["destination"].as_str().unwrap_or("?"),
+        value["files_copied"].as_u64().unwrap_or(0),
+        value["files_duplicate"].as_u64().unwrap_or(0),
+        value["files_skipped"].as_u64().unwrap_or(0),
+        value["files_failed"].as_u64().unwrap_or(0),
+        fmt_bytes(value["bytes_copied"].as_u64().unwrap_or(0)),
+        fmt_bytes(value["bytes_verified"].as_u64().unwrap_or(0)),
+    );
+    if let Some(snapshot) = value.get("snapshot").filter(|snapshot| !snapshot.is_null()) {
+        println!(
+            "  snapshot #{} · tag {} · {} files",
+            snapshot["seq"],
+            snapshot["tag"].as_str().unwrap_or("?"),
+            snapshot["regular_files"],
+        );
+    }
+    if let Some(near) = value.get("near_duplicates").filter(|near| !near.is_null()) {
+        println!(
+            "  near-duplicates: {} cluster(s) · {} file(s) scanned{}",
+            near["clusters"].as_array().map_or(0, Vec::len),
+            near["scanned_files"].as_u64().unwrap_or(0),
+            if near["truncated"].as_bool() == Some(true) {
+                " · truncated"
+            } else {
+                ""
+            },
+        );
+    }
+    for entry in value["entries"].as_array().into_iter().flatten() {
+        if entry["status"].as_str() == Some("failed") {
+            println!(
+                "  failed: {} · {}",
+                entry["source"].as_str().unwrap_or("?"),
+                entry["reason"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+    for warning in value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+    {
+        println!("  warning: {warning}");
+    }
+    if value["files_failed"].as_u64().unwrap_or(0) > 0 {
+        println!(
+            "  some files failed: keep the card unchanged and review the report before ejecting"
+        );
+    } else if value["files_scanned"].as_u64().unwrap_or(0) > 0 {
+        println!("  safe to eject the card using your operating system's eject control once you no longer need it");
+    }
 }
 
 fn print_legacy(cmd: &str, value: &serde_json::Value) {
@@ -23471,6 +23763,97 @@ fn vault_signing_key_path(vault_dir: &Path) -> Option<PathBuf> {
         .and_then(|policy| policy.encryption.signing_key)
 }
 
+fn portable_cmd(vault_dir: &Path, action: &PortableAction) -> CmdResult {
+    use limnium_core::portable;
+    match action {
+        PortableAction::Create {
+            out,
+            bin_dir,
+            platforms,
+            airgap_ref,
+            force,
+        } => {
+            let mut parsed = Vec::with_capacity(platforms.len());
+            for spec in platforms {
+                let Some((label, dir)) = spec.split_once('=') else {
+                    return Err(limnium_core::VaultError::InvalidInput(format!(
+                        "--platform must be LABEL=DIR (got `{spec}`)"
+                    )));
+                };
+                if label.trim().is_empty() || dir.trim().is_empty() {
+                    return Err(limnium_core::VaultError::InvalidInput(format!(
+                        "--platform must be LABEL=DIR with non-empty label and directory (got `{spec}`)"
+                    )));
+                }
+                parsed.push(portable::PortablePlatform {
+                    label: label.trim().to_string(),
+                    bin_dir: PathBuf::from(dir),
+                });
+            }
+            let (vault_copy, airgap_set) = if let Some(set) = airgap_ref {
+                (None, Some(set.clone()))
+            } else {
+                (Some(vault_dir.to_path_buf()), None)
+            };
+            let options = portable::PortableOptions {
+                out: out.clone(),
+                platforms: parsed,
+                bin_dir: bin_dir.clone(),
+                vault_dir: vault_copy,
+                airgap_set,
+                force: *force,
+            };
+            to_json(portable::create_portable(&options)?)
+        }
+        PortableAction::Verify { dir } => to_json(portable::verify_portable(dir)?),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+fn ingest_cmd(
+    vault_dir: &Path,
+    identity: Option<&Path>,
+    source: &Path,
+    to: &Path,
+    date: Option<&str>,
+    near_duplicates: bool,
+    no_dedupe: bool,
+    snapshot: bool,
+    tag: &str,
+) -> CmdResult {
+    use limnium_core::ingest;
+    if snapshot {
+        ensure_vault_dir(vault_dir)?;
+        with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            Ok(serde_json::Value::Null)
+        })?;
+    }
+    let options = ingest::IngestOptions {
+        date: date.map(ToString::to_string),
+        near_duplicates,
+        scan_destination: !no_dedupe,
+        ..ingest::IngestOptions::default()
+    };
+    let mut report = ingest::ingest(source, to, &options)?;
+    if snapshot {
+        with_vault(vault_dir, |vault| -> CmdResult {
+            unlock_vault(vault, identity)?;
+            let entry = vault.snapshot(to, tag, &limnium_core::SnapshotOptions::default())?;
+            report.snapshot = Some(ingest::IngestSnapshot {
+                seq: entry.seq,
+                tag: entry.tag,
+                source: entry.source,
+                root: entry.root,
+                regular_files: entry.regular_files,
+                logical_bytes: entry.logical_bytes,
+            });
+            Ok(serde_json::Value::Null)
+        })?;
+    }
+    to_json(report)
+}
+
 fn legacy_cmd(vault_dir: &Path, identity: Option<&Path>, action: &LegacyAction) -> CmdResult {
     use limnium_core::legacy;
     match action {
@@ -25863,6 +26246,11 @@ fn cmd_kind(cmd: &Cmd) -> &'static str {
         Cmd::Legacy { action } => match action {
             LegacyAction::Create { .. } => "legacy-create",
             LegacyAction::Verify { .. } => "legacy-verify",
+        },
+        Cmd::Ingest { .. } => "ingest",
+        Cmd::Portable { action } => match action {
+            PortableAction::Create { .. } => "portable-create",
+            PortableAction::Verify { .. } => "portable-verify",
         },
         Cmd::Residency { action } => match action {
             ResidencyAction::Apply { .. } => "residency-apply",

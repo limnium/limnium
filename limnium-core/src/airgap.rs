@@ -375,7 +375,7 @@ fn directory_stats(root: &Path) -> (u64, u64) {
 /// Vault files that never leave the host: locks, caches, journals, logs,
 /// and every configuration or credential store. Restoring needs none of
 /// them; leaking any of them to removable media would expose secrets.
-fn skipped_by_design(relative: &str) -> bool {
+pub fn skipped_by_design(relative: &str) -> bool {
     let path = Path::new(relative);
     let mut components = path.components();
     let top = components.next().map_or(String::new(), |c| {

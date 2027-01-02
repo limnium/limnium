@@ -302,9 +302,12 @@ validated and bounded deterministically by `bound_ask_history`:
 
 `--tools` (CLI `ai ask`/`ai chat`, IPC `ai-ask` `tools: true`, GUI Q&A
 panel toggle) runs an OpenAI-compatible function-calling loop over four
-strictly-local, **read-only** tools that operate **only on the
+strictly-local, **read-only** metadata tools that operate **only on the
 already-bounded `AskContext` metadata** — never file contents, never
-vault access, no new data sources, no mutation (Trust law unaffected):
+vault access, no new data sources, no mutation (Trust law unaffected).
+CLI and daemon IPC calls additionally provide a read-only vault backend,
+which advertises four version-aware vault tools (see **Version-aware
+vault tools** below), for eight tools in total:
 
 | Tool | Arguments (strict JSON schema, `additionalProperties: false`) | Result JSON |
 |---|---|---|
@@ -359,6 +362,102 @@ Loop mechanics:
   `choices[0].delta.tool_calls` chunks per call `index` into the same
   loop (same validation, caps, error payloads, trace, and budget — see
   **Streaming** above).
+
+#### Version-aware vault tools (#330)
+
+When the assistant is invoked through the CLI (`limnium ai ask` /
+`ai chat`) or daemon IPC (`limniumd`, including the streaming path and
+the desktop Q&A panel), a read-only vault backend is attached and the
+same `--tools` schema advertises four additional **read-only,
+version-aware** tools modelled on the governed MCP server's `search`,
+`versions`, and `restore_plan` tools. They answer "when did this file
+last change?", "find versions of this document", "what changed between
+those snapshots?", and "how would I restore that, without doing it?".
+
+| Tool | Arguments (strict JSON schema, `additionalProperties: false`) | Result JSON |
+|---|---|---|
+| `search_files` | required `query`; optional `source`, `tag`, `path`, `extension`, inclusive `from_seq`/`to_seq`, `min_bytes`/`max_bytes`, `kind` (`file`/`dir`), `classification` (up to 8 category/rule filters), `limit` 1..=25 (default 10) | `{query, snapshots_scanned, total_hits, returned, truncated, rows:[{path,name,kind,size,source,first_seq,first_seen_ms,last_seq,last_seen_ms,snapshot_count,change,previous_size,delta_bytes,matched}]}` ordered by score then path |
+| `file_versions` | required `path`; optional `source`, `tag`, `limit` 1..=25 (default 10) | `{path, snapshots_scanned, total_versions, returned, truncated, versions:[{source,kind,size,first_seq,first_seen_ms,last_seq,last_seen_ms,snapshot_count,change,previous_size,delta_bytes}]}` — the most recent `limit` version runs in report order; unknown paths return a deterministic tool error |
+| `snapshot_diff` | required `from_seq`, `to_seq` (distinct, both >= 1); optional `path`, `limit` 1..=25 (default 10) | `{from_seq, to_seq, path?, added, removed, changed, delta_bytes, total_entries, returned, truncated, entries:[{path,change,kind,old_size,new_size,delta_bytes,content_changed,metadata_changed}]}` — at most `limit` entries in path order; summary counts cover the full diff |
+| `restore_preview` | required `seq` (>= 1); optional `path` | `{executed:false, snapshot, path?, slabs, drops, estimate:{bytes,requests,total_usd,lines:[{tier,slabs,bytes,requests,usd}]}, planned_command, note}` |
+
+Behavior and limits:
+
+* **Strictly read-only:** `search_files` is a metadata-only `limnium
+  find` (never reads payloads, never returns snippets or content),
+  `file_versions` is `limnium versions` metadata, `snapshot_diff` is a
+  manifest-only `limnium diff` (zero slab reads), and `restore_preview`
+  is `limnium restore`'s projected cost estimate plus an informational
+  `planned_command` with a `<DEST>` placeholder. **No tool ever executes
+  a restore, writes to the vault, or changes a snapshot.** The Trust law
+  still applies; the assistant stays advisory.
+* **Policy-aware:** the daemon's global `exclusions` (patterns and size
+  bounds) are merged into `search_files` exactly like the governed MCP
+  server, and the vault's classification policy is enforced by the
+  search layer (blocked hits are removed; no snippet is ever returned).
+  Direct CLI merges the same global exclusions from `daemon.json` when
+  present.
+* **Deterministic and bounded:** every call has a row cap (`limit`
+  default 10, max 25), strict string-length checks (query 256 chars,
+  path 1024 chars, filters 256 chars), and a hard 32 KiB result cap
+  (`ASK_VAULT_TOOL_MAX_RESULT_BYTES`); oversized results drop trailing
+  rows deterministically and set `truncated: true`. Identical
+  vault/arguments always produce identical JSON.
+* **Deterministic errors:** unknown snapshot seqs, missing paths,
+  `from_seq == to_seq`, empty/oversized strings, unknown fields, wrong
+  types, and out-of-range limits return bounded JSON error payloads for
+  the model (`{"error":"..."}`) and a bounded trace error. Invalid calls
+  never execute anything.
+* **Same loop mechanics:** the existing caps (4 calls per response, 8
+  total), request budget (`max_requests_per_call >= 2`), trace records
+  (`arguments_digest`, `result_bytes`, `error?`), dry-run preview, and
+  `--stream --tools` streaming all apply unchanged. A dry run previews
+  all eight tools and never invokes the vault backend.
+* **Backend scope:** the core library API
+  (`answer_question_with_options`) remains the four metadata tools;
+  `answer_question_with_options_and_backend` adds the vault tools when a
+  backend is supplied. Without a backend, vault tool names are treated
+  as unknown tools. Vault tools are available whenever `--tools` is
+  enabled; the vault must exist and be unlockable (or the call returns a
+  deterministic tool error, letting the model continue with context).
+
+Worked examples:
+
+```sh
+# Ask about a file's history using read-only vault tools (dry run first
+# previews the eight-tool schema and sends nothing).
+limnium ai ask "when did docs/plan.pdf last change?" --tools --dry-run --json
+limnium ai config --max-requests-per-call 4   # tool loops need >= 2
+limnium ai ask "when did docs/plan.pdf last change, and how much would restoring the previous version cost?" --tools --json
+
+# Same tools over the daemon (streaming included), honoring daemon exclusions.
+limnium --daemon ai ask "what changed between snapshot 3 and 4 under docs/?" --tools --stream
+```
+
+Example model tool calls and deterministic results:
+
+```json
+{"name":"snapshot_diff","arguments":{"from_seq":3,"to_seq":4,"path":"docs","limit":5}}
+{"from_seq":3,"to_seq":4,"path":"docs","added":1,"removed":0,"changed":2,"delta_bytes":4096,
+ "total_entries":3,"returned":3,"truncated":false,
+ "entries":[{"path":"docs/new.txt","change":"added","kind":"file","old_size":null,"new_size":1024,
+             "delta_bytes":1024,"content_changed":false,"metadata_changed":false}]}
+
+{"name":"restore_preview","arguments":{"seq":3,"path":"docs/plan.pdf"}}
+{"executed":false,"snapshot":3,"path":"docs/plan.pdf","slabs":1,"drops":12,
+ "estimate":{"bytes":8192,"requests":1,"total_usd":0.0,"lines":[{"tier":"hot","slabs":1,"bytes":8192,"requests":1,"usd":0.0}]},
+ "planned_command":"limnium --vault \"/path/to/vault\" restore 3 --path \"docs/plan.pdf\" --to <DEST>",
+ "note":"Projected retrieval cost only; nothing was retrieved or restored. Run the planned command with a destination directory to execute."}
+```
+
+Honest limits: `search_files` matches metadata/filename/path only (no
+content or semantic search); `file_versions` returns summary runs (no
+diffs or contents); `snapshot_diff` is manifest-level (content change is
+identity-based, not textual); `restore_preview` estimates projected
+retrieval cost (zero for hot local slabs) and normalizes the path but
+does not validate free disk space or destination conflicts. The backend
+is synchronous and holds the daemon vault lock only for the duration of
+one tool call, never across a model request.
 
 ### `limnium ai duplicates [--path DIR]... [--from-snapshots] [--include-snapshots] [--seq N]... [--min-size S] [--no-perceptual] [--max-clusters N] [--dry-run] [--json] [--review-out FILE]`
 

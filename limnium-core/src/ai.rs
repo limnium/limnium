@@ -24,8 +24,9 @@ use sha2::{Digest, Sha256};
 
 use crate::duplicates::{DuplicateCluster, DuplicateKind, DuplicateReport};
 use crate::error::{Result, VaultError};
+use crate::search::{HistoryOptions, MatchField, SearchChange, SearchKind, SearchQuery};
 use crate::space::SpaceScanReport;
-use crate::vault::{SnapshotEntry, VaultStatusReport};
+use crate::vault::{NodeKind, SnapshotEntry, Vault, VaultStatusReport};
 
 /// AI provider configuration file inside the vault directory.
 pub const AI_CONFIG_FILE: &str = "ai.json";
@@ -789,6 +790,7 @@ pub fn preview_request(
         &[],
         false,
         false,
+        false,
     )
 }
 
@@ -818,10 +820,11 @@ pub fn preview_request_with_options(
         history,
         stream,
         tools,
+        false,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn preview_request_inner(
     config: &AiConfig,
     purpose: &str,
@@ -831,11 +834,16 @@ fn preview_request_inner(
     history: &[AskHistoryTurn],
     stream: bool,
     tools: bool,
+    vault_tools: bool,
 ) -> Result<AiRequestPreview> {
     config.validate()?;
     let kept = bound_ask_history(history)?;
     let messages = build_messages(system, &kept, user);
-    let tool_specs = if tools { Some(ask_tool_specs()) } else { None };
+    let tool_specs = if tools {
+        Some(ask_tool_specs(vault_tools))
+    } else {
+        None
+    };
     let body = build_chat_body(config, messages, json_requested, stream, tool_specs)?;
     let system_chars = system.chars().count();
     let user_chars = user.chars().count();
@@ -2572,8 +2580,8 @@ pub struct AiAskReport {
 const ASK_TOOL_DEFAULT_LIMIT: usize = 20;
 const ASK_TOOL_MAX_LIMIT: usize = 50;
 
-fn ask_tool_specs() -> Vec<ToolSpec> {
-    vec![
+fn ask_tool_specs(vault_tools: bool) -> Vec<ToolSpec> {
+    let mut specs = vec![
         ToolSpec {
             kind: "function",
             function: ToolSpecFunction {
@@ -2639,6 +2647,93 @@ fn ask_tool_specs() -> Vec<ToolSpec> {
                 }),
             },
         },
+    ];
+    if vault_tools {
+        specs.extend(ask_vault_tool_specs());
+    }
+    specs
+}
+
+fn ask_vault_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "search_files",
+                description: "Read-only filename/path/metadata search across vault snapshots (`limnium find` semantics; never reads file contents). Honors configured exclusions and classification policy. Returns deterministic JSON {query,snapshots_scanned,total_hits,returned,truncated,rows:[{path,name,kind,size,source,first_seq,first_seen_ms,last_seq,last_seen_ms,snapshot_count,change,previous_size,delta_bytes,matched}]} ordered by score then path, capped by limit (default 10, max 25).",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "case-insensitive filename/path/metadata query; `*`/`?` globs apply to filename/path matching"},
+                        "source": {"type": "string", "description": "snapshot source path prefix or glob"},
+                        "tag": {"type": "string", "description": "exact snapshot tag"},
+                        "path": {"type": "string", "description": "snapshot path prefix or glob matched against the relative path"},
+                        "extension": {"type": "string", "description": "final extension filter without the dot"},
+                        "from_seq": {"type": "integer", "minimum": 0, "description": "inclusive minimum snapshot seq"},
+                        "to_seq": {"type": "integer", "minimum": 0, "description": "inclusive maximum snapshot seq"},
+                        "min_bytes": {"type": "integer", "minimum": 0, "description": "inclusive minimum entry size in bytes"},
+                        "max_bytes": {"type": "integer", "minimum": 0, "description": "inclusive maximum entry size in bytes"},
+                        "kind": {"type": "string", "enum": ["file", "dir"], "description": "entry kind filter"},
+                        "classification": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "optional classification category/rule filter"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "file_versions",
+                description: "Read-only version runs for one snapshot-relative path across snapshots (`limnium versions` semantics; metadata only, never reads file contents). Returns the most recent `limit` runs in deterministic report order as JSON {path,snapshots_scanned,total_versions,returned,truncated,versions:[{source,kind,size,first_seq,first_seen_ms,last_seq,last_seen_ms,snapshot_count,change,previous_size,delta_bytes}]}. Unknown paths return a deterministic tool error.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "snapshot-relative path (for example `docs/report.pdf`)"},
+                        "source": {"type": "string", "description": "snapshot source path prefix or glob"},
+                        "tag": {"type": "string", "description": "exact snapshot tag"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10}
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "snapshot_diff",
+                description: "Read-only manifest-only diff between two distinct snapshots (`limnium diff` semantics; zero slab reads). Returns deterministic JSON {from_seq,to_seq,path,added,removed,changed,delta_bytes,total_entries,returned,truncated,entries:[{path,change,kind,old_size,new_size,delta_bytes,content_changed,metadata_changed}]} with at most `limit` entries (first in path order); summary counts cover the full diff.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "from_seq": {"type": "integer", "minimum": 1, "description": "base snapshot seq"},
+                        "to_seq": {"type": "integer", "minimum": 1, "description": "target snapshot seq (must differ from from_seq)"},
+                        "path": {"type": "string", "description": "optional snapshot-relative subtree path"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 10}
+                    },
+                    "required": ["from_seq", "to_seq"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "restore_preview",
+                description: "Read-only restore preview for a snapshot seq and optional path: computes the projected retrieval-cost estimate without retrieving, restoring, or writing anything (`executed` is always false). Returns deterministic JSON {executed:false,snapshot,path,slabs,drops,estimate:{bytes,requests,total_usd,lines:[{tier,slabs,bytes,requests,usd}]},planned_command,note}. Never executes a restore.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "seq": {"type": "integer", "minimum": 1, "description": "snapshot sequence number"},
+                        "path": {"type": "string", "description": "optional snapshot-relative file or subtree path"}
+                    },
+                    "required": ["seq"],
+                    "additionalProperties": false
+                }),
+            },
+        },
     ]
 }
 
@@ -2695,6 +2790,652 @@ fn resolve_tool_limit(name: &str, limit: Option<u64>) -> std::result::Result<usi
         ));
     }
     Ok(value as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Vault-backed read-only version-aware tools (#330)
+// ---------------------------------------------------------------------------
+
+/// Names of the vault-backed, read-only, version-aware assistant tools.
+pub const ASK_VAULT_TOOL_NAMES: [&str; 4] = [
+    "search_files",
+    "file_versions",
+    "snapshot_diff",
+    "restore_preview",
+];
+
+/// Default row cap for a vault-backed tool result.
+const ASK_VAULT_TOOL_DEFAULT_LIMIT: usize = 10;
+/// Hard row cap accepted for a vault-backed tool result.
+const ASK_VAULT_TOOL_MAX_LIMIT: usize = 25;
+/// Hard byte cap for one vault-backed tool JSON payload. Oversized results
+/// drop trailing rows deterministically and set `truncated`.
+pub const ASK_VAULT_TOOL_MAX_RESULT_BYTES: usize = 32 * 1024;
+const ASK_VAULT_TOOL_MAX_QUERY_CHARS: usize = 256;
+const ASK_VAULT_TOOL_MAX_FILTER_CHARS: usize = 256;
+const ASK_VAULT_TOOL_MAX_PATH_CHARS: usize = 1024;
+const ASK_VAULT_TOOL_MAX_CLASSIFICATION: usize = 8;
+const ASK_VAULT_TOOL_MAX_CLASSIFICATION_CHARS: usize = 64;
+
+/// True when `name` is one of the vault-backed assistant tools.
+#[must_use]
+pub fn is_ask_vault_tool(name: &str) -> bool {
+    ASK_VAULT_TOOL_NAMES.contains(&name)
+}
+
+/// Optional read-only policy applied to the vault-backed assistant tools:
+/// the daemon's configured exclusions are merged into `search_files`
+/// exactly like the governed MCP server does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AskVaultToolPolicy {
+    /// Path patterns (prefix or glob) excluded from `search_files`.
+    pub exclude: Vec<String>,
+    /// Inclusive minimum entry size applied to `search_files`.
+    pub min_size: Option<u64>,
+    /// Inclusive maximum entry size applied to `search_files`.
+    pub max_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchFilesArgs {
+    query: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    extension: Option<String>,
+    #[serde(default)]
+    from_seq: Option<u64>,
+    #[serde(default)]
+    to_seq: Option<u64>,
+    #[serde(default)]
+    min_bytes: Option<u64>,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    classification: Vec<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileVersionsArgs {
+    path: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotDiffArgs {
+    from_seq: u64,
+    to_seq: u64,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestorePreviewArgs {
+    seq: u64,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+fn resolve_vault_tool_limit(name: &str, limit: Option<u64>) -> std::result::Result<usize, String> {
+    let value = limit.unwrap_or(ASK_VAULT_TOOL_DEFAULT_LIMIT as u64);
+    if !(1..=ASK_VAULT_TOOL_MAX_LIMIT as u64).contains(&value) {
+        return Err(format!(
+            "invalid arguments for {name}: limit must be between 1 and {ASK_VAULT_TOOL_MAX_LIMIT} (got {value})"
+        ));
+    }
+    Ok(value as usize)
+}
+
+fn validate_ask_tool_string(
+    name: &str,
+    field: &str,
+    value: &str,
+    max_chars: usize,
+) -> std::result::Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "invalid arguments for {name}: {field} must not be empty"
+        ));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(format!(
+            "invalid arguments for {name}: {field} is too long (max {max_chars} characters)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_ask_tool_string(
+    name: &str,
+    field: &str,
+    value: Option<String>,
+    max_chars: usize,
+) -> std::result::Result<Option<String>, String> {
+    value
+        .map(|text| validate_ask_tool_string(name, field, &text, max_chars))
+        .transpose()
+}
+
+fn ask_tool_kind_label(kind: NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Dir => "dir",
+        NodeKind::File => "file",
+        NodeKind::Group => "group",
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Serialize)]
+struct AskSearchFileRow {
+    path: String,
+    name: String,
+    kind: &'static str,
+    size: u64,
+    source: String,
+    first_seq: u64,
+    first_seen_ms: u64,
+    last_seq: u64,
+    last_seen_ms: u64,
+    snapshot_count: u64,
+    change: SearchChange,
+    previous_size: Option<u64>,
+    delta_bytes: i64,
+    matched: Vec<MatchField>,
+}
+
+#[derive(Serialize)]
+struct AskSearchFilesPayload<'a> {
+    query: &'a str,
+    snapshots_scanned: usize,
+    total_hits: usize,
+    returned: usize,
+    truncated: bool,
+    rows: &'a [AskSearchFileRow],
+}
+
+#[allow(clippy::too_many_lines)]
+fn tool_search_files(
+    vault: &mut Vault,
+    raw: &str,
+    policy: &AskVaultToolPolicy,
+) -> std::result::Result<String, String> {
+    let args: SearchFilesArgs = parse_tool_args("search_files", raw)?;
+    let limit = resolve_vault_tool_limit("search_files", args.limit)?;
+    let query_text = validate_ask_tool_string(
+        "search_files",
+        "query",
+        &args.query,
+        ASK_VAULT_TOOL_MAX_QUERY_CHARS,
+    )?;
+    let source = validate_optional_ask_tool_string(
+        "search_files",
+        "source",
+        args.source,
+        ASK_VAULT_TOOL_MAX_FILTER_CHARS,
+    )?;
+    let tag = validate_optional_ask_tool_string(
+        "search_files",
+        "tag",
+        args.tag,
+        ASK_VAULT_TOOL_MAX_FILTER_CHARS,
+    )?;
+    let path = validate_optional_ask_tool_string(
+        "search_files",
+        "path",
+        args.path,
+        ASK_VAULT_TOOL_MAX_PATH_CHARS,
+    )?;
+    let extension = validate_optional_ask_tool_string(
+        "search_files",
+        "extension",
+        args.extension,
+        ASK_VAULT_TOOL_MAX_FILTER_CHARS,
+    )?;
+    let kind = match args.kind.as_deref() {
+        None => None,
+        Some("file") => Some(SearchKind::File),
+        Some("dir") => Some(SearchKind::Dir),
+        Some(other) => {
+            return Err(format!(
+                "invalid arguments for search_files: kind must be \"file\" or \"dir\" (got `{}`)",
+                snippet(other, 32)
+            ));
+        }
+    };
+    if args.classification.len() > ASK_VAULT_TOOL_MAX_CLASSIFICATION {
+        return Err(format!(
+            "invalid arguments for search_files: classification accepts at most {ASK_VAULT_TOOL_MAX_CLASSIFICATION} entries"
+        ));
+    }
+    let mut classification = Vec::with_capacity(args.classification.len());
+    for entry in &args.classification {
+        classification.push(validate_ask_tool_string(
+            "search_files",
+            "classification",
+            entry,
+            ASK_VAULT_TOOL_MAX_CLASSIFICATION_CHARS,
+        )?);
+    }
+    let min_size = match (args.min_bytes, policy.min_size) {
+        (Some(requested), Some(configured)) => Some(requested.max(configured)),
+        (Some(requested), None) => Some(requested),
+        (None, configured) => configured,
+    };
+    let max_size = match (args.max_bytes, policy.max_size) {
+        (Some(requested), Some(configured)) => Some(requested.min(configured)),
+        (Some(requested), None) => Some(requested),
+        (None, configured) => configured,
+    };
+    let query = SearchQuery {
+        query: query_text,
+        source,
+        tag,
+        seq_from: args.from_seq,
+        seq_to: args.to_seq,
+        min_size,
+        max_size,
+        kind,
+        extension,
+        path,
+        metadata: false,
+        content: false,
+        semantic: false,
+        include_secrets: false,
+        classification,
+        exclude: policy.exclude.clone(),
+        limit: Some(limit),
+        ..SearchQuery::default()
+    };
+    let report = vault.search(&query).map_err(|error| format!("{error}"))?;
+    let mut rows: Vec<AskSearchFileRow> = report
+        .hits
+        .iter()
+        .map(|hit| AskSearchFileRow {
+            path: hit.path.clone(),
+            name: hit.name.clone(),
+            kind: ask_tool_kind_label(hit.kind),
+            size: hit.size,
+            source: hit.source.clone(),
+            first_seq: hit.first_seq,
+            first_seen_ms: hit.first_seen_ms,
+            last_seq: hit.last_seq,
+            last_seen_ms: hit.last_seen_ms,
+            snapshot_count: hit.snapshot_count,
+            change: hit.change,
+            previous_size: hit.previous_size,
+            delta_bytes: hit.delta_bytes,
+            matched: hit.matched.clone(),
+        })
+        .collect();
+    let total_hits = report.total_hits.max(rows.len());
+    loop {
+        let encoded = {
+            let payload = AskSearchFilesPayload {
+                query: &report.query,
+                snapshots_scanned: report.snapshots_scanned,
+                total_hits,
+                returned: rows.len(),
+                truncated: report.truncated || rows.len() < total_hits,
+                rows: &rows,
+            };
+            encode_tool_payload(&payload)?
+        };
+        if encoded.len() <= ASK_VAULT_TOOL_MAX_RESULT_BYTES || rows.is_empty() {
+            return Ok(encoded);
+        }
+        rows.pop();
+    }
+}
+
+#[derive(Serialize)]
+struct AskFileVersionRow {
+    source: String,
+    kind: &'static str,
+    size: u64,
+    first_seq: u64,
+    first_seen_ms: u64,
+    last_seq: u64,
+    last_seen_ms: u64,
+    snapshot_count: u64,
+    change: SearchChange,
+    previous_size: Option<u64>,
+    delta_bytes: i64,
+}
+
+#[derive(Serialize)]
+struct AskFileVersionsPayload<'a> {
+    path: &'a str,
+    snapshots_scanned: usize,
+    total_versions: usize,
+    returned: usize,
+    truncated: bool,
+    versions: &'a [AskFileVersionRow],
+}
+
+fn tool_file_versions(vault: &mut Vault, raw: &str) -> std::result::Result<String, String> {
+    let args: FileVersionsArgs = parse_tool_args("file_versions", raw)?;
+    let limit = resolve_vault_tool_limit("file_versions", args.limit)?;
+    let path = validate_ask_tool_string(
+        "file_versions",
+        "path",
+        &args.path,
+        ASK_VAULT_TOOL_MAX_PATH_CHARS,
+    )?;
+    let source = validate_optional_ask_tool_string(
+        "file_versions",
+        "source",
+        args.source,
+        ASK_VAULT_TOOL_MAX_FILTER_CHARS,
+    )?;
+    let tag = validate_optional_ask_tool_string(
+        "file_versions",
+        "tag",
+        args.tag,
+        ASK_VAULT_TOOL_MAX_FILTER_CHARS,
+    )?;
+    let options = HistoryOptions { source, tag };
+    let report = vault
+        .path_history_with(&path, &options)
+        .map_err(|error| format!("{error}"))?;
+    if report.versions.is_empty() {
+        return Err(format!(
+            "path `{}` not found in any selected snapshot",
+            report.path
+        ));
+    }
+    let total = report.versions.len();
+    let start = total.saturating_sub(limit);
+    let mut rows: Vec<AskFileVersionRow> = report.versions[start..]
+        .iter()
+        .map(|version| AskFileVersionRow {
+            source: version.source.clone(),
+            kind: ask_tool_kind_label(version.kind),
+            size: version.size,
+            first_seq: version.first_seq,
+            first_seen_ms: version.first_seen_ms,
+            last_seq: version.last_seq,
+            last_seen_ms: version.last_seen_ms,
+            snapshot_count: version.snapshot_count,
+            change: version.change,
+            previous_size: version.previous_size,
+            delta_bytes: version.delta_bytes,
+        })
+        .collect();
+    loop {
+        let encoded = {
+            let payload = AskFileVersionsPayload {
+                path: &report.path,
+                snapshots_scanned: report.snapshots_scanned,
+                total_versions: total,
+                returned: rows.len(),
+                truncated: rows.len() < total,
+                versions: &rows,
+            };
+            encode_tool_payload(&payload)?
+        };
+        if encoded.len() <= ASK_VAULT_TOOL_MAX_RESULT_BYTES || rows.is_empty() {
+            return Ok(encoded);
+        }
+        rows.pop();
+    }
+}
+
+#[derive(Serialize)]
+struct AskDiffEntryRow {
+    path: String,
+    change: crate::pit::DiffChange,
+    kind: &'static str,
+    old_size: Option<u64>,
+    new_size: Option<u64>,
+    delta_bytes: i64,
+    content_changed: bool,
+    metadata_changed: bool,
+}
+
+#[derive(Serialize)]
+struct AskSnapshotDiffPayload<'a> {
+    from_seq: u64,
+    to_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    added: usize,
+    removed: usize,
+    changed: usize,
+    delta_bytes: i64,
+    total_entries: usize,
+    returned: usize,
+    truncated: bool,
+    entries: &'a [AskDiffEntryRow],
+}
+
+fn tool_snapshot_diff(vault: &mut Vault, raw: &str) -> std::result::Result<String, String> {
+    let args: SnapshotDiffArgs = parse_tool_args("snapshot_diff", raw)?;
+    let limit = resolve_vault_tool_limit("snapshot_diff", args.limit)?;
+    if args.from_seq == 0 || args.to_seq == 0 {
+        return Err(
+            "invalid arguments for snapshot_diff: snapshot seq must be at least 1".to_string(),
+        );
+    }
+    if args.from_seq == args.to_seq {
+        return Err(
+            "invalid arguments for snapshot_diff: from_seq and to_seq must be different snapshots"
+                .to_string(),
+        );
+    }
+    let path = validate_optional_ask_tool_string(
+        "snapshot_diff",
+        "path",
+        args.path,
+        ASK_VAULT_TOOL_MAX_PATH_CHARS,
+    )?;
+    let report = vault
+        .diff(args.from_seq, args.to_seq, path.as_deref())
+        .map_err(|error| format!("{error}"))?;
+    let total_entries = report.entries.len();
+    let mut rows: Vec<AskDiffEntryRow> = report
+        .entries
+        .iter()
+        .take(limit)
+        .map(|entry| AskDiffEntryRow {
+            path: entry.path.clone(),
+            change: entry.change,
+            kind: ask_tool_kind_label(entry.kind),
+            old_size: entry.old_size,
+            new_size: entry.new_size,
+            delta_bytes: entry.delta_bytes,
+            content_changed: entry.content_changed,
+            metadata_changed: entry.metadata_changed,
+        })
+        .collect();
+    loop {
+        let encoded = {
+            let payload = AskSnapshotDiffPayload {
+                from_seq: report.from,
+                to_seq: report.to,
+                path: report.path.as_deref(),
+                added: report.added,
+                removed: report.removed,
+                changed: report.changed,
+                delta_bytes: report.delta_bytes,
+                total_entries,
+                returned: rows.len(),
+                truncated: rows.len() < total_entries,
+                entries: &rows,
+            };
+            encode_tool_payload(&payload)?
+        };
+        if encoded.len() <= ASK_VAULT_TOOL_MAX_RESULT_BYTES || rows.is_empty() {
+            return Ok(encoded);
+        }
+        rows.pop();
+    }
+}
+
+#[derive(Serialize)]
+struct AskEstimateLineRow {
+    tier: &'static str,
+    slabs: u64,
+    bytes: u64,
+    requests: u64,
+    usd: f64,
+}
+
+#[derive(Serialize)]
+struct AskRestoreEstimateRow {
+    bytes: u64,
+    requests: u64,
+    total_usd: f64,
+    lines: Vec<AskEstimateLineRow>,
+}
+
+#[derive(Serialize)]
+struct AskRestorePreviewPayload<'a> {
+    executed: bool,
+    snapshot: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    slabs: u64,
+    drops: u64,
+    estimate: AskRestoreEstimateRow,
+    planned_command: String,
+    note: &'static str,
+}
+
+fn tool_restore_preview(vault: &mut Vault, raw: &str) -> std::result::Result<String, String> {
+    let args: RestorePreviewArgs = parse_tool_args("restore_preview", raw)?;
+    if args.seq == 0 {
+        return Err(
+            "invalid arguments for restore_preview: snapshot seq must be at least 1".to_string(),
+        );
+    }
+    let path = match args.path {
+        Some(raw_path) => {
+            let trimmed = validate_ask_tool_string(
+                "restore_preview",
+                "path",
+                &raw_path,
+                ASK_VAULT_TOOL_MAX_PATH_CHARS,
+            )?;
+            let normalized = crate::pit::normalize_snapshot_path(&trimmed);
+            if normalized.is_empty() {
+                return Err(
+                    "invalid arguments for restore_preview: path must not be empty".to_string(),
+                );
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+    let plan = vault
+        .restore_estimate(args.seq, path.as_deref())
+        .map_err(|error| format!("{error}"))?;
+    let mut planned_command = format!(
+        "limnium --vault {} restore {}",
+        shell_quote(&vault.dir().display().to_string()),
+        plan.snapshot
+    );
+    if let Some(path) = &path {
+        use std::fmt::Write as _;
+        let _ = write!(planned_command, " --path {}", shell_quote(path));
+    }
+    planned_command.push_str(" --to <DEST>");
+    let payload = AskRestorePreviewPayload {
+        executed: false,
+        snapshot: plan.snapshot,
+        path: path.as_deref(),
+        slabs: plan.slabs,
+        drops: plan.drops,
+        estimate: AskRestoreEstimateRow {
+            bytes: plan.estimate.bytes,
+            requests: plan.estimate.requests,
+            total_usd: plan.estimate.total_usd,
+            lines: plan
+                .estimate
+                .lines
+                .iter()
+                .map(|line| AskEstimateLineRow {
+                    tier: line.tier.as_str(),
+                    slabs: line.slabs,
+                    bytes: line.bytes,
+                    requests: line.requests,
+                    usd: line.usd,
+                })
+                .collect(),
+        },
+        planned_command,
+        note: "Projected retrieval cost only; nothing was retrieved or restored. Run the planned command with a destination directory to execute.",
+    };
+    encode_tool_payload(&payload)
+}
+
+/// Execute one vault-backed, read-only version-aware assistant tool
+/// (`search_files`, `file_versions`, `snapshot_diff`, `restore_preview`)
+/// against `vault` with no exclusions. Never mutates the vault, reads
+/// file contents, or executes a restore.
+///
+/// # Errors
+///
+/// Deterministic bounded error strings for invalid arguments, unknown
+/// tool names, missing snapshots/paths, and vault read errors.
+pub fn execute_ask_vault_tool(
+    vault: &mut Vault,
+    name: &str,
+    raw_args: &str,
+) -> std::result::Result<String, String> {
+    execute_ask_vault_tool_with_policy(vault, name, raw_args, &AskVaultToolPolicy::default())
+}
+
+/// [`execute_ask_vault_tool`] with daemon-configured exclusions merged
+/// into `search_files` (and size bounds applied).
+///
+/// # Errors
+///
+/// Same as [`execute_ask_vault_tool`].
+pub fn execute_ask_vault_tool_with_policy(
+    vault: &mut Vault,
+    name: &str,
+    raw_args: &str,
+    policy: &AskVaultToolPolicy,
+) -> std::result::Result<String, String> {
+    match name {
+        "search_files" => tool_search_files(vault, raw_args, policy),
+        "file_versions" => tool_file_versions(vault, raw_args),
+        "snapshot_diff" => tool_snapshot_diff(vault, raw_args),
+        "restore_preview" => tool_restore_preview(vault, raw_args),
+        _ => Err(format!("unknown vault tool `{}`", snippet(name, 64))),
+    }
 }
 
 #[derive(Serialize)]
@@ -2930,16 +3671,39 @@ fn tool_context_overview(context: &AskContext, raw: &str) -> std::result::Result
     encode_tool_payload(&OverviewPayload { vault, space })
 }
 
+/// Backend for vault-backed read-only assistant tools (#330). Receives
+/// the tool name and raw JSON arguments, and returns a bounded JSON
+/// payload or a deterministic error string.
+pub type AskVaultToolBackend<'a> =
+    &'a mut dyn FnMut(&str, &str) -> std::result::Result<String, String>;
+
 /// Execute one strictly-local read-only tool against the bounded
-/// metadata context only. Unknown names and invalid arguments do not
-/// execute anything; they produce a deterministic bounded JSON error
+/// metadata context (or, for the vault-backed tools, through the
+/// supplied read-only backend). Unknown names and invalid arguments do
+/// not execute anything; they produce a deterministic bounded JSON error
 /// payload and a bounded error string for the trace.
-fn run_ask_tool(context: &AskContext, name: &str, raw_args: &str) -> (String, Option<String>) {
+fn run_ask_tool(
+    context: &AskContext,
+    name: &str,
+    raw_args: &str,
+    backend: &mut Option<AskVaultToolBackend<'_>>,
+) -> (String, Option<String>) {
     let outcome: std::result::Result<String, String> = match name {
         "find_snapshots" => tool_find_snapshots(context, raw_args),
         "list_space_directories" => tool_list_space_directories(context, raw_args),
         "list_largest_files" => tool_list_largest_files(context, raw_args),
         "context_overview" => tool_context_overview(context, raw_args),
+        _ if is_ask_vault_tool(name) && backend.is_some() => match backend.as_mut() {
+            Some(call) => match call(name, raw_args) {
+                Ok(payload) if payload.len() <= ASK_VAULT_TOOL_MAX_RESULT_BYTES => Ok(payload),
+                Ok(_) => Err(format!(
+                    "tool `{}` result exceeded the {ASK_VAULT_TOOL_MAX_RESULT_BYTES}-byte cap",
+                    snippet(name, 64)
+                )),
+                Err(message) => Err(message),
+            },
+            None => Err(format!("unknown tool `{}`", snippet(name, 64))),
+        },
         _ => Err(format!("unknown tool `{}`", snippet(name, 64))),
     };
     match outcome {
@@ -3114,10 +3878,12 @@ fn run_ask_tool_loop(
     user: &str,
     context: &AskContext,
     stream: bool,
+    vault_tools: bool,
+    backend: &mut Option<AskVaultToolBackend<'_>>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<(AiCompletion, Vec<AiToolCallRecord>)> {
     let mut messages = build_messages(system, history, user);
-    let tools = ask_tool_specs();
+    let tools = ask_tool_specs(vault_tools);
     let mut records: Vec<AiToolCallRecord> = Vec::new();
     let mut total_calls = 0usize;
     let mut usage_acc = AiUsage::default();
@@ -3177,7 +3943,7 @@ fn run_ask_tool_loop(
                 (tool_error_payload(&message), Some(message))
             } else {
                 total_calls += 1;
-                run_ask_tool(context, &call.name, &call.arguments)
+                run_ask_tool(context, &call.name, &call.arguments, backend)
             };
             records.push(AiToolCallRecord {
                 name: snippet(&call.name, 64),
@@ -3236,6 +4002,38 @@ pub fn answer_question_with_options(
     dry_run: bool,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<AiAskReport> {
+    answer_question_with_options_and_backend(
+        config, question, context, options, dry_run, None, on_delta,
+    )
+}
+
+/// [`answer_question_with_options`] with an optional read-only
+/// vault-backed tool backend (#330). When `backend` is `Some` and
+/// `options.tools` is enabled, the tool schema also advertises
+/// `search_files`, `file_versions`, `snapshot_diff`, and
+/// `restore_preview`; tool calls for those names are dispatched to the
+/// backend with `(name, raw_arguments)` and must return a bounded JSON
+/// payload (or a deterministic error string). The backend is invoked
+/// only for model-requested tool calls; it is never called during a dry
+/// run. Existing bounded metadata tools, caps, streaming, request
+/// budget, and trace records are unchanged. The Trust law still
+/// applies: vault tools are strictly read-only and never restore or
+/// mutate anything.
+///
+/// # Errors
+///
+/// Same as [`answer_question_with_options`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub fn answer_question_with_options_and_backend(
+    config: &AiConfig,
+    question: &str,
+    context: &AskContext,
+    options: &AskOptions,
+    dry_run: bool,
+    backend: Option<AskVaultToolBackend<'_>>,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<AiAskReport> {
+    let vault_tools = options.tools && backend.is_some();
     let (prompt, kept_history) = build_ask_prompt_inner(question, context, &options.history)?;
     let preview = preview_request_inner(
         config,
@@ -3246,6 +4044,7 @@ pub fn answer_question_with_options(
         &kept_history,
         options.stream,
         options.tools,
+        vault_tools,
     )?;
     let mut report = AiAskReport {
         schema: AI_REPORT_SCHEMA,
@@ -3274,9 +4073,15 @@ pub fn answer_question_with_options(
             "dry run: no request was sent; context is bounded metadata only (never file contents)"
                 .to_string();
         if options.tools {
-            note.push_str(
-                "; the preview body includes the read-only tool schema (tools run only against the bounded metadata context)",
-            );
+            if vault_tools {
+                note.push_str(
+                    "; the preview body includes the read-only metadata and vault tool schema (vault tools are bounded, read-only, and never execute a restore)",
+                );
+            } else {
+                note.push_str(
+                    "; the preview body includes the read-only tool schema (tools run only against the bounded metadata context)",
+                );
+            }
         }
         report.notes.push(note);
         return Ok(report);
@@ -3289,6 +4094,7 @@ pub fn answer_question_with_options(
     }
     let mut client = AiClient::new(config)?;
     let completion = if options.tools {
+        let mut backend_slot = backend;
         let (completion, tool_calls) = run_ask_tool_loop(
             &mut client,
             config,
@@ -3297,6 +4103,8 @@ pub fn answer_question_with_options(
             &prompt.user,
             context,
             options.stream,
+            vault_tools,
+            &mut backend_slot,
             on_delta,
         )?;
         report.tool_calls = tool_calls;

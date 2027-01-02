@@ -26,6 +26,10 @@ that drive it; commands marked **planned** are not in the CLI yet.
 
 | U14 | Digital legacy / emergency access — threshold recovery kit | [legacy kit #329](https://github.com/limnium/limnium/issues/329) | **Available.** `limnium legacy create --out ~/legacy-kit --threshold 2 --shares 3 --identity alice.id`; `limnium legacy verify --dir ~/legacy-kit`. See [legacy.md](legacy.md). |
 
+| U15 | Camera cards and removable media — verified ingest before reuse | [verified ingest #331](https://github.com/limnium/limnium/issues/331) | **Available.** `limnium ingest --source /Volumes/CARD --to ~/Pictures/Library --date 2027-01-02 --near-duplicates --json`; add an explicit `--vault` (or `--snapshot`) to snapshot the library into the vault after the verified copy. Never modifies the source or ejects media. See [ingest.md](ingest.md). |
+
+| U16 | Portable vault-on-stick kit — restore on any machine | [portable kit #332](https://github.com/limnium/limnium/issues/332) | **Available.** `limnium --vault ~/.limnium/vault portable create --out /Volumes/STICK` (or `--airgap-ref <EXPORT_SET>` and repeatable `--platform LABEL=DIR`); `limnium portable verify --dir /Volumes/STICK`. Includes restore scripts, static `index.html`, `SHA256SUMS`, and loopback-only read-only server launchers; no keys or secrets. See [portable.md](portable.md). |
+
 ## U6 — the flagship: two-Mac recovery forensics
 
 The full scenario is in [#28](https://github.com/limnium/limnium/issues/28):
