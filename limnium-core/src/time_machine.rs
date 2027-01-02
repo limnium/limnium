@@ -33,7 +33,7 @@
 //! [`TimeMachineRepo::restore`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -518,6 +518,14 @@ impl TimeMachineRepo {
     pub fn read_file(&self, selector: &str, path: &str) -> Result<Vec<u8>> {
         let record = self.record(selector)?;
         self.tree_for(record)?.read_file(path)
+    }
+
+    /// Stream a regular file from a snapshot to `writer` without the
+    /// 512 MiB whole-file read cap (used by restore/import for large
+    /// media). Returns the number of bytes written.
+    pub fn write_file(&self, selector: &str, path: &str, writer: &mut dyn Write) -> Result<u64> {
+        let record = self.record(selector)?;
+        self.tree_for(record)?.write_file(path, writer)
     }
 
     /// Restore a snapshot (or one subtree / file) into `dest`.
@@ -1299,6 +1307,19 @@ impl TreeSource {
         }
     }
 
+    fn write_file(&self, path: &str, writer: &mut dyn Write) -> Result<u64> {
+        let parts = split_path(path)?;
+        if parts.is_empty() {
+            return Err(invalid("file path must not be empty"));
+        }
+        match self {
+            Self::Directory { root, .. } => dir_write_file(root, &parts, path, writer),
+            Self::Hfs {
+                volume, root_cnid, ..
+            } => volume.write_file(*root_cnid, &parts, path, writer),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn restore(
         &self,
@@ -1417,17 +1438,14 @@ impl TreeSource {
                         continue;
                     }
                     if prepare_output(&out_path, overwrite)? {
-                        let bytes = self.read_file(&node.entry.path)?;
                         let mut file = std::fs::File::create(&out_path)?;
-                        file.write_all(&bytes)?;
+                        let written = self.write_file(&node.entry.path, &mut file)?;
                         file.flush()?;
                         drop(file);
                         set_file_mode(&out_path, node.entry.mode);
                         apply_times(&out_path, node.mtime_secs, false);
                         report.files += 1;
-                        report.bytes = report
-                            .bytes
-                            .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                        report.bytes = report.bytes.saturating_add(written);
                         if let Some(key) = node.hardlink_key {
                             materialized.entry(key).or_insert(out_path);
                         }
@@ -1717,6 +1735,38 @@ fn dir_read_file(root: &Path, parts: &[String], path: &str) -> Result<Vec<u8>> {
         )));
     }
     std::fs::read(&target).map_err(|error| corrupt(format!("cannot read `{path}`: {error}")))
+}
+
+fn dir_write_file(
+    root: &Path,
+    parts: &[String],
+    path: &str,
+    writer: &mut dyn Write,
+) -> Result<u64> {
+    let (parent, name) = resolve_dir_path(root, parts)?;
+    let target = parent.join(&name);
+    let metadata = std::fs::symlink_metadata(&target)
+        .map_err(|_| VaultError::PathNotFound(path.to_string()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(VaultError::NotARegularFile(path.to_string()));
+    }
+    let mut file = std::fs::File::open(&target)
+        .map_err(|error| corrupt(format!("cannot open `{path}`: {error}")))?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| corrupt(format!("cannot read `{path}`: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| corrupt(format!("cannot write restored `{path}`: {error}")))?;
+        total = total.saturating_add(read as u64);
+    }
+    Ok(total)
 }
 
 fn dir_read_prefix(root: &Path, parts: &[String], path: &str, max: u64) -> Result<(Vec<u8>, bool)> {
@@ -2683,6 +2733,29 @@ impl HfsVolume {
             0,
             usize::try_from(size).unwrap_or(0),
         )
+    }
+
+    fn write_file(
+        &self,
+        root_cnid: u32,
+        parts: &[String],
+        path: &str,
+        writer: &mut dyn Write,
+    ) -> Result<u64> {
+        let record = self.resolve_regular_file(root_cnid, parts, path)?;
+        let size = record.data_fork.logical_size;
+        let chunk = 8usize * 1024 * 1024;
+        let mut offset = 0u64;
+        while offset < size {
+            let remaining = size - offset;
+            let len = usize::try_from(remaining.min(chunk as u64)).unwrap_or(chunk);
+            let bytes = self.read_fork(&record.data_fork, record.cnid, 0, offset, len)?;
+            writer
+                .write_all(&bytes)
+                .map_err(|error| corrupt(format!("cannot write restored `{path}`: {error}")))?;
+            offset = offset.saturating_add(len as u64);
+        }
+        Ok(size)
     }
 
     fn read_prefix(

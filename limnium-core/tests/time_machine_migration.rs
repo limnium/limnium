@@ -1656,3 +1656,44 @@ fn hdiutil_sparsebundle_real_image_roundtrip() {
     let restored_hello = std::fs::read(restored.join("Documents/hello.txt")).expect("hello");
     assert_eq!(restored_hello, b"hello from a real sparsebundle\n");
 }
+
+#[test]
+fn write_file_streams_regular_files_for_directory_and_hfs_backends() {
+    let work = workdir("write-file");
+    let _guard = Guard(work.clone());
+
+    let volume = directory_fixture(&work);
+    let repo = TimeMachineRepo::open(&volume).expect("open directory layout");
+    let snap = repo
+        .find_snapshot("2026-12-29-130000.backup")
+        .expect("snap2");
+    let mut out = Vec::new();
+    let written = repo
+        .write_file(&snap.id, "docs/data.bin", &mut out)
+        .expect("stream directory file");
+    assert_eq!(written, 4096);
+    assert_eq!(out, data_bin());
+    assert!(repo.write_file(&snap.id, "docs", &mut Vec::new()).is_err());
+    assert!(repo
+        .write_file(&snap.id, "dir/sym", &mut Vec::new())
+        .is_err());
+    assert!(repo
+        .write_file(&snap.id, "missing.txt", &mut Vec::new())
+        .is_err());
+
+    let bundle = sparsebundle_fixture(&work);
+    let hfs = TimeMachineRepo::open(&bundle).expect("open HFS sparsebundle");
+    let snaps = hfs.snapshots().expect("hfs snapshots");
+    let snap = &snaps[0];
+    let mut out = Vec::new();
+    let written = hfs
+        .write_file(&snap.id, "docs/notes.md", &mut out)
+        .expect("stream HFS file");
+    assert_eq!(written, u64::try_from(sparse_notes().len()).expect("len"));
+    assert_eq!(out, sparse_notes());
+    assert!(hfs.write_file(&snap.id, "docs", &mut Vec::new()).is_err());
+    assert!(hfs.write_file(&snap.id, "sym", &mut Vec::new()).is_err());
+    assert!(hfs
+        .write_file(&snap.id, "../hello.txt", &mut Vec::new())
+        .is_err());
+}
