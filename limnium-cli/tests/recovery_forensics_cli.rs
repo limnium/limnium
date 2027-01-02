@@ -314,3 +314,162 @@ fn recovered_backup_reconstruct_and_merge_cli_flow() {
     );
     assert!(occupied.join("Documents/plan.pdf").is_file());
 }
+
+#[test]
+fn scoped_and_multi_recovered_consolidate_cli_flow() {
+    let work = Work::new("scoped-multi");
+    let vault = work.path.join("vault");
+    let oracle_src = work.path.join("oracle");
+    let recovered_a = work.path.join("recovered-a");
+    let recovered_b = work.path.join("recovered-b");
+    let doc = vec![4u8; 40_000];
+    let photo = vec![7u8; 30_000];
+    write(&oracle_src.join("Documents/a.bin"), &doc);
+    write(&oracle_src.join("Pictures/p.bin"), &photo);
+    write(&recovered_a.join("Documents/f1.bin"), &doc);
+    write(&recovered_b.join("Documents/f2.bin"), &doc);
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    for (src, tag) in [
+        (&oracle_src, "macA"),
+        (&recovered_a, "recov-a"),
+        (&recovered_b, "recov-b"),
+    ] {
+        let args = if tag == "macA" {
+            vec![
+                "--json",
+                "backup",
+                src.to_str().expect("utf8"),
+                "--tag",
+                tag,
+            ]
+        } else {
+            vec![
+                "--json",
+                "backup",
+                src.to_str().expect("utf8"),
+                "--tag",
+                tag,
+                "--recovered",
+            ]
+        };
+        let output = run_in(&vault, &args);
+        assert_ok(&output, tag);
+    }
+
+    let analyze = run_in(
+        &vault,
+        &[
+            "--json",
+            "consolidate",
+            "analyze",
+            "--path",
+            "Documents",
+            "--json",
+        ],
+    );
+    assert_ok(&analyze, "scoped analyze");
+    let report = json_stdout(&analyze);
+    assert_eq!(report["path_prefixes"], serde_json::json!(["Documents"]));
+    assert_eq!(report["files_scanned"], 3);
+    assert!(report["estimated_memory_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let single = run_in(
+        &vault,
+        &[
+            "--json",
+            "consolidate",
+            "reconstruct",
+            "2",
+            "--oracle",
+            "1",
+            "--path",
+            "Documents",
+            "--json",
+        ],
+    );
+    assert_ok(&single, "single reconstruct");
+    let plan = json_stdout(&single);
+    assert_eq!(plan["recovered_seq"], 2);
+    assert_eq!(plan["entries"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(plan["entries"][0]["target_path"], "Documents/a.bin");
+
+    let batch = run_in(
+        &vault,
+        &[
+            "--json",
+            "consolidate",
+            "reconstruct",
+            "2",
+            "3",
+            "--oracle",
+            "1",
+            "--path",
+            "Documents",
+            "--json",
+        ],
+    );
+    assert_ok(&batch, "batch reconstruct");
+    let batch_value = json_stdout(&batch);
+    assert_eq!(batch_value["recovered_seqs"], serde_json::json!([2, 3]));
+    assert_eq!(batch_value["plans"].as_array().map_or(0, Vec::len), 2);
+    assert_eq!(
+        batch_value["plans"][0]["entries"][0]["target_path"],
+        "Documents/a.bin"
+    );
+    assert_eq!(
+        batch_value["plans"][1]["entries"][0]["target_path"],
+        "Documents/a.bin"
+    );
+
+    let refused = run_in(
+        &vault,
+        &[
+            "--json",
+            "consolidate",
+            "reconstruct",
+            "2",
+            "3",
+            "--oracle",
+            "1",
+            "--memory-budget",
+            "1KB",
+        ],
+    );
+    assert!(!refused.status.success(), "tiny budget must refuse");
+    let message = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(
+        message.contains("consolidation memory budget exceeded") && message.contains("--path"),
+        "refusal guidance: {message}"
+    );
+
+    let dest = work.path.join("merged");
+    let merge = run_in(
+        &vault,
+        &[
+            "--json",
+            "consolidate",
+            "merge",
+            "--reconstruct",
+            "2",
+            "--reconstruct",
+            "3",
+            "--oracle",
+            "1",
+            "--policy",
+            "keep-all",
+            "--path",
+            "Documents",
+            "--no-embedded-dates",
+            "--to",
+            dest.to_str().expect("utf8"),
+            "--json",
+        ],
+    );
+    assert_ok(&merge, "scoped multi-recovered merge");
+    let merged = json_stdout(&merge);
+    assert_eq!(merged["path_prefixes"], serde_json::json!(["Documents"]));
+    assert_eq!(merged["materialized_files"], 1);
+    assert_eq!(merged["reconstructions"].as_array().map_or(0, Vec::len), 2);
+    assert!(dest.join("Documents/a.bin").is_file());
+    assert!(!dest.join("Pictures/p.bin").exists());
+}

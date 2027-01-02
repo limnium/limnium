@@ -191,6 +191,7 @@ fn prefix_fragment_matches_by_containment_below_jaccard_threshold() {
         &AnalyzeOptions {
             min_jaccard: 0.25,
             min_containment: 0.80,
+            ..AnalyzeOptions::default()
         },
     )
     .expect("analyze");
@@ -782,4 +783,246 @@ fn merge_folds_case_unicode_collisions_and_reports_fidelity_and_omissions() {
     )
     .expect("report JSON");
     assert_eq!(written, report);
+}
+
+#[test]
+fn path_scope_filters_analyze_reconstruct_merge_and_reports_estimates() {
+    let work = workdir("scope");
+    let oracle_dir = work.join("oracle");
+    let recovered_dir = work.join("recovered");
+    let doc_content = doc_bytes(21_001, 120_000);
+    let photo_content = doc_bytes(21_002, 90_000);
+    write_with_mtime(
+        &oracle_dir.join("Documents/report.bin"),
+        &doc_content,
+        MTIME_TRUSTED,
+    );
+    write_with_mtime(
+        &oracle_dir.join("Pictures/photo.bin"),
+        &photo_content,
+        MTIME_TRUSTED,
+    );
+    write_with_mtime(
+        &recovered_dir.join("Documents/f000001.bin"),
+        &doc_content,
+        MTIME_RECOVERED_FUTURE,
+    );
+    write_with_mtime(
+        &recovered_dir.join("Pictures/f000002.bin"),
+        &photo_content,
+        MTIME_RECOVERED_FUTURE,
+    );
+
+    let mut vault = Vault::open(&work.join("vault")).expect("open vault");
+    vault
+        .snapshot(&oracle_dir, "macA", &chunk_opts())
+        .expect("oracle");
+    vault
+        .snapshot(&recovered_dir, "macB-recovered", &recovered_chunk_opts())
+        .expect("recovered");
+
+    let analyze_options = AnalyzeOptions {
+        path_prefixes: vec!["/Documents/".to_string()],
+        ..AnalyzeOptions::default()
+    };
+    let report = analyze_with_options(&vault, &[], &analyze_options).expect("scoped analyze");
+    assert_eq!(report.path_prefixes, vec!["Documents".to_string()]);
+    assert_eq!(report.files_scanned, 2);
+    assert_eq!(report.exact_groups.len(), 1);
+    assert!(report
+        .exact_groups
+        .iter()
+        .flat_map(|group| group.members.iter())
+        .all(|member| member.path.starts_with("Documents/")));
+    assert_eq!(report.logical_bytes_scanned, (120_000u64) * 2);
+    assert!(report.drops_scanned > 0);
+    assert_eq!(
+        report.estimated_memory_bytes,
+        limnium_core::estimate_consolidation_memory_bytes(2, report.drops_scanned)
+    );
+
+    let options = ReconstructOptions {
+        embedded_dates: false,
+        path_prefixes: vec!["Documents".to_string()],
+        ..ReconstructOptions::default()
+    };
+    let plan = reconstruct_with_options(&mut vault, 2, &[1], &options).expect("scoped plan");
+    assert_eq!(plan.entries.len(), 1);
+    assert_eq!(plan.entries[0].recovered_path, "Documents/f000001.bin");
+    assert_eq!(plan.entries[0].target_path, "Documents/report.bin");
+    assert_eq!(plan.path_prefixes, vec!["Documents".to_string()]);
+    assert_eq!(plan.matched_exact, 1);
+    assert!(plan.estimated_memory_bytes > 0);
+
+    let batch = limnium_core::reconstruct_many_with_options(&mut vault, &[2], &[1], &options)
+        .expect("batch plan");
+    assert_eq!(batch.recovered_seqs, vec![2]);
+    assert_eq!(batch.plans.len(), 1);
+    assert_eq!(batch.plans[0].entries.len(), 1);
+
+    let dest = work.join("scoped-merge");
+    let merge_options = MergeOptions {
+        path_prefixes: vec!["Documents".to_string()],
+        embedded_dates: false,
+        ..MergeOptions::default()
+    };
+    let merged = merge_with_options(&mut vault, &[], &dest, &merge_options).expect("scoped merge");
+    assert_eq!(merged.path_prefixes, vec!["Documents".to_string()]);
+    assert_eq!(merged.materialized_files, 1);
+    assert_eq!(merged.materialized[0].target_path, "Documents/report.bin");
+    assert!(!dest.join("Pictures/photo.bin").exists());
+    assert!(merged.estimated_memory_bytes > 0);
+
+    // A tiny budget refuses each entry point with guidance and no output.
+    let budget_analyze = AnalyzeOptions {
+        memory_budget_bytes: Some(1),
+        ..AnalyzeOptions::default()
+    };
+    let error = analyze_with_options(&vault, &[], &budget_analyze).expect_err("budget analyze");
+    assert!(
+        matches!(
+            error,
+            VaultError::ConsolidateMemoryBudgetExceeded {
+                budget_bytes: 1,
+                estimated_bytes
+            } if estimated_bytes > 1
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("--path"));
+
+    let budget_reconstruct = ReconstructOptions {
+        embedded_dates: false,
+        memory_budget_bytes: Some(1),
+        ..ReconstructOptions::default()
+    };
+    let error = reconstruct_with_options(&mut vault, 2, &[1], &budget_reconstruct)
+        .expect_err("budget reconstruct");
+    assert!(matches!(
+        error,
+        VaultError::ConsolidateMemoryBudgetExceeded { .. }
+    ));
+
+    let budget_merge = MergeOptions {
+        memory_budget_bytes: Some(1),
+        embedded_dates: false,
+        ..MergeOptions::default()
+    };
+    let refused_dest = work.join("refused-merge");
+    let error = merge_with_options(&mut vault, &[], &refused_dest, &budget_merge)
+        .expect_err("budget merge");
+    assert!(matches!(
+        error,
+        VaultError::ConsolidateMemoryBudgetExceeded { .. }
+    ));
+    assert!(
+        !refused_dest.exists(),
+        "refused merge leaves no staging tree"
+    );
+}
+
+#[test]
+fn multi_recovered_sequences_reconstruct_and_merge_with_deterministic_collisions() {
+    let work = workdir("multi-recovered");
+    let oracle_dir = work.join("oracle");
+    let recovered_a = work.join("recovered-a");
+    let recovered_b = work.join("recovered-b");
+    let base = doc_bytes(22_001, 900_000);
+    let prefix_short = base[..150_000].to_vec();
+    let prefix_long = base[..220_000].to_vec();
+    write_with_mtime(&oracle_dir.join("Documents/note.bin"), &base, MTIME_TRUSTED);
+    write_with_mtime(
+        &recovered_a.join("f000001.bin"),
+        &prefix_short,
+        MTIME_RECOVERED_FUTURE,
+    );
+    write_with_mtime(
+        &recovered_b.join("f000002.bin"),
+        &prefix_long,
+        MTIME_RECOVERED_FUTURE + 1,
+    );
+
+    let mut vault = Vault::open(&work.join("vault")).expect("open vault");
+    vault
+        .snapshot(&oracle_dir, "macA", &chunk_opts())
+        .expect("oracle");
+    vault
+        .snapshot(&recovered_a, "recov-a", &recovered_chunk_opts())
+        .expect("recovered a");
+    vault
+        .snapshot(&recovered_b, "recov-b", &recovered_chunk_opts())
+        .expect("recovered b");
+
+    let options = ReconstructOptions {
+        embedded_dates: false,
+        ..ReconstructOptions::default()
+    };
+    let batch = limnium_core::reconstruct_many_with_options(&mut vault, &[3, 2, 3], &[1], &options)
+        .expect("batch reconstruct");
+    assert_eq!(batch.recovered_seqs, vec![2, 3]);
+    assert_eq!(batch.plans.len(), 2);
+    assert_eq!(batch.plans[0].recovered_seq, 2);
+    assert_eq!(batch.plans[0].matched_near, 1);
+    assert_eq!(batch.plans[0].entries[0].target_path, "Documents/note.bin");
+    assert_eq!(batch.plans[1].recovered_seq, 3);
+    assert_eq!(batch.plans[1].matched_near, 1);
+    assert_eq!(batch.plans[1].entries[0].target_path, "Documents/note.bin");
+
+    // A recovered snapshot cannot also be an oracle.
+    let overlap =
+        limnium_core::reconstruct_many_with_options(&mut vault, &[2, 3], &[1, 2], &options)
+            .expect_err("overlap refused");
+    assert!(overlap.to_string().contains("cannot also be an oracle"));
+
+    let dest = work.join("multi-merge");
+    let merge_options = MergeOptions {
+        policy: MergePolicy::KeepAll,
+        reconstruct_seqs: vec![2, 3],
+        oracles: vec![1],
+        embedded_dates: false,
+        ..MergeOptions::default()
+    };
+    let report =
+        merge_with_options(&mut vault, &[], &dest, &merge_options).expect("multi-recovered merge");
+    assert!(report.reconstruction.is_none());
+    assert_eq!(report.reconstructions.len(), 2);
+    assert_eq!(report.reconstructions[0].recovered_seq, 2);
+    assert_eq!(report.reconstructions[1].recovered_seq, 3);
+    assert_eq!(report.materialized_files, 3);
+    let targets: Vec<&str> = report
+        .materialized
+        .iter()
+        .map(|entry| entry.target_path.as_str())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            "Documents/note.bin",
+            "Documents/note__s2.bin",
+            "Documents/note__s3.bin",
+        ]
+    );
+    for entry in &report.materialized {
+        assert_eq!(
+            entry.provenance,
+            if entry.seq == 1 {
+                None
+            } else {
+                Some(Provenance::Inferred)
+            },
+            "per-sequence provenance: {entry:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(dest.join("Documents/note.bin")).expect("base"),
+        base
+    );
+    assert_eq!(
+        fs::read(dest.join("Documents/note__s2.bin")).expect("seq2"),
+        prefix_short
+    );
+    assert_eq!(
+        fs::read(dest.join("Documents/note__s3.bin")).expect("seq3"),
+        prefix_long
+    );
 }

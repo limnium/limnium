@@ -250,12 +250,20 @@ pub enum Request {
         min_jaccard: f64,
         #[serde(default = "default_min_containment")]
         min_containment: f64,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        memory_budget_bytes: Option<u64>,
     },
     /// Recover original paths for a recovered snapshot from oracle
     /// snapshots (GUI Review summary; pure vault read plus bounded
     /// embedded-date extraction).
     Reconstruct {
         recovered: u64,
+        /// Additional recovered sequences for batch reconstruction (#343).
+        /// When non-empty, `recovered_seqs` supersedes `recovered`.
+        #[serde(default)]
+        recovered_seqs: Vec<u64>,
         #[serde(default)]
         oracles: Vec<u64>,
         #[serde(default = "default_min_jaccard")]
@@ -264,6 +272,10 @@ pub enum Request {
         min_containment: f64,
         #[serde(default = "default_true")]
         embedded_dates: bool,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        memory_budget_bytes: Option<u64>,
     },
     /// Flat listing of a snapshot for the GUI restore browser.
     RestoreListing {
@@ -286,9 +298,15 @@ pub enum Request {
         #[serde(default)]
         reconstruct: Option<u64>,
         #[serde(default)]
+        reconstruct_seqs: Vec<u64>,
+        #[serde(default)]
         oracles: Vec<u64>,
         #[serde(default = "default_true")]
         embedded_dates: bool,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        memory_budget_bytes: Option<u64>,
         #[serde(default)]
         force: bool,
     },

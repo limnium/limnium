@@ -71,6 +71,16 @@ pub enum VaultError {
         worst_case_bytes: u64,
         budget_bytes: u64,
     },
+    /// A consolidation run was refused because its estimated working
+    /// set exceeds the memory budget. Narrow the scope with path
+    /// prefixes or raise the budget deliberately.
+    #[error(
+        "consolidation memory budget exceeded: estimated working set ~{estimated_bytes} bytes exceeds memory budget {budget_bytes} bytes; narrow the scope with --path PREFIX (repeatable) or raise --memory-budget SIZE"
+    )]
+    ConsolidateMemoryBudgetExceeded {
+        estimated_bytes: u64,
+        budget_bytes: u64,
+    },
     /// A snapshot was cancelled by its progress callback (#57). The
     /// engine leaves the vault untouched: prior snapshots stay
     /// restorable and the vault remains usable.

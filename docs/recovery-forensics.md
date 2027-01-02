@@ -108,8 +108,9 @@ limnium --vault ~/lake gc --orphans            # preview: counts + bytes
 limnium --vault ~/lake gc --orphans --execute  # delete only unreferenced files
 ```
 
-`gc --orphans` consults the vault index and never removes a slab or
-parity sidecar registered to a live slab. Run it while no backup is in
+`gc --orphans` consults the vault index and tombstone manifest, and
+never removes a slab or parity sidecar registered to a live slab or
+kept on disk by a deferred tombstone. Run it while no backup is in
 flight (multi-host vaults expect quiescent writers, like `prune`).
 
 `limnium backup` refuses a source that contains the vault directory.
@@ -128,7 +129,17 @@ Sequence numbers are assigned in backup order; the examples below assume
 limnium --vault ~/lake consolidate analyze --json
 limnium --vault ~/lake consolidate analyze --seq 1 --seq 2 --seq 3 \
   --min-jaccard 0.25 --min-containment 0.80 --json
+# Scope one top-level folder at a time for very large vaults:
+limnium --vault ~/lake consolidate analyze --path Documents --json
 ```
+
+`--path PREFIX` (repeatable) restricts manifest-relative paths to the
+given prefix/subtree; analyze, reconstruct and merge all honor it, as do
+the per-file omission accounting in merge. Reports include
+`path_prefixes`, `logical_bytes_scanned`, `drops_scanned` and
+`estimated_memory_bytes`. A run whose estimate exceeds the host-derived
+memory budget is refused before clustering/materialization with guidance
+to narrow with `--path` or raise `--memory-budget SIZE`.
 
 - **Exact groups** collapse by manifest content identity (content-defined
   drop sequence or inline bytes). `reclaimable_exact_bytes` reports the
@@ -151,7 +162,17 @@ limnium --vault ~/lake consolidate analyze --seq 1 --seq 2 --seq 3 \
 ```sh
 limnium --vault ~/lake consolidate reconstruct 2 \
   --oracle 1 --oracle 3 --min-jaccard 0.25 --min-containment 0.80 --json
+# Multiple recovered batches against shared oracle snapshots:
+limnium --vault ~/lake consolidate reconstruct 2 3 \
+  --oracle 1 --path Documents --json
 ```
+
+A single recovered sequence keeps the single-plan JSON shape
+(`recovered_seq`, `entries`, …). Passing multiple recovered sequences
+prints a batch report with `recovered_seqs`, `oracle_seqs` and one plan
+per recovered sequence in ascending sequence order; oracle manifests and
+drop indexes are loaded once, and each plan carries its own provenance
+and `estimated_memory_bytes`. Recovered sequences cannot also be oracles.
 
 Oracle snapshots are consulted in the order given (a Time Machine
 snapshot first, then other trusted copies). Matching runs in this order:
@@ -230,6 +251,16 @@ limnium --vault ~/lake consolidate merge \
   merged snapshot is used as an oracle. The recovered seq must be in the
   merged selection and cannot also be an oracle.
 - Omit `--reconstruct` for the legacy flat-path merge.
+- Repeat `--reconstruct` for multiple recovered batches (for example
+  `--reconstruct 2 --reconstruct 3 --oracle 1`). Each recovered
+  sequence keeps its own provenance in the report; `reconstruction` is
+  populated for a single recovered sequence and `reconstructions` lists
+  every plan when multiple are given. Target collisions are resolved
+  deterministically with per-sequence suffixes (`name__s<seq>.ext`,
+  then `-2`, `-3`, … in planned target/sequence/path order).
+- `--path PREFIX` (repeatable) scopes analysis, reconstruction,
+  uncovered-file scans and tree-omission accounting to the same
+  manifest-relative subtrees.
 - Target collisions (for example two fragments reconstructed to the same
   oracle path under `keep-all`, even from the same snapshot) are
   deterministically disambiguated as `name__s<seq>.ext` then
