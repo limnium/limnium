@@ -65,9 +65,37 @@ that can make a snapshot fail; flags a vault directory
 inside the source tree; reports vault-volume free space; and classifies
 single-snapshot worst-case memory risk (`low`, `moderate`, `high`,
 `extreme`) because the current engine write path retains newly stored
-compressed bytes in memory until the snapshot artifact is assembled. It
-also lists top-level `suggested_batches` sized against the 64 GiB batch
-target so multi-terabyte sources can be split into verified snapshots.
+compressed slabs in memory until the snapshot artifact is assembled.
+
+The worst-case working set is estimated as `1.25 × logical bytes + 256
+MiB` (incompressible output can exceed input size slightly, plus engine
+buffers and metadata). The default safe budget is a quarter of physical
+RAM clamped to 512 MiB–8 GiB (4 GiB when host RAM is unknown), reported as
+`memory_budget_bytes` alongside `system_memory_bytes` and
+`memory_budget_exceeded`. **`limnium backup` refuses a source whose
+worst-case working set exceeds the budget before any engine write
+starts**, so an oversized source cannot drive the machine into swap or
+leave partial slabs behind. Raise the budget deliberately with
+`--memory-budget SIZE` (for example `limnium backup … --memory-budget
+8GB`) only when the host has enough free RAM; otherwise split the source
+into smaller snapshots. `suggested_batches` uses a 4 GiB target further
+clamped to the safe logical size for the active budget. The refusal
+error names both the worst case and the budget.
+
+An interrupted or failed backup can leave unregistered content-addressed
+slab sidecars (`slab-*.bin`, optional `.ec` parity) and atomic-write
+temp files (`.*.tmp`) in the vault even though no snapshot was
+committed. Sweep them explicitly (preview first, then execute):
+
+```sh
+limnium --vault ~/lake gc --orphans            # preview: counts + bytes
+limnium --vault ~/lake gc --orphans --execute  # delete only unreferenced files
+```
+
+`gc --orphans` consults the vault index and never removes a slab or
+parity sidecar registered to a live slab. Run it while no backup is in
+flight (multi-host vaults expect quiescent writers, like `prune`).
+
 `limnium backup` refuses a source that contains the vault directory.
 
 `--recovered` is stored on the catalog entry (`SnapshotEntry.recovered`),

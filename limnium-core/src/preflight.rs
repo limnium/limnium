@@ -9,17 +9,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VaultError};
-use crate::policy::available_space_bytes;
+use crate::policy::{
+    available_space_bytes, default_snapshot_memory_budget_bytes, snapshot_safe_logical_bytes,
+    snapshot_worst_case_memory_bytes, system_memory_bytes,
+};
 
 /// Default maximum entries walked by one preflight scan.
 pub const DEFAULT_PREFLIGHT_MAX_ENTRIES: u64 = 5_000_000;
-/// Default batch target size (64 GiB) used to flag oversized top-level
-/// source entries.
-pub const DEFAULT_PREFLIGHT_TARGET_BATCH_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Default batch target size (4 GiB) used to flag oversized top-level
+/// source entries. The effective target is further clamped to what the
+/// host's single-snapshot memory budget can safely hold.
+pub const DEFAULT_PREFLIGHT_TARGET_BATCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum number of sample paths retained per finding category.
 pub const MAX_PREFLIGHT_SAMPLES: usize = 32;
 
-const GIB: u64 = 1024 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const SF_DATALESS_FLAG: u32 = 0x4000_0000;
 
@@ -34,6 +37,10 @@ pub struct PreflightOptions {
     /// Hard stop for directory entries walked (the scan is marked
     /// `truncated` beyond this).
     pub max_entries: u64,
+    /// Override the single-snapshot memory budget in bytes. `None`
+    /// uses the host-derived safe default (a quarter of physical RAM,
+    /// clamped to 512 MiB–8 GiB).
+    pub memory_budget_bytes: Option<u64>,
 }
 
 impl Default for PreflightOptions {
@@ -42,6 +49,7 @@ impl Default for PreflightOptions {
             vault_dir: None,
             target_batch_bytes: DEFAULT_PREFLIGHT_TARGET_BATCH_BYTES,
             max_entries: DEFAULT_PREFLIGHT_MAX_ENTRIES,
+            memory_budget_bytes: None,
         }
     }
 }
@@ -86,6 +94,17 @@ pub struct BackupPreflightReport {
     /// incompressible bytes are retained in memory by the current
     /// engine write path until the snapshot artifact is assembled.
     pub worst_case_memory_bytes: u64,
+    /// Host physical RAM in bytes when detectable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_memory_bytes: Option<u64>,
+    /// Safe single-snapshot memory budget in bytes (default derived
+    /// from host RAM, or the explicit override).
+    #[serde(default)]
+    pub memory_budget_bytes: u64,
+    /// Whether a backup of this source would be refused because its
+    /// worst-case memory footprint exceeds the budget.
+    #[serde(default)]
+    pub memory_budget_exceeded: bool,
     /// `low`, `moderate`, `high`, or `extreme`.
     pub memory_risk: String,
     pub target_batch_bytes: u64,
@@ -100,7 +119,7 @@ struct PreflightScanner<'a> {
 }
 
 impl<'a> PreflightScanner<'a> {
-    fn new(source: &Path, options: &'a PreflightOptions) -> Self {
+    fn new(source: &Path, options: &'a PreflightOptions, memory_budget_bytes: u64) -> Self {
         Self {
             options,
             report: BackupPreflightReport {
@@ -126,6 +145,9 @@ impl<'a> PreflightScanner<'a> {
                 vault_path: None,
                 vault_free_bytes: None,
                 worst_case_memory_bytes: 0,
+                system_memory_bytes: system_memory_bytes(),
+                memory_budget_bytes,
+                memory_budget_exceeded: false,
                 memory_risk: "low".to_string(),
                 target_batch_bytes: options.target_batch_bytes,
                 suggested_batches: Vec::new(),
@@ -248,8 +270,11 @@ impl<'a> PreflightScanner<'a> {
             self.report.vault_path = Some(vault_dir.to_string_lossy().to_string());
             self.report.vault_free_bytes = available_free_space(vault_dir);
         }
-        self.report.worst_case_memory_bytes = self.report.logical_bytes;
-        let (risk, memory_warning) = memory_risk(self.report.logical_bytes);
+        self.report.worst_case_memory_bytes =
+            snapshot_worst_case_memory_bytes(self.report.logical_bytes);
+        let budget = self.report.memory_budget_bytes;
+        self.report.memory_budget_exceeded = self.report.worst_case_memory_bytes > budget;
+        let (risk, memory_warning) = memory_risk(self.report.worst_case_memory_bytes, budget);
         self.report.memory_risk = risk.to_string();
 
         if self.report.vault_inside_source {
@@ -294,7 +319,7 @@ impl<'a> PreflightScanner<'a> {
             ));
         }
         if let Some(warning) = memory_warning {
-            self.report.warnings.push(warning.to_string());
+            self.report.warnings.push(warning);
         }
         if let Some(free) = self.report.vault_free_bytes {
             if free < self.report.logical_bytes {
@@ -325,7 +350,15 @@ pub fn backup_preflight(
             source.display()
         )));
     }
-    let mut scanner = PreflightScanner::new(source, options);
+    let mut resolved = options.clone();
+    let memory_budget_bytes = resolved
+        .memory_budget_bytes
+        .unwrap_or_else(default_snapshot_memory_budget_bytes);
+    let safe_logical = snapshot_safe_logical_bytes(memory_budget_bytes);
+    if resolved.target_batch_bytes == 0 || resolved.target_batch_bytes > safe_logical {
+        resolved.target_batch_bytes = safe_logical;
+    }
+    let mut scanner = PreflightScanner::new(source, &resolved, memory_budget_bytes);
     let read_dir = fs::read_dir(source)?;
     let mut children: Vec<PathBuf> = Vec::new();
     for entry in read_dir {
@@ -351,7 +384,7 @@ pub fn backup_preflight(
             split_suggested: false,
         };
         scanner.walk(&child, &rel, &mut bucket);
-        bucket.split_suggested = bucket.logical_bytes > options.target_batch_bytes;
+        bucket.split_suggested = bucket.logical_bytes > resolved.target_batch_bytes;
         scanner.report.suggested_batches.push(bucket);
     }
     Ok(scanner.finalize(source))
@@ -373,30 +406,62 @@ pub fn ensure_vault_outside_source(source: &Path, vault_dir: &Path) -> Result<()
     Ok(())
 }
 
-fn memory_risk(logical_bytes: u64) -> (&'static str, Option<&'static str>) {
-    if logical_bytes <= 8 * GIB {
+fn memory_risk(worst_case_bytes: u64, budget_bytes: u64) -> (&'static str, Option<String>) {
+    if budget_bytes == 0 {
+        return (
+            "extreme",
+            Some("memory budget is 0 bytes; pass a positive --memory-budget".to_string()),
+        );
+    }
+    if worst_case_bytes <= budget_bytes / 2 {
         ("low", None)
-    } else if logical_bytes <= 64 * GIB {
-        (
-            "moderate",
-            Some(
-                "source exceeds 8 GiB; monitor memory during the snapshot and consider splitting into batches",
-            ),
-        )
-    } else if logical_bytes <= 512 * GIB {
+    } else if worst_case_bytes <= budget_bytes {
+        let warning = if worst_case_bytes > budget_bytes / 4 * 3 {
+            Some(format!(
+                "worst-case snapshot memory {} is close to the {} safe budget; split into batches of at most {} logical bytes",
+                human_bytes(worst_case_bytes),
+                human_bytes(budget_bytes),
+                human_bytes(snapshot_safe_logical_bytes(budget_bytes)),
+            ))
+        } else {
+            None
+        };
+        ("moderate", warning)
+    } else if worst_case_bytes <= budget_bytes.saturating_mul(2) {
         (
             "high",
-            Some(
-                "source exceeds 64 GiB; the engine retains new compressed bytes in memory for a snapshot — split into top-level batches and verify each",
-            ),
+            Some(format!(
+                "worst-case snapshot memory {} exceeds the {} safe memory budget; backup will refuse this source — split into batches of at most {} logical bytes or raise --memory-budget",
+                human_bytes(worst_case_bytes),
+                human_bytes(budget_bytes),
+                human_bytes(snapshot_safe_logical_bytes(budget_bytes)),
+            )),
         )
     } else {
         (
             "extreme",
-            Some(
-                "source exceeds 512 GiB; do not snapshot in one invocation — split into suggested top-level batches of at most the target batch size",
-            ),
+            Some(format!(
+                "worst-case snapshot memory {} far exceeds the {} safe memory budget; backup will refuse this source — split into batches of at most {} logical bytes or raise --memory-budget",
+                human_bytes(worst_case_bytes),
+                human_bytes(budget_bytes),
+                human_bytes(snapshot_safe_logical_bytes(budget_bytes)),
+            )),
         )
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
     }
 }
 
@@ -555,6 +620,47 @@ mod tests {
         assert!(!documents.split_suggested);
         assert_eq!(documents.files, 2);
         assert!(documents.allocated_bytes >= documents.logical_bytes);
+    }
+
+    #[test]
+    fn flags_memory_budget_exceeded_and_clamps_batch_target() {
+        let temp = TempDir::new("memory-budget");
+        let src = temp.0.join("src");
+        fs::create_dir_all(src.join("Movies")).expect("mkdir");
+        fs::write(src.join("Movies/reel.bin"), vec![3u8; 1024]).expect("write");
+        let budget = crate::policy::SNAPSHOT_MEMORY_OVERHEAD_BYTES + 128;
+        let options = PreflightOptions {
+            memory_budget_bytes: Some(budget),
+            target_batch_bytes: 512,
+            ..PreflightOptions::default()
+        };
+        let report = backup_preflight(&src, &options).expect("preflight");
+        assert_eq!(report.memory_budget_bytes, budget);
+        assert!(report.memory_budget_exceeded);
+        assert_eq!(report.memory_risk, "high");
+        assert_eq!(
+            report.worst_case_memory_bytes,
+            1024 + 256 + 256 * 1024 * 1024
+        );
+        assert_eq!(
+            report.target_batch_bytes,
+            crate::policy::snapshot_safe_logical_bytes(budget)
+        );
+        assert!(report.suggested_batches[0].split_suggested);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("memory budget") && warning.contains("refuse")));
+        // A later explicit override shows up in the report too.
+        let generous = PreflightOptions {
+            memory_budget_bytes: Some(crate::policy::MAX_SNAPSHOT_MEMORY_BUDGET_BYTES),
+            target_batch_bytes: 512,
+            ..PreflightOptions::default()
+        };
+        let report = backup_preflight(&src, &generous).expect("preflight");
+        assert!(!report.memory_budget_exceeded);
+        assert_eq!(report.memory_risk, "low");
+        assert_eq!(report.target_batch_bytes, 512);
     }
 
     #[test]

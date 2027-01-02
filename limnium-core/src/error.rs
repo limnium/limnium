@@ -58,6 +58,19 @@ pub enum VaultError {
     Core(#[from] limnifs_core::error::CoreError),
     #[error("{0}")]
     Write(limnifs_write::WriteError),
+    /// A snapshot was refused because its worst-case in-memory
+    /// working set exceeds the host's safe single-snapshot memory
+    /// budget. The current engine write path retains compressed slabs
+    /// in memory until the artifact is assembled; split the source
+    /// into smaller batches or raise `--memory-budget` deliberately.
+    #[error(
+        "snapshot memory budget exceeded: {source_path} worst-case working set ~{worst_case_bytes} bytes exceeds safe single-snapshot budget {budget_bytes} bytes; split the source into smaller batches or pass --memory-budget SIZE to override"
+    )]
+    MemoryBudgetExceeded {
+        source_path: String,
+        worst_case_bytes: u64,
+        budget_bytes: u64,
+    },
     /// A snapshot was cancelled by its progress callback (#57). The
     /// engine leaves the vault untouched: prior snapshots stay
     /// restorable and the vault remains usable.

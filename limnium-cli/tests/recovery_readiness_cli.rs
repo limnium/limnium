@@ -200,3 +200,162 @@ fn backup_plan_rejects_daemon_and_non_directory_sources() {
     assert!(!daemon.status.success());
     assert!(format!("{}{}", stdout(&daemon), stderr(&daemon)).contains("local read-only"));
 }
+
+#[test]
+fn backup_refuses_over_memory_budget_and_plan_reports_it() {
+    let work = Work::new("memory-budget");
+    let vault = work.path.join("vault");
+    let source = work.path.join("source");
+    write(&source.join("Movies/reel.bin"), &vec![9u8; 8192]);
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+
+    let plan = run_in(
+        &vault,
+        &[
+            "--json",
+            "backup",
+            source.to_str().expect("utf8"),
+            "--plan",
+            "--memory-budget",
+            "1KB",
+        ],
+    );
+    assert_ok(&plan, "plan with tiny budget");
+    let report = json_stdout(&plan);
+    assert_eq!(report["memory_budget_exceeded"], true);
+    assert!(report["memory_budget_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(report["warnings"]
+        .as_array()
+        .expect("warnings")
+        .iter()
+        .any(|warning| warning
+            .as_str()
+            .is_some_and(|text| text.contains("memory budget"))));
+    let human = run_in(
+        &vault,
+        &[
+            "backup",
+            source.to_str().expect("utf8"),
+            "--plan",
+            "--memory-budget",
+            "1KB",
+        ],
+    );
+    assert_ok(&human, "human plan with tiny budget");
+    assert!(
+        stdout(&human).contains("EXCEEDS BUDGET"),
+        "human plan: {}",
+        stdout(&human)
+    );
+
+    let refused = run_in(
+        &vault,
+        &[
+            "--json",
+            "backup",
+            source.to_str().expect("utf8"),
+            "--memory-budget",
+            "1KB",
+        ],
+    );
+    assert!(!refused.status.success(), "over-budget backup must fail");
+    let message = format!("{}{}", stdout(&refused), stderr(&refused));
+    assert!(
+        message.contains("snapshot memory budget exceeded"),
+        "refusal names memory budget: {message}"
+    );
+    let listed = run_in(&vault, &["--json", "snapshots"]);
+    assert_ok(&listed, "snapshots after refusal");
+    assert_eq!(
+        json_stdout(&listed).as_array().map_or(0, Vec::len),
+        0,
+        "refused backup wrote no snapshot"
+    );
+
+    let allowed = run_in(
+        &vault,
+        &[
+            "--json",
+            "backup",
+            source.to_str().expect("utf8"),
+            "--memory-budget",
+            "1GB",
+        ],
+    );
+    assert_ok(&allowed, "explicit 1GB budget allows snapshot");
+    let listed = run_in(&vault, &["--json", "snapshots"]);
+    assert_ok(&listed, "snapshots after override");
+    assert_eq!(json_stdout(&listed).as_array().map_or(0, Vec::len), 1);
+}
+
+#[test]
+fn gc_orphans_reclaims_interrupted_slab_and_temp_files() {
+    let work = Work::new("orphans");
+    let vault = work.path.join("vault");
+    let source = work.path.join("source");
+    let payload: Vec<u8> = (0..8192u32)
+        .map(|i| u8::try_from(i % 251).expect("byte"))
+        .collect();
+    write(&source.join("data.bin"), &payload);
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    let backup = run_in(
+        &vault,
+        &[
+            "--json",
+            "backup",
+            source.to_str().expect("utf8"),
+            "--memory-budget",
+            "1GB",
+        ],
+    );
+    assert_ok(&backup, "backup");
+    let live_slabs: Vec<String> = fs::read_dir(&vault)
+        .expect("read vault")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| {
+            name.starts_with("slab-")
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        })
+        .collect();
+    assert!(!live_slabs.is_empty(), "snapshot wrote a live slab");
+    let orphan = vault.join("slab-9999-deadbeef.bin");
+    let parity = vault.join("slab-9999-deadbeef.bin.ec");
+    let temp = vault.join(".slab-9999-deadbeef.bin.4242-0-1.tmp");
+    write(&orphan, b"orphan slab");
+    write(&parity, b"orphan parity");
+    write(&temp, b"partial temp");
+
+    let preview = run_in(&vault, &["--json", "gc", "--orphans"]);
+    assert_ok(&preview, "gc orphans preview");
+    let report = json_stdout(&preview);
+    assert_eq!(report["executed"], false);
+    assert_eq!(report["orphan_slabs"], 1);
+    assert_eq!(report["orphan_parity_files"], 1);
+    assert_eq!(report["temp_files"], 1);
+    assert_eq!(report["reclaimed_files"], 0);
+    assert!(orphan.exists() && parity.exists() && temp.exists());
+
+    let human = run_in(&vault, &["gc", "--orphans"]);
+    assert_ok(&human, "human gc orphans preview");
+    assert!(
+        stdout(&human).contains("gc orphans dry-run:"),
+        "{}",
+        stdout(&human)
+    );
+
+    let sweep = run_in(&vault, &["--json", "gc", "--orphans", "--execute"]);
+    assert_ok(&sweep, "gc orphans execute");
+    let report = json_stdout(&sweep);
+    assert_eq!(report["executed"], true);
+    assert_eq!(report["reclaimed_files"], 3);
+    assert!(!orphan.exists() && !parity.exists() && !temp.exists());
+    for slab in &live_slabs {
+        assert!(vault.join(slab).exists(), "live slab kept: {slab}");
+    }
+    let listed = run_in(&vault, &["--json", "snapshots"]);
+    assert_ok(&listed, "snapshots after sweep");
+    assert_eq!(json_stdout(&listed).as_array().map_or(0, Vec::len), 1);
+}
