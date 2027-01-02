@@ -4,9 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Command, Output};
 
 struct Work {
     path: PathBuf,
@@ -324,6 +327,7 @@ fn batch_backup_peak_rss_stays_bounded_on_large_source() {
     );
 }
 
+#[cfg(unix)]
 fn assert_tree_matches(source: &Path, restored: &Path) {
     fn walk(source: &Path, restored: &Path, dir: &Path) {
         let entries = fs::read_dir(dir).expect("read restored dir");
