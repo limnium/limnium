@@ -447,8 +447,8 @@ fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
 }
 
 #[cfg(not(unix))]
-fn allocated_bytes(_metadata: &fs::Metadata) -> u64 {
-    0
+fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
+    metadata.len()
 }
 
 #[cfg(unix)]
