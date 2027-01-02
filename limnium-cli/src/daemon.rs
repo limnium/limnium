@@ -7318,6 +7318,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ai_ask_over_ipc_passes_history_and_tools_to_the_model() {
         let dir = temp_dir("ai-ask-history-tools-ipc");
         let vault_dir = dir.join("vault");
@@ -7391,7 +7392,25 @@ mod tests {
         assert_eq!(value["answer"], "tools answer");
         let bodies = mock.bodies();
         let last = bodies.last().expect("last request");
-        assert_eq!(last["tools"].as_array().map(Vec::len), Some(4));
+        let tool_names: Vec<&str> = last["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(tool_names.len(), 8, "{tool_names:?}");
+        for expected in [
+            "find_snapshots",
+            "search_files",
+            "file_versions",
+            "snapshot_diff",
+            "restore_preview",
+        ] {
+            assert!(
+                tool_names.contains(&expected),
+                "{expected} in {tool_names:?}"
+            );
+        }
 
         // Dry run with tools previews the schema and sends nothing.
         let before = mock.request_count();
@@ -7600,7 +7619,7 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         for body in &bodies {
             assert_eq!(body["stream"], true);
-            assert_eq!(body["tools"].as_array().map(Vec::len), Some(4));
+            assert_eq!(body["tools"].as_array().map(Vec::len), Some(8));
         }
 
         drop(shared);
