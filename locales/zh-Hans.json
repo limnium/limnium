@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "已签名目录锚点：显示、签名或验证目录头（对 `catalog.json` 的回滚检测）",
     "cli.cmd.compliance.about": "签名合规报告：汇总保留期、完整性、合法保留与 RPO 证据，签名、验证并标记漂移 (#210)",
     "cli.cmd.custody.about": "证据保管链案件文件 (#328)：生成、签名并验证快照报告，并出具与案件绑定的选择性披露证明",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "阈值继承与紧急访问工具包 (#329)：组合包含 M-of-N 密钥分片与防护措施恢复包，并验证工具包。报告中绝不输出分片内容",
     "cli.cmd.device.about": "iPhone/iPad 设备备份：检查或导入本地备份；校验设备快照 (#94)",
     "cli.cmd.disk.about": "块设备与虚拟机磁盘映像备份：对 raw 或 qcow2 映像进行快照、还原和导出 (#251)",

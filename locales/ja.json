@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "署名付きカタログアンカー: カタログヘッドの表示・署名・検証（`catalog.json` のロールバック検出）",
     "cli.cmd.compliance.about": "署名付きコンプライアンスレポート: 保存期間・整合性・リーガルホールド・RPO の証拠を収集して署名・検証し、ドリフトを検出 (#210)",
     "cli.cmd.custody.about": "証拠の連鎖ケースファイル (#328): スナップショットレポートを作成・署名・検証し、ケースに結び付いた選択的開示証明を発行",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "しきい値レガシーおよび緊急アクセスキット (#329): M-of-N 鍵シェアとガードレールで復旧バンドルを構成し、キットを検証。シェアはレポートに出力されません",
     "cli.cmd.device.about": "iPhone/iPad デバイスバックアップ: ローカルバックアップの検査・取り込みとデバイススナップショットの検証 (#94)",
     "cli.cmd.disk.about": "ブロックデバイスおよび VM ディスクイメージのバックアップ: raw または qcow2 イメージのスナップショット、復元、エクスポート (#251)",

@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "Ancora firmata del catalogo: mostra, firma o verifica la testa del catalogo (rilevamento di rollback per `catalog.json`)",
     "cli.cmd.compliance.about": "Report di conformità firmato: raccoglie evidenze di conservazione, integrità, blocco legale e RPO, lo firma, lo verifica e segnala le deviazioni (#210)",
     "cli.cmd.custody.about": "Fascicoli di catena di custodia (#328): creare, firmare e verificare report degli snapshot ed emettere prove di divulgazione selettiva legate al caso",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "Kit di eredità e accesso di emergenza a soglia (#329): comporre un pacchetto di ripristino con quote di chiave M-di-N e salvaguardie, e verificare un kit. Le quote non vengono mai stampate nei report",
     "cli.cmd.device.about": "Backup di dispositivi iPhone/iPad: ispeziona o importa un backup locale; verifica gli snapshot del dispositivo (#94)",
     "cli.cmd.disk.about": "Backup di dispositivi a blocchi e immagini disco di VM: snapshot di immagini raw o qcow2, ripristino ed esportazione (#251)",

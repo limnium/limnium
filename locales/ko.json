@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "서명된 카탈로그 앵커: 카탈로그 헤드 표시, 서명 또는 검증(`catalog.json` 롤백 감지)",
     "cli.cmd.compliance.about": "서명된 컴플라이언스 보고서: 보존 기간·무결성·리걸 홀드·RPO 증거를 수집해 서명·검증하고 드리프트를 표시 (#210)",
     "cli.cmd.custody.about": "증거 보관 연쇄 사건 파일 (#328): 스냅샷 보고서를 생성·서명·검증하고 사건에 결합된 선택적 공개 증명을 발급",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "임계값 레거시 및 비상 접근 키트 (#329): M-of-N 키 조각과 가드레일로 복구 번들을 구성하고 키트를 검증합니다. 조각은 보고서에 출력되지 않습니다",
     "cli.cmd.device.about": "iPhone/iPad 기기 백업: 로컬 백업 검사 또는 가져오기, 기기 스냅샷 검증 (#94)",
     "cli.cmd.disk.about": "블록 장치 및 VM 디스크 이미지 백업: raw 또는 qcow2 이미지 스냅샷, 복원 및 내보내기 (#251)",

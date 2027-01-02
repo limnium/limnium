@@ -236,6 +236,8 @@
     "cli.cmd.anchor.about": "Signed catalog anchor: show, sign, or verify the catalog head (rollback detection for `catalog.json`)",
     "cli.cmd.compliance.about": "Signed compliance report: gather retention, integrity, hold, and RPO evidence, sign it, verify it, and flag drift (#210)",
     "cli.cmd.custody.about": "Chain-of-custody evidence case files (#328): build, sign and verify snapshot reports, and emit case-bound selective-disclosure proofs",
+    "cli.cmd.portable.about": "Self-contained portable vault-on-stick kit (#332): package binaries, a vault copy or air-gap export reference, restore scripts, SHA256SUMS and a static index.html, and verify a kit",
+    "cli.cmd.ingest.about": "Verified camera-card and removable-media ingest (#331): copy files into a dated library layout with hashing and read-back verification, skip symlinks and special files, record exact and optional near duplicates, and optionally snapshot the library into the vault. Never modifies the source or ejects media",
     "cli.cmd.legacy.about": "Threshold legacy and emergency-access kits (#329): compose a recovery bundle with M-of-N key shares and guardrails, and verify a kit. Shares are never printed in reports",
     "cli.cmd.device.about": "iPhone/iPad device backup: inspect or import a local backup; verify device snapshots (#94)",
     "cli.cmd.disk.about": "Block-device and VM disk-image backup: snapshot raw or qcow2 images, restore, and export (#251)",

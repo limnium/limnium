@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 
 use common::MockAi;
 use limnium_core::ai::{
-    answer_question, answer_question_with_options, ask_space_context, ask_vault_context,
-    bound_ask_history, build_ask_prompt, build_ask_prompt_with_history,
-    build_duplicate_review_prompt, complete_json, parse_json_content, preview_request,
-    preview_request_with_options, prompt_digest, prompt_digest_with_history, redact_endpoint,
-    review_duplicates, test_connection, validate_ai_endpoint, validate_duplicate_review_response,
-    AiAskReport, AiClient, AiConfig, AiDuplicateReviewOptions, AiDuplicateSuggestion, AskContext,
-    AskHistoryTurn, AskOptions, AskSnapshotRow, AskSpaceContext, AskSpaceDirRow, AskSpaceFileRow,
-    AskVaultContext, DuplicateReviewPrompt, ASK_MAX_CONTEXT_BYTES, ASK_MAX_HISTORY_ANSWER_CHARS,
+    answer_question, answer_question_with_options, answer_question_with_options_and_backend,
+    ask_space_context, ask_vault_context, bound_ask_history, build_ask_prompt,
+    build_ask_prompt_with_history, build_duplicate_review_prompt, complete_json,
+    parse_json_content, preview_request, preview_request_with_options, prompt_digest,
+    prompt_digest_with_history, redact_endpoint, review_duplicates, test_connection,
+    validate_ai_endpoint, validate_duplicate_review_response, AiAskReport, AiClient, AiConfig,
+    AiDuplicateReviewOptions, AiDuplicateSuggestion, AskContext, AskHistoryTurn, AskOptions,
+    AskSnapshotRow, AskSpaceContext, AskSpaceDirRow, AskSpaceFileRow, AskVaultContext,
+    DuplicateReviewPrompt, ASK_MAX_CONTEXT_BYTES, ASK_MAX_HISTORY_ANSWER_CHARS,
     ASK_MAX_HISTORY_BYTES, ASK_MAX_HISTORY_TURNS, ASK_MAX_QUESTION_CHARS,
-    ASK_MAX_TOOL_CALLS_PER_RESPONSE, ASK_MAX_TOOL_CALLS_TOTAL, MAX_OUTPUT_TOKENS_CAP,
+    ASK_MAX_TOOL_CALLS_PER_RESPONSE, ASK_MAX_TOOL_CALLS_TOTAL, ASK_VAULT_TOOL_MAX_RESULT_BYTES,
+    MAX_OUTPUT_TOKENS_CAP,
 };
 use limnium_core::duplicates::{
     ChunkSizes, ClusterEvidence, DuplicateCluster, DuplicateKind, DuplicateMember,
@@ -2895,5 +2897,187 @@ fn streamed_tool_loop_usage_is_honest_when_omitted() {
     assert!(
         report2.estimated_cost_usd.is_none(),
         "partial usage -> no cost"
+    );
+}
+
+#[test]
+fn vault_tools_are_advertised_and_dispatched_only_with_a_backend() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls = [
+        tool_call("v1", "search_files", r#"{"query":"plan","limit":3}"#),
+        tool_call(
+            "v2",
+            "restore_preview",
+            r#"{"seq":1,"path":"docs/plan.txt"}"#,
+        ),
+    ];
+    mock.queue_raw(200, &tool_completion(&calls, Some((10, 5, 15))));
+    mock.queue_content("plan changed in snapshot 2");
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut backend = |name: &str, raw: &str| -> Result<String, String> {
+        seen.push((name.to_string(), raw.to_string()));
+        Ok(format!("{{\"tool\":\"{name}\"}}"))
+    };
+    let report = answer_question_with_options_and_backend(
+        &config,
+        "when did plan change",
+        &tool_ctx(),
+        &options,
+        false,
+        Some(&mut backend),
+        &mut |_| {},
+    )
+    .expect("ask with vault backend");
+    assert_eq!(report.answer, "plan changed in snapshot 2");
+    assert_eq!(seen.len(), 2, "backend called once per vault tool call");
+    assert_eq!(seen[0].0, "search_files");
+    assert!(seen[0].1.contains("plan"), "{}", seen[0].1);
+    assert_eq!(seen[1].0, "restore_preview");
+    assert!(seen[1].1.contains("docs/plan.txt"), "{}", seen[1].1);
+    assert_eq!(report.tool_calls.len(), 2);
+    assert_eq!(report.tool_calls[0].name, "search_files");
+    assert_eq!(report.tool_calls[1].name, "restore_preview");
+    assert!(report
+        .tool_calls
+        .iter()
+        .all(|record| record.error.is_none()));
+
+    let requests = mock.requests();
+    let tools = requests[0].body["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 8, "4 metadata + 4 vault tools: {names:?}");
+    for expected in [
+        "find_snapshots",
+        "search_files",
+        "file_versions",
+        "snapshot_diff",
+        "restore_preview",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
+    }
+    let results = tool_results(&requests[1]);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].1.contains("search_files"));
+    assert!(results[1].1.contains("restore_preview"));
+
+    // Dry run previews the vault tool schema without invoking the backend.
+    let dry_mock = MockAi::start();
+    let dry_config = base_config(dry_mock.endpoint());
+    let mut called = false;
+    let mut dry_backend = |_name: &str, _raw: &str| -> Result<String, String> {
+        called = true;
+        Ok("{}".to_string())
+    };
+    let dry = answer_question_with_options_and_backend(
+        &dry_config,
+        "q",
+        &tool_ctx(),
+        &options,
+        true,
+        Some(&mut dry_backend),
+        &mut |_| {},
+    )
+    .expect("dry run with vault backend");
+    assert!(!called, "dry run never invokes the backend");
+    assert!(dry.preview.as_ref().expect("preview").tools);
+    assert!(dry
+        .notes
+        .iter()
+        .any(|note| note.contains("vault tool schema")));
+    assert!(dry_mock.requests().is_empty(), "dry run sends nothing");
+}
+
+#[test]
+fn vault_tool_backend_errors_and_oversized_payloads_become_bounded_tool_errors() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls = [
+        tool_call("e1", "file_versions", r#"{"path":"docs/a.txt"}"#),
+        tool_call("e2", "snapshot_diff", r#"{"from_seq":1,"to_seq":2}"#),
+        tool_call("e3", "unknown_tool", "{}"),
+    ];
+    mock.queue_raw(200, &tool_completion(&calls, None));
+    mock.queue_content("recovered");
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let mut backend = |name: &str, _raw: &str| -> Result<String, String> {
+        match name {
+            "file_versions" => {
+                Err("path `docs/a.txt` not found in any selected snapshot".to_string())
+            }
+            "snapshot_diff" => Ok("x".repeat(ASK_VAULT_TOOL_MAX_RESULT_BYTES + 1)),
+            _ => Ok("{}".to_string()),
+        }
+    };
+    let report = answer_question_with_options_and_backend(
+        &config,
+        "q",
+        &tool_ctx(),
+        &options,
+        false,
+        Some(&mut backend),
+        &mut |_| {},
+    )
+    .expect("ask");
+    assert_eq!(report.answer, "recovered");
+    assert_eq!(report.tool_calls.len(), 3);
+    let first = report.tool_calls[0].error.as_deref().expect("error");
+    assert!(first.contains("not found"), "{first}");
+    let second = report.tool_calls[1].error.as_deref().expect("error");
+    assert!(second.contains("cap"), "{second}");
+    let third = report.tool_calls[2].error.as_deref().expect("error");
+    assert!(third.contains("unknown tool"), "{third}");
+    for (_, content) in tool_results(&mock.requests()[1]) {
+        let value: serde_json::Value = serde_json::from_str(&content).expect("error json");
+        assert!(
+            value["error"].as_str().is_some_and(|text| !text.is_empty()),
+            "{content}"
+        );
+    }
+    assert!(
+        report.tool_calls[0].result_bytes < 300,
+        "error payload is bounded"
+    );
+}
+
+#[test]
+fn vault_tools_are_unknown_without_a_backend() {
+    let mock = MockAi::start();
+    let mut config = base_config(mock.endpoint());
+    config.max_requests_per_call = 2;
+    let calls = [tool_call("n1", "search_files", r#"{"query":"plan"}"#)];
+    mock.queue_raw(200, &tool_completion(&calls, None));
+    mock.queue_content("no vault tools here");
+    let options = AskOptions {
+        tools: true,
+        ..AskOptions::default()
+    };
+    let report =
+        answer_question_with_options(&config, "q", &tool_ctx(), &options, false, &mut |_| {})
+            .expect("ask");
+    assert_eq!(report.answer, "no vault tools here");
+    let error = report.tool_calls[0].error.as_deref().expect("error");
+    assert!(error.contains("unknown tool"), "{error}");
+    let requests = mock.requests();
+    let tools = requests[0].body["tools"].as_array().expect("tools");
+    assert_eq!(
+        tools.len(),
+        4,
+        "no vault tools advertised without a backend"
     );
 }

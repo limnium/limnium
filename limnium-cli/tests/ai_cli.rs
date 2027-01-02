@@ -2344,7 +2344,24 @@ fn ai_ask_tools_require_budget_prints_trace_and_previews() {
     assert_eq!(live["usage"]["total_tokens"], 25);
     assert_eq!(mock.count(), 2);
     let requests = mock.requests();
-    assert_eq!(requests[0].body["tools"].as_array().map(Vec::len), Some(4));
+    let tool_names: Vec<&str> = requests[0].body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert_eq!(tool_names.len(), 8, "{tool_names:?}");
+    for expected in [
+        "search_files",
+        "file_versions",
+        "snapshot_diff",
+        "restore_preview",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "{expected} in {tool_names:?}"
+        );
+    }
     assert_eq!(requests[1].body["messages"][2]["role"], "assistant");
     assert!(requests[1].body["messages"][2]["content"].is_null());
     assert_eq!(requests[1].body["messages"][3]["role"], "tool");
@@ -2709,4 +2726,266 @@ fn ai_chat_over_daemon_carries_history_turns() {
         .as_str()
         .unwrap_or("")
         .contains("second daemon question"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ai_ask_vault_tools_execute_read_only_over_direct_cli() {
+    let work = Work::new("ask-vault-tools");
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(&src.join("docs/plan.txt"), b"alpha");
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src), "--tag", "v1"]),
+        "backup v1",
+    );
+    write(&src.join("docs/plan.txt"), b"beta with more bytes");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src), "--tag", "v2"]),
+        "backup v2",
+    );
+    let mock = Mock::start();
+    configure_ai(&vault, &mock, false);
+    assert_ok(
+        &run_in(
+            &vault,
+            &["--json", "ai", "config", "--max-requests-per-call", "2"],
+        ),
+        "raise max requests",
+    );
+    let tool_completion = serde_json::json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_search",
+                        "type": "function",
+                        "function": {"name": "search_files", "arguments": "{\"query\":\"plan\"}"}
+                    },
+                    {
+                        "id": "call_restore",
+                        "type": "function",
+                        "function": {"name": "restore_preview", "arguments": "{\"seq\":1,\"path\":\"docs/plan.txt\"}"}
+                    }
+                ]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    mock.queue_raw(200, &tool_completion);
+    mock.queue_content("plan changed once");
+    let live = ok_json(
+        &vault,
+        &["--json", "ai", "ask", "when did plan change?", "--tools"],
+        "vault tools ask",
+    );
+    assert_eq!(live["answer"], "plan changed once");
+    assert_eq!(live["tool_calls"].as_array().expect("trace").len(), 2);
+    assert_eq!(live["tool_calls"][0]["name"], "search_files");
+    assert_eq!(live["tool_calls"][1]["name"], "restore_preview");
+    assert!(
+        live["tool_calls"][0].get("error").is_none(),
+        "{}",
+        live["tool_calls"][0]
+    );
+    assert!(
+        live["tool_calls"][1].get("error").is_none(),
+        "{}",
+        live["tool_calls"][1]
+    );
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let tools = requests[0].body["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 8);
+    let messages = requests[1].body["messages"].as_array().expect("messages");
+    let tool_messages: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tool_messages.len(), 2);
+    let search: serde_json::Value = serde_json::from_str(tool_messages[0]).expect("search payload");
+    assert!(search["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .any(|row| row["path"] == "docs/plan.txt"));
+    for row in search["rows"].as_array().expect("rows") {
+        assert!(row.get("snippet").is_none(), "no content in search rows");
+    }
+    let restore: serde_json::Value =
+        serde_json::from_str(tool_messages[1]).expect("restore preview payload");
+    assert_eq!(restore["executed"], false);
+    assert_eq!(restore["snapshot"], 1);
+    assert!(
+        restore["planned_command"].as_str().is_some_and(
+            |command| command.contains(" restore 1 --path \"docs/plan.txt\" --to <DEST>")
+        )
+    );
+
+    // Dry run advertises the full schema without contacting the model.
+    let before = mock.count();
+    let dry = ok_json(
+        &vault,
+        &["--json", "ai", "ask", "q", "--tools", "--dry-run"],
+        "vault tools dry run",
+    );
+    assert_eq!(dry["preview"]["tools"], true);
+    assert!(dry["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .any(|note| note
+            .as_str()
+            .is_some_and(|text| text.contains("vault tool schema"))));
+    assert_eq!(mock.count(), before, "dry run sends nothing");
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ai_vault_tools_work_over_daemon_ipc_and_streaming() {
+    let short = std::path::PathBuf::from("/tmp").join(format!("limai-vt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&short);
+    fs::create_dir_all(&short).expect("short workdir");
+    let work = Work { path: short };
+    let vault = work.join("vault");
+    let src = work.join("src");
+    write(&src.join("keep.txt"), b"keep me");
+    assert_ok(&run_in(&vault, &["--json", "init"]), "init");
+    assert_ok(
+        &run_in(&vault, &["--json", "backup", path_str(&src), "--tag", "v1"]),
+        "backup",
+    );
+    let _daemon = start_ai_daemon(&vault, &src);
+    let mock = Mock::start();
+    let configured = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "config",
+            "--endpoint",
+            mock.endpoint(),
+            "--model",
+            "mock-model",
+            "--max-requests-per-call",
+            "2",
+        ],
+        "configure ai over daemon",
+    );
+    assert_eq!(configured["valid"], true, "{configured}");
+
+    let tool_completion = serde_json::json!({
+        "id": "chatcmpl-tool",
+        "object": "chat.completion",
+        "model": "mock-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_versions",
+                    "type": "function",
+                    "function": {"name": "file_versions", "arguments": "{\"path\":\"keep.txt\"}"}
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    mock.queue_raw(200, &tool_completion);
+    mock.queue_content("keep.txt has one version");
+    let live = ok_json(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "ask",
+            "versions of keep?",
+            "--tools",
+        ],
+        "daemon vault tools ask",
+    );
+    assert_eq!(live["answer"], "keep.txt has one version");
+    assert_eq!(live["tool_calls"][0]["name"], "file_versions");
+    assert!(
+        live["tool_calls"][0].get("error").is_none(),
+        "{}",
+        live["tool_calls"][0]
+    );
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let tools = requests[0].body["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 8);
+    let tool_messages: Vec<&str> = requests[1].body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    assert_eq!(tool_messages.len(), 1);
+    let versions: serde_json::Value =
+        serde_json::from_str(tool_messages[0]).expect("versions payload");
+    assert_eq!(versions["path"], "keep.txt");
+    assert_eq!(versions["total_versions"], 1);
+    assert_eq!(versions["versions"][0]["size"], 7);
+
+    // Streaming over daemon IPC dispatches vault tools through the same
+    // read-only backend.
+    let tool_chunk = serde_json::json!({
+        "model": "mock-model",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0,
+            "id": "call_stream_versions",
+            "type": "function",
+            "function": {"name": "file_versions", "arguments": "{\"path\":\"keep.txt\"}"}
+        }]}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    })
+    .to_string();
+    let answer_chunk = serde_json::json!({
+        "choices": [{"index": 0, "delta": {"content": "streamed versions answer"}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+    })
+    .to_string();
+    mock.queue_sse_events(&[&tool_chunk, "[DONE]"]);
+    mock.queue_sse_events(&[&answer_chunk, "[DONE]"]);
+    let out = run_in(
+        &vault,
+        &[
+            "--daemon",
+            "--json",
+            "ai",
+            "ask",
+            "versions streamed?",
+            "--stream",
+            "--tools",
+        ],
+    );
+    assert_ok(&out, "daemon stream vault tools ask");
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json report");
+    assert_eq!(value["answer"], "streamed versions answer");
+    assert_eq!(value["streamed"], true);
+    assert_eq!(value["tool_calls"][0]["name"], "file_versions");
+    assert!(
+        value["tool_calls"][0].get("error").is_none(),
+        "{}",
+        value["tool_calls"][0]
+    );
+    assert_eq!(value["usage"]["total_tokens"], 21);
 }
