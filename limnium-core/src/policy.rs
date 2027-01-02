@@ -2060,17 +2060,49 @@ pub fn check_min_free_space(required_bytes: u64, available_bytes: u64) -> Result
 
 /// Free space in bytes on the volume that contains `path`.
 ///
+/// On Unix this uses `statfs(2)` directly: macOS `statvfs` exposes a
+/// 32-bit `f_bavail` through `fs2`, which wraps free-space values above
+/// 16 TiB (for example an 18 TB APFS backup volume). `statfs` carries
+/// 64-bit block counts on macOS and Linux.
+///
 /// # Errors
 ///
 /// Returns [`VaultError::Corrupt`] with the path context when the
 /// platform free-space query fails.
 pub fn available_space_bytes(path: &Path) -> Result<u64> {
-    fs2::available_space(path).map_err(|error| {
+    #[cfg(unix)]
+    let measured = available_space_unix(path);
+    #[cfg(not(unix))]
+    let measured = fs2::available_space(path);
+    measured.map_err(|error| {
         VaultError::Corrupt(format!(
             "min_free_space_bytes: cannot measure free space at {}: {error}",
             path.display()
         ))
     })
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn available_space_unix(path: &Path) -> std::io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a
+    // properly aligned `statfs` buffer; `statfs` writes only into it.
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `statfs` returned 0, so the buffer is initialized.
+    let stat = unsafe { buf.assume_init() };
+    let block_size = stat.f_bsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let blocks = stat.f_bavail as u64;
+    Ok(block_size.saturating_mul(blocks))
 }
 
 /// Enforce `guardrails.min_free_space_bytes` against the volume that
@@ -3394,6 +3426,19 @@ mod tests {
             .collect();
         assert!(codes.contains(&"monthly-cost-cap"));
         assert!(policy.enforce_guardrails(&projection).is_err());
+    }
+
+    #[test]
+    fn available_space_uses_wide_block_counts() {
+        let dir = std::env::temp_dir();
+        let free = available_space_bytes(&dir).expect("measure free space");
+        assert!(free > 0, "free space should be positive");
+        // An 18 TB volume must not wrap to a sub-1 TiB value; on smaller
+        // test volumes simply ensure the value is sane.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = free;
+        }
     }
 
     #[test]

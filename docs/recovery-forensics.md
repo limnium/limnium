@@ -58,9 +58,10 @@ limnium --vault ~/lake backup /Volumes/Recovered --plan --json
 
 `--plan` creates no snapshot and writes nothing. It reports regular-file,
 directory, symlink and empty-file counts plus logical/allocated bytes;
-flags `.icloud` placeholder files and macOS `SF_DATALESS` files that have
-no local bytes; samples unreadable entries and special files (sockets,
-FIFOs, devices) that can make a snapshot fail; flags a vault directory
+flags `.icloud` placeholder files, macOS `SF_DATALESS` files and dataless
+directory bundles (`EDEADLK` from `read_dir`) that have no local bytes;
+samples unreadable entries and special files (sockets, FIFOs, devices)
+that can make a snapshot fail; flags a vault directory
 inside the source tree; reports vault-volume free space; and classifies
 single-snapshot worst-case memory risk (`low`, `moderate`, `high`,
 `extreme`) because the current engine write path retains newly stored

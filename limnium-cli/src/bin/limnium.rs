@@ -17790,9 +17790,10 @@ fn print_backup_plan(value: &serde_json::Value) {
         );
     }
     println!(
-        "  iCloud placeholders {} · dataless {} · special files {} · unreadable {} · truncated {}",
+        "  iCloud placeholders {} · dataless files {} · dataless dirs {} · special files {} · unreadable {} · truncated {}",
         value["icloud_placeholders"].as_u64().unwrap_or(0),
         value["dataless_files"].as_u64().unwrap_or(0),
+        value["dataless_directories"].as_u64().unwrap_or(0),
         value["special_files"].as_u64().unwrap_or(0),
         value["unreadable_entries"].as_u64().unwrap_or(0),
         value["truncated"].as_bool().unwrap_or(false),

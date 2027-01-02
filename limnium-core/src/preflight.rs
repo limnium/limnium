@@ -72,6 +72,8 @@ pub struct BackupPreflightReport {
     pub icloud_placeholder_samples: Vec<String>,
     pub dataless_files: u64,
     pub dataless_samples: Vec<String>,
+    pub dataless_directories: u64,
+    pub dataless_directory_samples: Vec<String>,
     pub unreadable_entries: u64,
     pub unreadable_samples: Vec<String>,
     pub truncated: bool,
@@ -115,6 +117,8 @@ impl<'a> PreflightScanner<'a> {
                 icloud_placeholder_samples: Vec::new(),
                 dataless_files: 0,
                 dataless_samples: Vec::new(),
+                dataless_directories: 0,
+                dataless_directory_samples: Vec::new(),
                 unreadable_entries: 0,
                 unreadable_samples: Vec::new(),
                 truncated: false,
@@ -167,9 +171,18 @@ impl<'a> PreflightScanner<'a> {
         }
         if file_type.is_dir() {
             self.report.directories = self.report.directories.saturating_add(1);
-            let Ok(read_dir) = fs::read_dir(path) else {
-                self.record_unreadable(rel);
-                return;
+            let read_dir = match fs::read_dir(path) {
+                Ok(read_dir) => read_dir,
+                Err(error) => {
+                    if is_dataless_io_error(&error) {
+                        self.report.dataless_directories =
+                            self.report.dataless_directories.saturating_add(1);
+                        Self::push_sample(&mut self.report.dataless_directory_samples, rel);
+                    } else {
+                        self.record_unreadable(rel);
+                    }
+                    return;
+                }
             };
             let mut children: Vec<PathBuf> = Vec::new();
             for entry in read_dir {
@@ -254,6 +267,12 @@ impl<'a> PreflightScanner<'a> {
             self.report.warnings.push(format!(
                 "{} dataless iCloud file(s) are not materialized locally; download originals before backup",
                 self.report.dataless_files
+            ));
+        }
+        if self.report.dataless_directories > 0 {
+            self.report.warnings.push(format!(
+                "{} dataless iCloud directory bundle(s) could not be read (EDEADLK); download/materialize them before backup",
+                self.report.dataless_directories
             ));
         }
         if self.report.special_files > 0 {
@@ -446,6 +465,16 @@ fn is_special_file(_file_type: fs::FileType) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn is_dataless_io_error(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EDEADLK)
+}
+
+#[cfg(not(unix))]
+fn is_dataless_io_error(_error: &std::io::Error) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn is_dataless(metadata: &fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt as _;
@@ -505,6 +534,7 @@ mod tests {
         assert_eq!(report.empty_files, 1);
         assert_eq!(report.icloud_placeholders, 1);
         assert_eq!(report.dataless_files, 0);
+        assert_eq!(report.dataless_directories, 0);
         assert_eq!(report.logical_bytes, 5 + 1024);
         assert!(!report.vault_inside_source);
         assert_eq!(report.memory_risk, "low");
@@ -547,6 +577,15 @@ mod tests {
         let error = ensure_vault_outside_source(&src, &vault).expect_err("must refuse");
         assert!(error.to_string().contains("inside backup source"));
         ensure_vault_outside_source(&src, &temp.0.join("outside")).expect("outside vault ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_dataless_deadlock_errors() {
+        let error = std::io::Error::from_raw_os_error(libc::EDEADLK);
+        assert!(is_dataless_io_error(&error));
+        let permission = std::io::Error::from_raw_os_error(libc::EACCES);
+        assert!(!is_dataless_io_error(&permission));
     }
 
     #[cfg(unix)]
