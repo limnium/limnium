@@ -41,6 +41,7 @@ pub mod dropbox;
 pub mod dsr;
 pub mod duplicates;
 pub mod duplicates_monitor;
+pub mod embedded_meta;
 pub mod embedding;
 pub mod enterprise;
 pub mod erase;
@@ -199,8 +200,11 @@ pub use compact::{
     COMPACT_JOURNAL_FILE,
 };
 pub use consolidate::{
-    analyze, merge, reconstruct, AnalyzeReport, ClusterDecision, ExactGroup, FileMember,
-    MergePolicy, MergeReport, NearCluster, Provenance, ReconstructEntry, ReconstructPlan,
+    analyze, analyze_with_options, merge, merge_with_options, reconstruct,
+    reconstruct_with_options, AnalyzeOptions, AnalyzeReport, ClusterDecision, ExactGroup,
+    FileMember, MaterializedEntry, MergeOptions, MergePolicy, MergeReport, NearCluster, Provenance,
+    ReconstructEntry, ReconstructOptions, ReconstructPlan, SimilarityRelation, TimelineKind,
+    TimelineStamp, DEFAULT_MIN_CONTAINMENT, DEFAULT_MIN_JACCARD,
 };
 pub use continuous::{
     decide_continuous_snapshot, ContinuousDecision, ContinuousInput, ContinuousSyncConfig,

@@ -501,6 +501,7 @@ fn assert_gui_consolidate(vault: &Path, latest: u64) {
         &limnium_cli::ipc::Request::Analyze {
             seqs: Vec::new(),
             min_jaccard: 0.25,
+            min_containment: 0.80,
         },
     )
     .expect("analyze");
@@ -516,6 +517,8 @@ fn assert_gui_consolidate(vault: &Path, latest: u64) {
             recovered: latest,
             oracles: vec![latest - 1],
             min_jaccard: 0.25,
+            min_containment: 0.80,
+            embedded_dates: true,
         },
     )
     .expect("reconstruct");
@@ -560,8 +563,15 @@ fn assert_gui_merge(work: &Path, vault: &Path) {
     let merged = limnium_cli::ipc::call(
         vault,
         &limnium_cli::ipc::Request::ConsolidateMerge {
+            seqs: Vec::new(),
             policy: "newest-wins".to_string(),
             to: merge_dir.to_string_lossy().to_string(),
+            min_jaccard: 0.25,
+            min_containment: 0.80,
+            reconstruct: None,
+            oracles: Vec::new(),
+            embedded_dates: true,
+            force: false,
         },
     )
     .expect("consolidate merge");

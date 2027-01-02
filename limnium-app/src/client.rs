@@ -53,7 +53,8 @@ impl DaemonClient {
     fn analyze(&self) -> Option<AnalyzeReport> {
         let value = self.call(&Request::Analyze {
             seqs: Vec::new(),
-            min_jaccard: 0.25,
+            min_jaccard: limnium_core::DEFAULT_MIN_JACCARD,
+            min_containment: limnium_core::DEFAULT_MIN_CONTAINMENT,
         })?;
         serde_json::from_value(value).ok()
     }
@@ -115,7 +116,9 @@ impl DaemonClient {
         let Some(value) = self.call(&Request::Reconstruct {
             recovered,
             oracles,
-            min_jaccard: 0.25,
+            min_jaccard: limnium_core::DEFAULT_MIN_JACCARD,
+            min_containment: limnium_core::DEFAULT_MIN_CONTAINMENT,
+            embedded_dates: true,
         }) else {
             return 0;
         };
@@ -402,8 +405,15 @@ impl VaultClient for DaemonClient {
             let reply = ipc::call(
                 &self.vault,
                 &Request::ConsolidateMerge {
+                    seqs: Vec::new(),
                     policy: policy.to_string(),
                     to: to.to_string_lossy().to_string(),
+                    min_jaccard: limnium_core::DEFAULT_MIN_JACCARD,
+                    min_containment: limnium_core::DEFAULT_MIN_CONTAINMENT,
+                    reconstruct: None,
+                    oracles: Vec::new(),
+                    embedded_dates: true,
+                    force: false,
                 },
             )
             .ok()?;

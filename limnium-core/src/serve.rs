@@ -1575,6 +1575,7 @@ fn local_catalog_entry(
         excluded_bytes: 0,
         snapshot_session: None,
         device: None,
+        recovered: false,
     })
 }
 
