@@ -170,7 +170,7 @@ fn portable_create_verify_vault_and_airgap_kits_over_cli() {
     assert_ok(&created, "portable create default platform");
     let report = json_stdout(&created);
     assert_eq!(report["version"], 1);
-    assert_eq!(report["out"], path_str(&kit));
+    assert_eq!(report["out"], path_str(&kit).replace('\\', "/"));
     let manifest = &report["manifest"];
     assert_eq!(manifest["version"], 1);
     assert_eq!(
