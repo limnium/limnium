@@ -313,6 +313,7 @@ fn hash_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex_lower(&hasher.finalize()), bytes))
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn set_executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
